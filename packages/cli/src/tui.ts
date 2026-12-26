@@ -480,6 +480,41 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     welcomeEntry.fg = theme.colors.textMuted
   }
 
+  const loadLiveModelsIntoPicker = async (
+    targetProvider?: 'openrouter' | 'openai' | 'anthropic' | 'google-studio' | 'google-vertex',
+  ) => {
+    if (!modelPickerCtrl) return
+    modelPickerCtrl.statusMessage = 'Fetching live /models...'
+    refreshChrome()
+    try {
+      const res = await opts.client.listModels(targetProvider, true)
+      if (!modelPickerCtrl) return
+      let liveCount = 0
+      let totalCount = 0
+      for (const cat of res.catalogs) {
+        if (cat.models.length > 0) {
+          modelPickerCtrl.replaceProviderModels(
+            cat.provider as Parameters<ModelPickerController['replaceProviderModels']>[0],
+            cat.models,
+            cat.source,
+          )
+          totalCount += cat.models.length
+          if (cat.source === 'live') liveCount += cat.models.length
+        }
+      }
+      modelPickerCtrl.statusMessage =
+        liveCount > 0
+          ? `Loaded ${liveCount} live models (${totalCount} total)`
+          : `${totalCount} models (set API keys for live /models)`
+    } catch (err) {
+      if (modelPickerCtrl) {
+        modelPickerCtrl.statusMessage = `Live fetch failed: ${(err as Error).message}`
+      }
+    }
+    refreshChrome()
+    renderer.requestRender()
+  }
+
   const openModelPickerModal = (fromSettings: boolean) => {
     modelPickerCtrl = new ModelPickerController({
       activeModel,
@@ -495,6 +530,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     modelSearchInput.focus()
     refreshChrome()
     renderer.requestRender()
+    // Automatically fetch full live /models catalogs in the background on open
+    void loadLiveModelsIntoPicker(undefined)
   }
 
   const closeModelPickerModal = () => {
@@ -766,22 +803,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         if (key.ctrl && key.name === 'r') {
           const targetProvider =
             modelPickerCtrl.providerFilter === 'all' ? undefined : modelPickerCtrl.providerFilter
-          modelPickerCtrl.statusMessage = 'Loading live models...'
-          refreshChrome()
-          const res = await opts.client.listModels(targetProvider, true)
-          let loadedCount = 0
-          for (const cat of res.catalogs) {
-            if (cat.models.length > 0) {
-              modelPickerCtrl.replaceProviderModels(
-                cat.provider as Parameters<ModelPickerController['replaceProviderModels']>[0],
-                cat.models,
-                cat.source,
-              )
-              loadedCount += cat.models.length
-            }
-          }
-          modelPickerCtrl.statusMessage = `Loaded ${loadedCount} models`
-          refreshChrome()
+          await loadLiveModelsIntoPicker(targetProvider)
           return
         }
         return

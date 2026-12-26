@@ -49,7 +49,7 @@ export const SUPPORTED_PROVIDERS: ProviderMetadata[] = [
     label: 'Google (Vertex AI)',
     authRef: 'google-vertex',
     defaultBaseUrl: 'https://us-central1-aiplatform.googleapis.com/v1',
-    supportsLiveFetch: false,
+    supportsLiveFetch: true,
   },
 ]
 
@@ -289,7 +289,7 @@ export async function fetchProviderModels(opts: {
   }
 
   const base = (opts.baseUrl ?? meta.defaultBaseUrl).replace(/\/$/, '')
-  const signal = opts.signal ?? AbortSignal.timeout(5_000)
+  const signal = opts.signal ?? AbortSignal.timeout(10_000)
 
   try {
     if (opts.provider === 'openrouter') {
@@ -298,9 +298,13 @@ export async function fetchProviderModels(opts: {
       const res = await fetch(`${base}/models`, { headers, signal })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const body = (await res.json()) as {
-        data?: Array<{ id: string; context_length?: number }>
+        data?: Array<{
+          id: string
+          context_length?: number
+          pricing?: { prompt?: string; completion?: string }
+        }>
       }
-      const models: ModelSpec[] = (body.data ?? []).slice(0, 50).map((m) => ({
+      const models: ModelSpec[] = (body.data ?? []).map((m) => ({
         id: `openrouter/${m.id}`,
         provider: 'openrouter',
         api: 'openai-completions',
@@ -308,9 +312,12 @@ export async function fetchProviderModels(opts: {
         authRef: 'openrouter',
         contextWindow: m.context_length ?? 128_000,
         maxOutputTokens: 16_384,
-        supportsThinking: /r1|thinking|claude|gemini-2\.5/i.test(m.id),
+        supportsThinking: /r1|thinking|claude|gemini-2\.5|o1|o3|o4/i.test(m.id),
         cacheStyle: 'auto-prefix',
-        pricingPerMTok: { input: 0, output: 0 },
+        pricingPerMTok: {
+          input: m.pricing?.prompt ? Number.parseFloat(m.pricing.prompt) * 1_000_000 : 0,
+          output: m.pricing?.completion ? Number.parseFloat(m.pricing.completion) * 1_000_000 : 0,
+        },
       }))
       return models.length > 0
         ? { provider: opts.provider, source: 'live', models }
@@ -323,7 +330,7 @@ export async function fetchProviderModels(opts: {
           provider: opts.provider,
           source: 'builtin',
           models: builtin,
-          error: 'No OpenAI API key configured; showing built-in catalog',
+          error: 'No OpenAI API key configured; showing built-in fallback',
         }
       }
       const res = await fetch(`${base}/models`, {
@@ -332,23 +339,22 @@ export async function fetchProviderModels(opts: {
       })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const body = (await res.json()) as { data?: Array<{ id: string }> }
-      const filtered = (body.data ?? [])
+      const models: ModelSpec[] = (body.data ?? [])
         .map((m) => m.id)
-        .filter((id) => /^(gpt-|o1|o3|o4|chatgpt-)/i.test(id))
+        .filter((id) => !/^(text-embedding|whisper|tts-|dall-e|moderation|babbage|davinci)/i.test(id))
         .sort()
-        .slice(0, 40)
-      const models: ModelSpec[] = filtered.map((id) => ({
-        id: `openai/${id}`,
-        provider: 'openai',
-        api: 'openai-completions',
-        baseUrl: base,
-        authRef: 'openai',
-        contextWindow: 128_000,
-        maxOutputTokens: 16_384,
-        supportsThinking: /^o[134]/i.test(id),
-        cacheStyle: 'auto-prefix',
-        pricingPerMTok: { input: 0, output: 0 },
-      }))
+        .map((id) => ({
+          id: `openai/${id}`,
+          provider: 'openai',
+          api: 'openai-completions',
+          baseUrl: base,
+          authRef: 'openai',
+          contextWindow: 128_000,
+          maxOutputTokens: 16_384,
+          supportsThinking: /^o[134]/i.test(id),
+          cacheStyle: 'auto-prefix',
+          pricingPerMTok: { input: 0, output: 0 },
+        }))
       return models.length > 0
         ? { provider: opts.provider, source: 'live', models }
         : { provider: opts.provider, source: 'builtin', models: builtin }
@@ -360,16 +366,16 @@ export async function fetchProviderModels(opts: {
           provider: opts.provider,
           source: 'builtin',
           models: builtin,
-          error: 'No Anthropic API key configured; showing built-in catalog',
+          error: 'No Anthropic API key configured; showing built-in fallback',
         }
       }
-      const res = await fetch(`${base}/v1/models`, {
+      const res = await fetch(`${base}/v1/models?limit=1000`, {
         headers: { 'x-api-key': opts.apiKey, 'anthropic-version': '2023-06-01' },
         signal,
       })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const body = (await res.json()) as { data?: Array<{ id: string }> }
-      const models: ModelSpec[] = (body.data ?? []).slice(0, 40).map((m) => ({
+      const models: ModelSpec[] = (body.data ?? []).map((m) => ({
         id: `anthropic/${m.id}`,
         provider: 'anthropic',
         api: 'anthropic-messages',
@@ -392,10 +398,12 @@ export async function fetchProviderModels(opts: {
           provider: opts.provider,
           source: 'builtin',
           models: builtin,
-          error: 'No Gemini Studio API key configured; showing built-in catalog',
+          error: 'No Gemini Studio API key configured; showing built-in fallback',
         }
       }
-      const res = await fetch(`${base}/models?key=${encodeURIComponent(opts.apiKey)}`, { signal })
+      const res = await fetch(`${base}/models?pageSize=1000&key=${encodeURIComponent(opts.apiKey)}`, {
+        signal,
+      })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const body = (await res.json()) as {
         models?: Array<{
@@ -407,7 +415,6 @@ export async function fetchProviderModels(opts: {
       }
       const models: ModelSpec[] = (body.models ?? [])
         .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
-        .slice(0, 40)
         .map((m) => {
           const shortName = m.name.replace(/^models\//, '')
           return {
@@ -423,6 +430,46 @@ export async function fetchProviderModels(opts: {
             pricingPerMTok: { input: 0, output: 0 },
           }
         })
+      return models.length > 0
+        ? { provider: opts.provider, source: 'live', models }
+        : { provider: opts.provider, source: 'builtin', models: builtin }
+    }
+
+    if (opts.provider === 'google-vertex') {
+      const project = process.env.GOOGLE_CLOUD_PROJECT
+      const location = process.env.GOOGLE_CLOUD_LOCATION ?? 'us-central1'
+      if (!opts.apiKey || !project) {
+        return {
+          provider: opts.provider,
+          source: 'builtin',
+          models: builtin,
+          error: 'Set GOOGLE_CLOUD_PROJECT + google-vertex token to fetch live Vertex models',
+        }
+      }
+      const url = `${base}/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}/publishers/google/models?pageSize=1000`
+      const res = await fetch(url, {
+        headers: { authorization: `Bearer ${opts.apiKey}` },
+        signal,
+      })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const body = (await res.json()) as {
+        publisherModels?: Array<{ name: string }>
+      }
+      const models: ModelSpec[] = (body.publisherModels ?? [])
+        .map((m) => m.name.split('/').pop() ?? m.name)
+        .filter((id) => /gemini/i.test(id))
+        .map((shortName) => ({
+          id: `google-vertex/${shortName}`,
+          provider: 'google-vertex',
+          api: 'google-genai',
+          baseUrl: base,
+          authRef: 'google-vertex',
+          contextWindow: 1_048_576,
+          maxOutputTokens: 65_536,
+          supportsThinking: /2\.5|thinking/i.test(shortName),
+          cacheStyle: 'auto-prefix',
+          pricingPerMTok: { input: 0, output: 0 },
+        }))
       return models.length > 0
         ? { provider: opts.provider, source: 'live', models }
         : { provider: opts.provider, source: 'builtin', models: builtin }
