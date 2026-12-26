@@ -146,6 +146,10 @@ export class KreeyaIpcClient {
     return this.request({ op: 'list_skills', sessionId, refresh })
   }
 
+  listFiles(sessionId: string, pattern = '**/*'): Promise<{ files: string[] }> {
+    return this.request({ op: 'list_files', sessionId, pattern })
+  }
+
   enableSkill(
     sessionId: string,
     skillId: string,

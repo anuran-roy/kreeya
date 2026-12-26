@@ -1001,6 +1001,13 @@ export class KreeyaDaemon {
           return { ok: true, data: res }
         }
 
+        case 'list_files': {
+          const s = this.sessions.get(req.sessionId)
+          if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
+          const files = await s.tools.glob(req.pattern)
+          return { ok: true, data: { files } }
+        }
+
         case 'enable_skill': {
           const s = this.sessions.get(req.sessionId)
           if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }

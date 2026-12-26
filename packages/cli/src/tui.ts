@@ -132,6 +132,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   const initialHistory: HistoryEntry[] = await opts.client
     .listHistory({ sessionId: opts.session.sessionId, repoRoot: opts.session.repoRoot })
     .catch(() => [])
+  let workspaceFiles: string[] = (
+    await opts.client.listFiles(opts.session.sessionId).catch(() => ({ files: [] }))
+  ).files
   const historyNav = new PromptHistoryNavigator(initialHistory)
   const autoSuggest = new AutoSuggestEngine()
 
@@ -277,7 +280,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   const promptInput = new InputRenderable(renderer, {
     id: 'kreeya-prompt-input',
     width: '100%',
-    placeholder: 'Ask kreeya, run !cmd, or type / for commands...',
+    placeholder: 'Ask kreeya, @file, !cmd, or / for commands...',
   })
   inputBox.add(promptInput)
 
@@ -681,6 +684,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   const refreshSuggestions = () => {
     autoSuggest.update(promptInput.value, {
       pendingSkills: appState.pendingSkills,
+      workspaceFiles,
       history: initialHistory,
     })
     renderSuggestPopup()
@@ -1358,6 +1362,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     }))
     appState.activeSkills = skills.active
     appState.pendingSkills = skills.pending
+    workspaceFiles = (
+      await opts.client.listFiles(nextState.sessionId).catch(() => ({ files: [] }))
+    ).files
     activeUsage = {
       inputTokens: 0,
       outputTokens: 0,

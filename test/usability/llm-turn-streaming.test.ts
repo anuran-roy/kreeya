@@ -439,4 +439,71 @@ describe('End-to-end LLM turn execution & live stream_delta + usage sync', () =>
 
     conn.detach()
   })
+
+  it('lists workspace files via listFiles IPC and expands @file mentions into LLM prompt context', async () => {
+    let seenUserMessage = ''
+    const mockAtLlm = http.createServer((req, res) => {
+      if (req.url === '/v1/chat/completions') {
+        let body = ''
+        req.on('data', (c) => {
+          body += c.toString('utf8')
+        })
+        req.on('end', () => {
+          const parsed = JSON.parse(body) as {
+            messages: Array<{ role: string; content: string }>
+          }
+          const userMsg = [...parsed.messages].reverse().find((m) => m.role === 'user')
+          seenUserMessage = userMsg?.content ?? ''
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              choices: [{ message: { content: 'Reviewed index.ts!' }, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 15, completion_tokens: 5 },
+            }),
+          )
+        })
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise<void>((resolve) => mockAtLlm.listen(0, '127.0.0.1', () => resolve()))
+    const port = (mockAtLlm.address() as { port: number }).port
+
+    const repo = await initTempGitRepo()
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-atfile-home-'))
+    const daemon = new KreeyaDaemon({ kreeyaHome: home, repoRoot: repo })
+    daemon.llm.registerModel({
+      id: 'openrouter/at-model',
+      provider: 'openrouter',
+      api: 'openai-completions',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      authRef: 'openrouter',
+      contextWindow: 128_000,
+      maxOutputTokens: 4096,
+      supportsThinking: false,
+      cacheStyle: 'auto-prefix',
+      pricingPerMTok: { input: 1, output: 2 },
+    })
+    await daemon.start()
+    cleanups.push(async () => {
+      await daemon.stop()
+      await new Promise<void>((resolve) => mockAtLlm.close(() => resolve()))
+      await fs.rm(repo, { recursive: true, force: true })
+      await fs.rm(home, { recursive: true, force: true })
+    })
+
+    const client = new KreeyaIpcClient(daemon.socketPath)
+    await client.setAuth('openrouter', 'sk-or-v1-testkey12345')
+    await client.configPatch('global', { preferences: { model: 'openrouter/at-model' } }, repo)
+    await client.createSession(repo, 'at-1')
+
+    const { files } = await client.listFiles('at-1')
+    expect(files).toContain('index.ts')
+
+    const res = await client.sendPrompt('at-1', 'Review @index.ts please')
+    expect(res.response).toBe('Reviewed index.ts!')
+    expect(seenUserMessage).toContain('<referenced_file path="index.ts">')
+    expect(seenUserMessage).toContain('export const ok = true')
+  })
 })

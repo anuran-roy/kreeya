@@ -65,6 +65,11 @@ export const IpcRequestSchema = z.discriminatedUnion('op', [
     refresh: z.boolean().default(false),
   }),
   z.object({
+    op: z.literal('list_files'),
+    sessionId: z.string(),
+    pattern: z.string().default('**/*'),
+  }),
+  z.object({
     op: z.literal('enable_skill'),
     sessionId: z.string(),
     skillId: z.string(),
