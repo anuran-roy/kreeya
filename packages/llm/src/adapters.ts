@@ -121,13 +121,22 @@ export function buildAnthropicPayload(req: LlmRequest, stream = true): Record<st
   const safe = sanitizeMessagesForProvider(req.messages, 'anthropic')
   const messages: Array<Record<string, unknown>> = []
 
+  const pushUserContent = (blocks: Array<Record<string, unknown>>) => {
+    const prev = messages[messages.length - 1]
+    if (prev && prev.role === 'user' && Array.isArray(prev.content)) {
+      ;(prev.content as Array<Record<string, unknown>>).push(...blocks)
+    } else {
+      messages.push({ role: 'user', content: blocks })
+    }
+  }
+
   for (const msg of safe) {
     if (msg.role === 'user') {
       const content =
         typeof msg.content === 'string'
           ? [{ type: 'text', text: msg.content }]
-          : msg.content
-      messages.push({ role: 'user', content })
+          : msg.content.map((c) => ({ ...c }))
+      pushUserContent(content)
     } else if (msg.role === 'assistant') {
       const content: Array<Record<string, unknown>> = []
       for (const b of msg.content) {
@@ -144,17 +153,14 @@ export function buildAnthropicPayload(req: LlmRequest, stream = true): Record<st
       }
       messages.push({ role: 'assistant', content })
     } else if (msg.role === 'tool_result') {
-      messages.push({
-        role: 'user',
-        content: [
-          {
-            type: 'tool_result',
-            tool_use_id: msg.toolCallId,
-            content: msg.output,
-            is_error: msg.isError,
-          },
-        ],
-      })
+      pushUserContent([
+        {
+          type: 'tool_result',
+          tool_use_id: msg.toolCallId,
+          content: msg.output,
+          is_error: msg.isError,
+        },
+      ])
     }
   }
 
@@ -288,11 +294,16 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
             yield { type: 'text_delta', text: delta.content }
           }
           for (const tc of delta.tool_calls ?? []) {
-            const existing = toolBuffers.get(tc.index) ?? { id: tc.id ?? '', name: '', args: '' }
+            const idx = tc.index ?? 0
+            const existing = toolBuffers.get(idx) ?? {
+              id: tc.id ?? `call_${idx}`,
+              name: '',
+              args: '',
+            }
             if (tc.id) existing.id = tc.id
             if (tc.function?.name) existing.name += tc.function.name
             if (tc.function?.arguments) existing.args += tc.function.arguments
-            toolBuffers.set(tc.index, existing)
+            toolBuffers.set(idx, existing)
           }
         }
 
@@ -385,12 +396,21 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
     if (contentType.includes('text/event-stream') && res.body) {
       const usage: LlmUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0 }
       let stopReason: 'stop' | 'tool_use' | 'max_tokens' | 'aborted' = 'stop'
+      const toolBlocks = new Map<number, { id: string; name: string; partialJson: string }>()
 
       for await (const data of readSseDataLines(res.body)) {
         let ev: {
           type?: string
+          index?: number
+          content_block?: { type?: string; id?: string; name?: string; input?: Record<string, unknown> }
           message?: { usage?: { input_tokens?: number; cache_read_input_tokens?: number } }
-          delta?: { type?: string; text?: string; thinking?: string; stop_reason?: string }
+          delta?: {
+            type?: string
+            text?: string
+            thinking?: string
+            partial_json?: string
+            stop_reason?: string
+          }
           usage?: { output_tokens?: number }
         }
         try {
@@ -402,17 +422,57 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
         if (ev.type === 'message_start' && ev.message?.usage) {
           usage.inputTokens = ev.message.usage.input_tokens ?? usage.inputTokens
           usage.cachedTokens = ev.message.usage.cache_read_input_tokens ?? usage.cachedTokens
+        } else if (
+          ev.type === 'content_block_start' &&
+          ev.content_block?.type === 'tool_use' &&
+          typeof ev.index === 'number'
+        ) {
+          toolBlocks.set(ev.index, {
+            id: ev.content_block.id ?? `toolu_${ev.index}`,
+            name: ev.content_block.name ?? '',
+            partialJson: '',
+          })
         } else if (ev.type === 'content_block_delta' && ev.delta) {
           if (ev.delta.type === 'thinking_delta' && ev.delta.thinking) {
             yield { type: 'thinking_delta', text: ev.delta.thinking }
           } else if (ev.delta.type === 'text_delta' && ev.delta.text) {
             yield { type: 'text_delta', text: ev.delta.text }
+          } else if (
+            ev.delta.type === 'input_json_delta' &&
+            typeof ev.index === 'number' &&
+            ev.delta.partial_json
+          ) {
+            const tb = toolBlocks.get(ev.index)
+            if (tb) tb.partialJson += ev.delta.partial_json
+          }
+        } else if (ev.type === 'content_block_stop' && typeof ev.index === 'number') {
+          const tb = toolBlocks.get(ev.index)
+          if (tb) {
+            toolBlocks.delete(ev.index)
+            let input: Record<string, unknown> = {}
+            try {
+              input = JSON.parse(tb.partialJson || '{}') as Record<string, unknown>
+            } catch {
+              input = { _rawArguments: tb.partialJson }
+            }
+            yield { type: 'tool_call_complete', id: tb.id, name: tb.name, input }
           }
         } else if (ev.type === 'message_delta') {
           if (ev.usage?.output_tokens) usage.outputTokens = ev.usage.output_tokens
           if (ev.delta?.stop_reason === 'tool_use') stopReason = 'tool_use'
           else if (ev.delta?.stop_reason === 'max_tokens') stopReason = 'max_tokens'
         }
+      }
+
+      // Flush any tool blocks if stream closed before content_block_stop
+      for (const tb of toolBlocks.values()) {
+        let input: Record<string, unknown> = {}
+        try {
+          input = JSON.parse(tb.partialJson || '{}') as Record<string, unknown>
+        } catch {
+          input = { _rawArguments: tb.partialJson }
+        }
+        yield { type: 'tool_call_complete', id: tb.id, name: tb.name, input }
       }
 
       yield { type: 'done', stopReason, usage }
@@ -459,20 +519,44 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
     const modelName = req.model.id.startsWith(prefix) ? req.model.id.slice(prefix.length) : req.model.id
     const safe = sanitizeMessagesForProvider(req.messages, this.id)
 
-    const contents = safe
-      .filter((m) => m.role === 'user' || m.role === 'assistant')
-      .map((m) => {
-        if (m.role === 'user') {
-          const text =
-            typeof m.content === 'string' ? m.content : m.content.map((c) => c.text).join('\n')
-          return { role: 'user', parts: [{ text }] }
+    const contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> = []
+    const pushContent = (role: 'user' | 'model', parts: Array<Record<string, unknown>>) => {
+      if (parts.length === 0) return
+      const prev = contents[contents.length - 1]
+      if (prev && prev.role === role) {
+        prev.parts.push(...parts)
+      } else {
+        contents.push({ role, parts })
+      }
+    }
+
+    for (const m of safe) {
+      if (m.role === 'user') {
+        const text =
+          typeof m.content === 'string' ? m.content : m.content.map((c) => c.text).join('\n')
+        pushContent('user', [{ text }])
+      } else if (m.role === 'assistant') {
+        const parts: Array<Record<string, unknown>> = []
+        for (const b of m.content) {
+          if (b.type === 'text' && b.text) {
+            parts.push({ text: b.text })
+          } else if (b.type === 'tool_call') {
+            parts.push({ functionCall: { name: b.name, args: b.input } })
+          }
         }
-        const text = m.content
-          .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
-          .map((b) => b.text)
-          .join('')
-        return { role: 'model', parts: [{ text: text || '(continued)' }] }
-      })
+        if (parts.length === 0) parts.push({ text: '(continued)' })
+        pushContent('model', parts)
+      } else if (m.role === 'tool_result') {
+        pushContent('user', [
+          {
+            functionResponse: {
+              name: m.name,
+              response: { output: m.output, isError: m.isError },
+            },
+          },
+        ])
+      }
+    }
 
     const systemText = req.tailContext
       ? `${req.systemPrefix}\n\n${req.tailContext}`
@@ -481,6 +565,19 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
     const payload = {
       ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
       contents,
+      ...(req.tools.length > 0
+        ? {
+            tools: [
+              {
+                functionDeclarations: req.tools.map((t) => ({
+                  name: t.name,
+                  description: t.description,
+                  parameters: t.inputSchema,
+                })),
+              },
+            ],
+          }
+        : {}),
       generationConfig: {
         temperature: req.temperature ?? 0.2,
         maxOutputTokens: req.model.maxOutputTokens,
@@ -519,11 +616,23 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
 
     const usage: LlmUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0 }
     const contentType = res.headers.get('content-type') ?? ''
+    let geminiCallSeq = 0
 
     if (contentType.includes('text/event-stream') && res.body) {
+      let sawToolCall = false
+      let stopReason: 'stop' | 'tool_use' | 'max_tokens' | 'aborted' = 'stop'
       for await (const data of readSseDataLines(res.body)) {
         let chunk: {
-          candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>
+          candidates?: Array<{
+            finishReason?: string
+            content?: {
+              parts?: Array<{
+                text?: string
+                thought?: boolean
+                functionCall?: { name: string; args?: Record<string, unknown> }
+              }>
+            }
+          }>
           usageMetadata?: {
             promptTokenCount?: number
             candidatesTokenCount?: number
@@ -536,11 +645,22 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
         } catch {
           continue
         }
-        for (const part of chunk.candidates?.[0]?.content?.parts ?? []) {
-          if (!part.text) continue
-          if (part.thought) yield { type: 'thinking_delta', text: part.text }
-          else yield { type: 'text_delta', text: part.text }
+        const cand = chunk.candidates?.[0]
+        for (const part of cand?.content?.parts ?? []) {
+          if (part.functionCall?.name) {
+            sawToolCall = true
+            yield {
+              type: 'tool_call_complete',
+              id: `gemini_call_${++geminiCallSeq}`,
+              name: part.functionCall.name,
+              input: part.functionCall.args ?? {},
+            }
+          } else if (part.text) {
+            if (part.thought) yield { type: 'thinking_delta', text: part.text }
+            else yield { type: 'text_delta', text: part.text }
+          }
         }
+        if (cand?.finishReason === 'MAX_TOKENS') stopReason = 'max_tokens'
         if (chunk.usageMetadata) {
           usage.inputTokens = chunk.usageMetadata.promptTokenCount ?? usage.inputTokens
           usage.outputTokens = chunk.usageMetadata.candidatesTokenCount ?? usage.outputTokens
@@ -548,13 +668,22 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
           usage.reasoningTokens = chunk.usageMetadata.thoughtsTokenCount ?? usage.reasoningTokens
         }
       }
-      yield { type: 'done', stopReason: 'stop', usage }
+      yield { type: 'done', stopReason: sawToolCall ? 'tool_use' : stopReason, usage }
       return
     }
 
     // Non-streaming JSON fallback
     const body = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>
+      candidates?: Array<{
+        finishReason?: string
+        content?: {
+          parts?: Array<{
+            text?: string
+            thought?: boolean
+            functionCall?: { name: string; args?: Record<string, unknown> }
+          }>
+        }
+      }>
       usageMetadata?: {
         promptTokenCount?: number
         candidatesTokenCount?: number
@@ -563,15 +692,29 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
       }
     }
 
+    let sawToolCall = false
     for (const part of body.candidates?.[0]?.content?.parts ?? []) {
-      if (!part.text) continue
-      if (part.thought) yield { type: 'thinking_delta', text: part.text }
-      else yield { type: 'text_delta', text: part.text }
+      if (part.functionCall?.name) {
+        sawToolCall = true
+        yield {
+          type: 'tool_call_complete',
+          id: `gemini_call_${++geminiCallSeq}`,
+          name: part.functionCall.name,
+          input: part.functionCall.args ?? {},
+        }
+      } else if (part.text) {
+        if (part.thought) yield { type: 'thinking_delta', text: part.text }
+        else yield { type: 'text_delta', text: part.text }
+      }
     }
 
     yield {
       type: 'done',
-      stopReason: 'stop',
+      stopReason: sawToolCall
+        ? 'tool_use'
+        : body.candidates?.[0]?.finishReason === 'MAX_TOKENS'
+          ? 'max_tokens'
+          : 'stop',
       usage: {
         inputTokens: body.usageMetadata?.promptTokenCount ?? 0,
         outputTokens: body.usageMetadata?.candidatesTokenCount ?? 0,

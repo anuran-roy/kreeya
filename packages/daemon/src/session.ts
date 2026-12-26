@@ -423,7 +423,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
   const systemParts = [
     'You are kreeya, a local-first coding assistant running inside a confined harness.',
     `Session worktree root: ${worktreePath}`,
-    'When the user asks you to create, edit, or inspect files, you MUST call the provided tools (write_file, edit_file, read_file, glob_files, grep_files, run_shell) rather than claiming you created a file without calling a tool. Note that write_file and edit_file are strictly confined to the session worktree root; if a requested path is outside the worktree (such as ~/Desktop), report that clearly or write inside the worktree and state the exact file path.',
+    'When the user asks you to create, edit, or inspect files, you MUST call the provided tools (write_file, edit_file, read_file, glob_files, grep_files, run_shell) and keep working across tool calls until the entire task is complete—do not stop after only reading files or describing a plan. Note that write_file and edit_file are strictly confined to the session worktree root; if a requested path is outside the worktree (such as ~/Desktop), report that clearly or write inside the worktree and state the exact file path.',
     ...instructions.map((entry) => formatInstructionBlock(entry)),
   ]
   if (activeSkills.length > 0) {
@@ -438,12 +438,16 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     ...turnCtx.history,
     { role: 'user', content: expandedUserPrompt },
   ]
-  const MAX_TOOL_ROUNDS = 12
+  const MAX_TOOL_ROUNDS = 50
+  const MAX_TOKEN_CONTINUATIONS = 3
+  let tokenContinuations = 0
+  let hitRoundLimit = false
 
   let fullReply = ''
   try {
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
       let roundText = ''
+      let roundStopReason: 'stop' | 'tool_use' | 'max_tokens' | 'aborted' = 'stop'
       const roundToolCalls: Array<{ id: string; name: string; input: Record<string, unknown> }> = []
 
       for await (const ev of sessionCtx.llm.stream({
@@ -465,6 +469,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
         } else if (ev.type === 'tool_call_complete') {
           roundToolCalls.push({ id: ev.id, name: ev.name, input: ev.input })
         } else if (ev.type === 'done') {
+          roundStopReason = ev.stopReason
           const costUsd = estimateUsageCostUsd(spec, ev.usage)
           sessionCtx.usageLedger?.record(turnCtx.rootSessionId, {
             ...ev.usage,
@@ -482,7 +487,31 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
       }
 
       if (roundToolCalls.length === 0) {
+        if (
+          roundStopReason === 'max_tokens' &&
+          tokenContinuations < MAX_TOKEN_CONTINUATIONS &&
+          !turnCtx.signal.aborted
+        ) {
+          tokenContinuations += 1
+          if (roundText) {
+            messages.push({
+              role: 'assistant',
+              content: [{ type: 'text', text: roundText }],
+              provider: spec.provider,
+              model: spec.id,
+            })
+          }
+          messages.push({
+            role: 'user',
+            content: 'Continue seamlessly from where your previous output was cut off.',
+          })
+          continue
+        }
         break
+      }
+
+      if (round === MAX_TOOL_ROUNDS - 1) {
+        hitRoundLimit = true
       }
 
       const assistantBlocks: CanonicalContentBlock[] = []
@@ -524,6 +553,12 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
           isError: result.isError,
         })
       }
+    }
+
+    if (hitRoundLimit && !turnCtx.signal.aborted) {
+      const capNotice = `\n\n[Reached ${MAX_TOOL_ROUNDS} tool rounds in one turn — send "continue" to keep going]`
+      fullReply += capNotice
+      turnCtx.onStreamDelta?.('text', capNotice)
     }
 
     return fullReply || (turnCtx.signal.aborted ? '[interrupted]' : '(empty response from model)')
