@@ -28,6 +28,7 @@ import {
 } from '@kreeya/protocol'
 import { SessionStore } from '@kreeya/session-store'
 import { DiscoveredSkill, SessionSkillsService, SkillRootSpec } from '@kreeya/skills'
+import { spawnSubagent, SubagentResult, SubagentSpec } from '@kreeya/subagent'
 import { SessionToolsService, ShellToolOutput } from '@kreeya/tools'
 import { ReviewCycleOutcome, ReviewCycleRunners, ReviewCycleSpec } from '@kreeya/workflow-review'
 import { WorkspaceService } from '@kreeya/workspace'
@@ -43,6 +44,7 @@ export interface ToolDiffPayload {
 export interface TurnContext {
   sessionId: string
   rootSessionId: string
+  depth?: number
   sessionCtx: Context
   turn: number
   prompt: string
@@ -55,6 +57,7 @@ export interface TurnContext {
   signal: AbortSignal
   onStreamDelta?: (kind: 'text' | 'thinking', text: string) => void
   onToolDiff?: (payload: ToolDiffPayload) => void
+  spawnChild?: (spec: SubagentSpec) => Promise<SubagentResult>
 }
 
 export type TurnHandler = (ctx: TurnContext) => Promise<string>
@@ -93,7 +96,7 @@ function resolveOrSynthesizeModelSpec(sessionCtx: Context, modelId: string): Mod
 
 function buildLlmToolsForSession(
   tools: SessionToolsService,
-  hasQuestionBroker = false,
+  opts: { hasQuestionBroker?: boolean; canSpawnSubagent?: boolean } = {},
 ): LlmRequest['tools'] {
   const available = new Set(tools.availableToolNames)
   const defs: LlmRequest['tools'] = [
@@ -126,9 +129,21 @@ function buildLlmToolsForSession(
         type: 'object',
         properties: {
           pattern: { type: 'string', description: 'Regular expression pattern.' },
-          subPath: { type: 'string', description: 'Optional subdirectory relative to worktree.' },
+          subPath: { type: 'string', description: 'Optional subdirectory or file relative to worktree.' },
         },
         required: ['pattern'],
+      },
+    },
+    {
+      name: 'load_skill',
+      description:
+        'Read the verified SKILL.md instructions for an approved skill ID (re-verifies SHA-256 pin before returning).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          skillId: { type: 'string', description: 'Approved skill ID to load.' },
+        },
+        required: ['skillId'],
       },
     },
     {
@@ -187,7 +202,21 @@ function buildLlmToolsForSession(
     })
   }
 
-  if (hasQuestionBroker) {
+  if (available.has('gitCommit')) {
+    defs.push({
+      name: 'git_commit',
+      description: 'Stage all changes in the session worktree and create a git commit.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          message: { type: 'string', description: 'Commit message.' },
+        },
+        required: ['message'],
+      },
+    })
+  }
+
+  if (opts.hasQuestionBroker) {
     defs.push({
       name: 'ask_user',
       description:
@@ -207,6 +236,31 @@ function buildLlmToolsForSession(
           },
         },
         required: ['question', 'options'],
+      },
+    })
+  }
+
+  if (opts.canSpawnSubagent) {
+    defs.push({
+      name: 'spawn_subagent',
+      description:
+        'Spawn a depth-limited isolated sub-agent to research the codebase (mode="readonly") or implement changes in its own isolated git worktree (mode="isolated-write").',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          task: { type: 'string', description: 'Clear task description for the sub-agent.' },
+          mode: {
+            type: 'string',
+            enum: ['readonly', 'isolated-write'],
+            description: 'Isolation mode (default "readonly").',
+          },
+          role: {
+            type: 'string',
+            enum: ['coder', 'reviewer'],
+            description: 'Optional sub-agent role.',
+          },
+        },
+        required: ['task'],
       },
     })
   }
@@ -284,7 +338,11 @@ async function executeLlmToolCall(
   signal: AbortSignal,
   worktreePath: string,
   onToolDiff?: (payload: ToolDiffPayload) => void,
-  questionCtx?: { sessionId: string; sessionCtx: Context },
+  extraCtx?: {
+    sessionId: string
+    sessionCtx: Context
+    spawnChild?: (spec: SubagentSpec) => Promise<SubagentResult>
+  },
 ): Promise<{ output: string; isError: boolean }> {
   try {
     switch (name) {
@@ -339,6 +397,12 @@ async function executeLlmToolCall(
           .join('\n')
         return { output: text || '(no matches)', isError: false }
       }
+      case 'load_skill': {
+        const skillId = String(input.skillId ?? '').trim()
+        if (!skillId) return { output: 'load_skill requires a non-empty skillId.', isError: true }
+        const content = await tools.load_skill(skillId)
+        return { output: content.slice(0, 64_000), isError: false }
+      }
       case 'git_status': {
         const st = await tools.gitStatus()
         return { output: st || '(clean)', isError: false }
@@ -346,6 +410,12 @@ async function executeLlmToolCall(
       case 'git_diff': {
         const diff = await tools.gitDiff()
         return { output: diff || '(no changes)', isError: false }
+      }
+      case 'git_commit': {
+        const message = String(input.message ?? '').trim()
+        if (!message) return { output: 'git_commit requires a non-empty message.', isError: true }
+        const sha = await tools.gitCommit(message)
+        return { output: `Committed ${sha}`, isError: false }
       }
       case 'run_shell': {
         const command = String(input.command ?? '')
@@ -367,7 +437,7 @@ async function executeLlmToolCall(
         return { output: combined.slice(0, 32_000), isError: (res.exec?.code ?? 0) !== 0 }
       }
       case 'ask_user': {
-        if (!questionCtx?.sessionCtx.questionBroker) {
+        if (!extraCtx?.sessionCtx.questionBroker) {
           return { output: 'Question broker is not available in this session.', isError: true }
         }
         const question = String(input.question ?? '').trim()
@@ -377,14 +447,35 @@ async function executeLlmToolCall(
         if (!question || rawOptions.length === 0) {
           return { output: 'ask_user requires a non-empty question and options array.', isError: true }
         }
-        const answer = await questionCtx.sessionCtx.questionBroker.askUser({
-          sessionId: questionCtx.sessionId,
+        const answer = await extraCtx.sessionCtx.questionBroker.askUser({
+          sessionId: extraCtx.sessionId,
           question,
           options: rawOptions,
           multiSelect: Boolean(input.multiSelect),
           signal,
         })
         return { output: JSON.stringify(answer), isError: false }
+      }
+      case 'spawn_subagent': {
+        if (!extraCtx?.spawnChild) {
+          return { output: 'Sub-agent spawning is not available at this depth.', isError: true }
+        }
+        const task = String(input.task ?? '').trim()
+        if (!task) return { output: 'spawn_subagent requires a non-empty task.', isError: true }
+        const mode = input.mode === 'isolated-write' ? 'isolated-write' : 'readonly'
+        const role =
+          input.role === 'coder' || input.role === 'reviewer' ? input.role : undefined
+        const sub = await extraCtx.spawnChild({ task, mode, role })
+        return {
+          output: JSON.stringify({
+            sessionId: sub.sessionId,
+            mode,
+            interrupted: sub.interrupted,
+            patchRef: sub.patchRef,
+            finalOutput: sub.finalOutput.slice(0, 32_000),
+          }),
+          isError: sub.interrupted,
+        }
       }
       default:
         return { output: `Unknown tool: ${name}`, isError: true }
@@ -481,7 +572,12 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
   const tailContext =
     turnCtx.tailNotices.length > 0 ? turnCtx.tailNotices.join('\n') : undefined
 
-  const llmTools = buildLlmToolsForSession(tools, Boolean(sessionCtx.questionBroker))
+  const llmTools = buildLlmToolsForSession(tools, {
+    hasQuestionBroker: Boolean(sessionCtx.questionBroker),
+    canSpawnSubagent:
+      Boolean(turnCtx.spawnChild) &&
+      (turnCtx.depth ?? 0) < config.security.maxSubagentDepth,
+  })
   const expandedUserPrompt = await expandAtFileContext(trimmed, tools)
   const messages: CanonicalMessage[] = [
     ...turnCtx.history,
@@ -615,7 +711,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
             turnCtx.signal,
             worktreePath,
             turnCtx.onToolDiff,
-            { sessionId: turnCtx.sessionId, sessionCtx },
+            { sessionId: turnCtx.sessionId, sessionCtx, spawnChild: turnCtx.spawnChild },
           )
           if (
             (tc.name === 'grep_files' || tc.name === 'glob_files' || tc.name === 'read_file') &&
@@ -1067,6 +1163,7 @@ export class ManagedSession {
     const runPromise = this.turnHandler({
       sessionId: this.sessionId,
       rootSessionId: this.state.rootSessionId,
+      depth: this.state.depth,
       sessionCtx: this.sessionCtx,
       turn,
       prompt,
@@ -1079,6 +1176,45 @@ export class ManagedSession {
       signal: abortController.signal,
       onStreamDelta: opts?.onStreamDelta,
       onToolDiff: opts?.onToolDiff,
+      spawnChild: (spec) =>
+        spawnSubagent(
+          this.sessionCtx,
+          {
+            sessionId: this.sessionId,
+            rootSessionId: this.state.rootSessionId,
+            depth: this.state.depth,
+          },
+          this.turnConfigRef.current,
+          {
+            ...spec,
+            readOnlyWorktreePath:
+              spec.mode === 'readonly' ? this.workspace.paths.worktreePath : spec.readOnlyWorktreePath,
+          },
+          this.policy.createRootBreakerBridge(),
+          this.activeChildren,
+          {
+            kreeyaHome: this.kreeyaHome,
+            repoRoot: this.workspace.paths.repoRoot,
+            runner: async (rt) => {
+              const childOutput = await defaultTurnHandler({
+                sessionId: rt.sessionId,
+                rootSessionId: this.state.rootSessionId,
+                depth: this.state.depth + 1,
+                sessionCtx: rt.childCtx,
+                turn: 1,
+                prompt: rt.spec.task,
+                history: [],
+                config: rt.childConfig,
+                tools: rt.childCtx.tools,
+                activeSkills: [],
+                instructions: rt.childCtx.sessionInstructions?.getLoadedInstructions() ?? [],
+                tailNotices: [],
+                signal: rt.signal,
+              })
+              return { finalOutput: childOutput }
+            },
+          },
+        ),
     })
 
     this.activeTurnPromise = runPromise
