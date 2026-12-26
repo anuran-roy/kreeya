@@ -1031,6 +1031,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     thinkingTurn = null
     thinkingBuffer = ''
     thinkingNode = null
+    lastStreamKind = null
+    hasStreamedTextThisTurn = false
     welcomeEntry.content = renderWelcomeEmptyState({
       sessionId: appState.session.sessionId,
       model: activeModel,
@@ -1147,6 +1149,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let thinkingTurn: number | null = null
   let thinkingBuffer = ''
   let thinkingNode: TextRenderable | null = null
+  let lastStreamKind: 'thinking' | 'text' | null = null
+  let hasStreamedTextThisTurn = false
 
   let attached: { detach: () => void } | null = null
 
@@ -1155,9 +1159,17 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       applyUiStateSync(ev)
     } else if (ev.event === 'stream_delta' && ev.kind === 'thinking') {
       loaderPhase = 'reasoning'
-      if (thinkingTurn !== ev.turn || !thinkingNode) {
+      if (lastStreamKind !== 'thinking' || thinkingTurn !== ev.turn || !thinkingNode) {
+        // Finalize any open text block before starting a new interleaved thinking block
+        if (streamingNode) {
+          streamingNode.streaming = false
+          streamingNode.content = streamingBuffer
+          streamingNode = null
+          streamingBuffer = ''
+        }
         thinkingTurn = ev.turn
         thinkingBuffer = ev.text
+        lastStreamKind = 'thinking'
         if (welcomeEntry.visible) welcomeEntry.visible = false
         thinkingNode = new TextRenderable(renderer, {
           id: `transcript-thinking-${++entrySeq}`,
@@ -1178,9 +1190,14 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       renderer.requestRender()
     } else if (ev.event === 'stream_delta' && ev.kind === 'text') {
       loaderPhase = 'streaming'
-      if (streamingTurn !== ev.turn || !streamingNode) {
+      hasStreamedTextThisTurn = true
+      if (lastStreamKind !== 'text' || streamingTurn !== ev.turn || !streamingNode) {
+        // Close the current thinking block so subsequent thinking starts a new interleaved block below
+        thinkingNode = null
+        thinkingBuffer = ''
         streamingTurn = ev.turn
         streamingBuffer = ev.text
+        lastStreamKind = 'text'
         streamingNode = appendTranscript('assistant', streamingBuffer, {
           streaming: true,
         }) as MarkdownRenderable
@@ -1822,7 +1839,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         await openSessionsModal()
       } else if (res.output) {
         // Avoid duplicating assistant text if it was already rendered live via stream_delta
-        if (!streamingNode) {
+        if (!hasStreamedTextThisTurn) {
           appendTranscript('assistant', res.output)
         }
       }
@@ -1838,6 +1855,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       thinkingTurn = null
       thinkingBuffer = ''
       thinkingNode = null
+      lastStreamKind = null
+      hasStreamedTextThisTurn = false
       if (res.shouldExit) {
         shutdownTui()
       }
