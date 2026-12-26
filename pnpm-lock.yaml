@@ -38,6 +38,9 @@ importers:
       '@kreeya/daemon':
         specifier: workspace:*
         version: link:../daemon
+      '@kreeya/llm':
+        specifier: workspace:*
+        version: link:../llm
       '@kreeya/protocol':
         specifier: workspace:*
         version: link:../protocol

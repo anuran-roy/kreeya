@@ -148,11 +148,26 @@ export class KreeyaIpcClient {
   }
 
   configPatch(
-    scope: 'global' | 'repo',
+    scope: 'nearest' | 'global' | 'repo',
     patch: Record<string, unknown>,
     repoRoot?: string,
-  ): Promise<unknown> {
+  ): Promise<{ ok: boolean; writtenPath?: string }> {
     return this.request({ op: 'config_patch', scope, patch, repoRoot })
+  }
+
+  listModels(
+    provider?: 'openrouter' | 'openai' | 'anthropic' | 'google-studio' | 'google-vertex',
+    refresh = false,
+  ): Promise<{
+    providers: Array<{ id: string; label: string }>
+    catalogs: Array<{
+      provider: string
+      source: 'live' | 'builtin'
+      models: Array<{ id: string; provider: string; contextWindow: number }>
+      error?: string
+    }>
+  }> {
+    return this.request({ op: 'list_models', provider, refresh })
   }
 
   slash(sessionId: string, raw: string): Promise<{ kind: string; output?: string; openModal?: string }> {

@@ -1,3 +1,4 @@
+import { BUILTIN_MODEL_CATALOG } from '@kreeya/llm'
 import { PendingSkillSummary } from '@kreeya/protocol'
 import { HistoryEntry } from './history-navigator.js'
 import { BUILTIN_THEMES } from './theme.js'
@@ -12,6 +13,7 @@ export interface SuggestionItem {
 export interface AutoSuggestContext {
   pendingSkills: PendingSkillSummary[]
   themes?: string[]
+  models?: string[]
   history: HistoryEntry[]
 }
 
@@ -92,9 +94,10 @@ export class AutoSuggestEngine {
     }
 
     const themes = ctx.themes ?? Object.keys(BUILTIN_THEMES)
+    const models = ctx.models ?? BUILTIN_MODEL_CATALOG.map((m) => m.id)
 
     if (input.startsWith('/')) {
-      this.items = this.computeSlashSuggestions(input, themes, ctx.pendingSkills).slice(0, 6)
+      this.items = this.computeSlashSuggestions(input, themes, models, ctx.pendingSkills).slice(0, 6)
     } else if (input.length >= 2) {
       this.items = this.computeHistorySuggestions(input, ctx.history).slice(0, 4)
     } else {
@@ -110,6 +113,7 @@ export class AutoSuggestEngine {
   private computeSlashSuggestions(
     input: string,
     themes: string[],
+    models: string[],
     pendingSkills: PendingSkillSummary[],
   ): SuggestionItem[] {
     const spaceIdx = input.indexOf(' ')
@@ -127,6 +131,17 @@ export class AutoSuggestEngine {
 
     const cmd = input.slice(0, spaceIdx).toLowerCase()
     const argPrefix = input.slice(spaceIdx + 1).trim().toLowerCase()
+
+    if (cmd === '/model') {
+      return models
+        .filter((m) => m.toLowerCase().includes(argPrefix))
+        .map((m) => ({
+          value: `/model ${m}`,
+          label: `/model ${m}`,
+          description: `Select model (writes to nearest config.json)`,
+          kind: 'arg',
+        }))
+    }
 
     if (cmd === '/theme') {
       return themes

@@ -8,10 +8,13 @@ declare module 'cordis' {
   }
 }
 
-const ENV_FALLBACKS: Record<string, string> = {
-  anthropic: 'ANTHROPIC_API_KEY',
-  openai: 'OPENAI_API_KEY',
-  google: 'GEMINI_API_KEY',
+const ENV_FALLBACKS: Record<string, string[]> = {
+  openrouter: ['OPENROUTER_API_KEY'],
+  anthropic: ['ANTHROPIC_API_KEY'],
+  openai: ['OPENAI_API_KEY'],
+  google: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+  'google-studio': ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+  'google-vertex': ['GOOGLE_VERTEX_ACCESS_TOKEN', 'GOOGLE_CLOUD_ACCESS_TOKEN'],
 }
 
 export class AuthStoreService extends Service {
@@ -52,8 +55,11 @@ export class AuthStoreService extends Service {
   async resolveSecret(authRef: string): Promise<string | undefined> {
     const stored = await this.readAll()
     if (stored[authRef]) return stored[authRef]
-    const envVar = ENV_FALLBACKS[authRef] ?? authRef
-    return process.env[envVar]
+    const envVars = ENV_FALLBACKS[authRef] ?? [authRef]
+    for (const v of envVars) {
+      if (process.env[v]) return process.env[v]
+    }
+    return undefined
   }
 
   async setSecret(provider: string, token: string): Promise<void> {
@@ -71,8 +77,8 @@ export class AuthStoreService extends Service {
   async listConfiguredProviders(): Promise<string[]> {
     const stored = await this.readAll()
     const names = new Set(Object.keys(stored))
-    for (const [provider, envVar] of Object.entries(ENV_FALLBACKS)) {
-      if (process.env[envVar]) names.add(provider)
+    for (const [provider, envVars] of Object.entries(ENV_FALLBACKS)) {
+      if (envVars.some((v) => Boolean(process.env[v]))) names.add(provider)
     }
     return [...names].sort()
   }

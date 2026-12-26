@@ -55,8 +55,15 @@ export const IpcRequestSchema = z.discriminatedUnion('op', [
   }),
   z.object({ op: z.literal('reload_config') }),
   z.object({
+    op: z.literal('list_models'),
+    provider: z
+      .enum(['openrouter', 'openai', 'anthropic', 'google-studio', 'google-vertex'])
+      .optional(),
+    refresh: z.boolean().default(false),
+  }),
+  z.object({
     op: z.literal('config_patch'),
-    scope: z.enum(['global', 'repo']),
+    scope: z.enum(['nearest', 'global', 'repo']),
     repoRoot: z.string().optional(),
     patch: z.record(z.string(), z.unknown()),
   }),
