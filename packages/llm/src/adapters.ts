@@ -220,6 +220,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         max_tokens: req.model.maxOutputTokens,
         stream: true,
         stream_options: { include_usage: true },
+        ...(this.id === 'openrouter' ? { usage: { include: true } } : {}),
         messages: buildOpenAiMessages(req),
         ...(req.tools.length > 0
           ? {
@@ -265,6 +266,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           usage?: {
             prompt_tokens?: number
             completion_tokens?: number
+            cost?: number
             prompt_tokens_details?: { cached_tokens?: number }
             completion_tokens_details?: { reasoning_tokens?: number }
           }
@@ -281,6 +283,9 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           usage.cachedTokens = chunk.usage.prompt_tokens_details?.cached_tokens ?? usage.cachedTokens
           usage.reasoningTokens =
             chunk.usage.completion_tokens_details?.reasoning_tokens ?? usage.reasoningTokens
+          if (typeof chunk.usage.cost === 'number' && Number.isFinite(chunk.usage.cost)) {
+            usage.costUsd = chunk.usage.cost
+          }
         }
 
         const choice = chunk.choices?.[0]
@@ -336,7 +341,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         }
         finish_reason?: string
       }>
-      usage?: { prompt_tokens?: number; completion_tokens?: number }
+      usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: number }
     }
 
     const choice = body.choices?.[0]
@@ -365,6 +370,9 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         outputTokens: body.usage?.completion_tokens ?? 0,
         cachedTokens: 0,
         reasoningTokens: 0,
+        ...(typeof body.usage?.cost === 'number' && Number.isFinite(body.usage.cost)
+          ? { costUsd: body.usage.cost }
+          : {}),
       },
     }
   }
