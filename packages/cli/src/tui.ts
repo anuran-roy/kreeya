@@ -563,6 +563,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       questionOtherBox.visible = questionCtrl.otherInputActive
       questionFooterText.content = questionCtrl.renderFooter(innerWidth)
     }
+    renderer.requestRender()
   }
 
   const refreshSuggestions = () => {
@@ -572,6 +573,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     })
     suggestBox.visible = autoSuggest.isOpen && !settingsModalBox.visible
     suggestText.content = autoSuggest.formatPopup()
+    renderer.requestRender()
   }
 
   const applyTheme = (theme: KreeyaTheme) => {
@@ -875,6 +877,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       fg: colorMap[role],
     })
     transcriptBox.add(item)
+    transcriptBox.scrollBy(10_000)
+    renderer.requestRender()
+    return item
   }
 
   const applyUiStateSync = (ev: Extract<DaemonPushEvent, { event: 'ui_state_sync' }>) => {
@@ -917,10 +922,25 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     appendTranscript(initial.role, initial.text)
   }
 
+  let streamingTurn: number | null = null
+  let streamingBuffer = ''
+  let streamingNode: TextRenderable | null = null
+
   const attached = await opts.client
     .attach(opts.session.sessionId, (ev: DaemonPushEvent) => {
       if (ev.event === 'ui_state_sync') {
         applyUiStateSync(ev)
+      } else if (ev.event === 'stream_delta' && ev.kind === 'text') {
+        if (streamingTurn !== ev.turn || !streamingNode) {
+          streamingTurn = ev.turn
+          streamingBuffer = ev.text
+          streamingNode = appendTranscript('assistant', streamingBuffer)
+        } else {
+          streamingBuffer += ev.text
+          streamingNode.content = `${streamingBuffer}\n`
+          transcriptBox.scrollBy(10_000)
+          renderer.requestRender()
+        }
       } else if (ev.event === 'ui_config_updated') {
         activeUiPrefs = UiPreferencesSchema.parse(ev.ui)
         void resolveEffectiveTheme({
@@ -1400,8 +1420,14 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       } else if (res.openModal === 'models') {
         openModelPickerModal(false)
       } else if (res.output) {
-        appendTranscript('assistant', res.output)
+        // Avoid duplicating assistant text if it was already rendered live via stream_delta
+        if (!streamingNode) {
+          appendTranscript('assistant', res.output)
+        }
       }
+      streamingTurn = null
+      streamingBuffer = ''
+      streamingNode = null
       if (res.shouldExit) {
         process.stdout.off('resize', onStdoutResize)
         if (resizeTimer) clearTimeout(resizeTimer)
@@ -1418,5 +1444,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   })
 
   promptInput.focus()
+  refreshChrome()
+  renderer.requestRender()
   await exitPromise
 }
