@@ -282,3 +282,92 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
     }
   }
 }
+
+export class GoogleGenAiAdapter implements ProviderAdapter {
+  constructor(public readonly id: 'google-studio' | 'google-vertex' = 'google-studio') {}
+
+  async *stream(req: LlmRequest, apiKey: string | undefined): AsyncIterable<LlmStreamEvent> {
+    const prefix = `${this.id}/`
+    const modelName = req.model.id.startsWith(prefix) ? req.model.id.slice(prefix.length) : req.model.id
+    const safe = sanitizeMessagesForProvider(req.messages, this.id)
+
+    const contents = safe
+      .filter((m) => m.role === 'user' || m.role === 'assistant')
+      .map((m) => {
+        if (m.role === 'user') {
+          const text = typeof m.content === 'string' ? m.content : m.content.map((c) => c.text).join('\n')
+          return { role: 'user', parts: [{ text }] }
+        }
+        const text = m.content
+          .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+          .map((b) => b.text)
+          .join('')
+        return { role: 'model', parts: [{ text: text || '(continued)' }] }
+      })
+
+    const systemText = req.tailContext
+      ? `${req.systemPrefix}\n\n${req.tailContext}`
+      : req.systemPrefix
+
+    const payload = {
+      ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
+      contents,
+      generationConfig: {
+        temperature: req.temperature ?? 0.2,
+        maxOutputTokens: req.model.maxOutputTokens,
+      },
+    }
+
+    let url: string
+    const headers: Record<string, string> = { 'content-type': 'application/json' }
+    if (this.id === 'google-studio') {
+      const base = (req.model.baseUrl ?? 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, '')
+      url = `${base}/models/${encodeURIComponent(modelName)}:generateContent${apiKey ? `?key=${encodeURIComponent(apiKey)}` : ''}`
+    } else {
+      const base = (req.model.baseUrl ?? 'https://us-central1-aiplatform.googleapis.com/v1').replace(/\/$/, '')
+      const project = process.env.GOOGLE_CLOUD_PROJECT ?? 'default-project'
+      const location = process.env.GOOGLE_CLOUD_LOCATION ?? 'us-central1'
+      url = `${base}/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodeURIComponent(modelName)}:generateContent`
+      if (apiKey) headers.authorization = `Bearer ${apiKey}`
+    }
+
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      signal: req.signal,
+      body: JSON.stringify(payload),
+    })
+
+    if (!res.ok) {
+      throw classifyLlmHttpError(res.status, await res.text(), res.headers.get('retry-after'))
+    }
+
+    const body = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+      usageMetadata?: {
+        promptTokenCount?: number
+        candidatesTokenCount?: number
+        cachedContentTokenCount?: number
+      }
+    }
+
+    const text =
+      body.candidates?.[0]?.content?.parts
+        ?.map((p) => p.text ?? '')
+        .join('') ?? ''
+    if (text) {
+      yield { type: 'text_delta', text }
+    }
+
+    yield {
+      type: 'done',
+      stopReason: 'stop',
+      usage: {
+        inputTokens: body.usageMetadata?.promptTokenCount ?? 0,
+        outputTokens: body.usageMetadata?.candidatesTokenCount ?? 0,
+        cachedTokens: body.usageMetadata?.cachedContentTokenCount ?? 0,
+        reasoningTokens: 0,
+      },
+    }
+  }
+}

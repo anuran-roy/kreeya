@@ -1,0 +1,440 @@
+import { ModelSpec } from './service.js'
+
+export type SupportedProviderId =
+  | 'openrouter'
+  | 'openai'
+  | 'anthropic'
+  | 'google-studio'
+  | 'google-vertex'
+
+export interface ProviderMetadata {
+  id: SupportedProviderId
+  label: string
+  authRef: string
+  defaultBaseUrl: string
+  supportsLiveFetch: boolean
+}
+
+export const SUPPORTED_PROVIDERS: ProviderMetadata[] = [
+  {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    authRef: 'openrouter',
+    defaultBaseUrl: 'https://openrouter.ai/api/v1',
+    supportsLiveFetch: true,
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI',
+    authRef: 'openai',
+    defaultBaseUrl: 'https://api.openai.com/v1',
+    supportsLiveFetch: true,
+  },
+  {
+    id: 'anthropic',
+    label: 'Anthropic',
+    authRef: 'anthropic',
+    defaultBaseUrl: 'https://api.anthropic.com',
+    supportsLiveFetch: true,
+  },
+  {
+    id: 'google-studio',
+    label: 'Google (Gemini Studio)',
+    authRef: 'google-studio',
+    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    supportsLiveFetch: true,
+  },
+  {
+    id: 'google-vertex',
+    label: 'Google (Vertex AI)',
+    authRef: 'google-vertex',
+    defaultBaseUrl: 'https://us-central1-aiplatform.googleapis.com/v1',
+    supportsLiveFetch: false,
+  },
+]
+
+export const BUILTIN_MODEL_CATALOG: ModelSpec[] = [
+  // OpenRouter
+  {
+    id: 'openrouter/anthropic/claude-sonnet-4',
+    provider: 'openrouter',
+    api: 'openai-completions',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    authRef: 'openrouter',
+    contextWindow: 200_000,
+    maxOutputTokens: 16_384,
+    supportsThinking: true,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 3, output: 15, cachedInput: 0.3 },
+  },
+  {
+    id: 'openrouter/openai/gpt-4.1',
+    provider: 'openrouter',
+    api: 'openai-completions',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    authRef: 'openrouter',
+    contextWindow: 1_000_000,
+    maxOutputTokens: 32_768,
+    supportsThinking: false,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 2, output: 8, cachedInput: 0.5 },
+  },
+  {
+    id: 'openrouter/google/gemini-2.5-pro',
+    provider: 'openrouter',
+    api: 'openai-completions',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    authRef: 'openrouter',
+    contextWindow: 1_000_000,
+    maxOutputTokens: 65_536,
+    supportsThinking: true,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 1.25, output: 10 },
+  },
+  {
+    id: 'openrouter/deepseek/deepseek-r1',
+    provider: 'openrouter',
+    api: 'openai-completions',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    authRef: 'openrouter',
+    contextWindow: 128_000,
+    maxOutputTokens: 16_384,
+    supportsThinking: true,
+    cacheStyle: 'none',
+    pricingPerMTok: { input: 0.55, output: 2.19 },
+  },
+
+  // OpenAI
+  {
+    id: 'openai/gpt-4.1',
+    provider: 'openai',
+    api: 'openai-completions',
+    baseUrl: 'https://api.openai.com/v1',
+    authRef: 'openai',
+    contextWindow: 1_000_000,
+    maxOutputTokens: 32_768,
+    supportsThinking: false,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 2, output: 8, cachedInput: 0.5 },
+  },
+  {
+    id: 'openai/gpt-4.1-mini',
+    provider: 'openai',
+    api: 'openai-completions',
+    baseUrl: 'https://api.openai.com/v1',
+    authRef: 'openai',
+    contextWindow: 1_000_000,
+    maxOutputTokens: 32_768,
+    supportsThinking: false,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 0.4, output: 1.6, cachedInput: 0.1 },
+  },
+  {
+    id: 'openai/o3',
+    provider: 'openai',
+    api: 'openai-completions',
+    baseUrl: 'https://api.openai.com/v1',
+    authRef: 'openai',
+    contextWindow: 200_000,
+    maxOutputTokens: 100_000,
+    supportsThinking: true,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 2, output: 8, cachedInput: 0.5 },
+  },
+  {
+    id: 'openai/o4-mini',
+    provider: 'openai',
+    api: 'openai-completions',
+    baseUrl: 'https://api.openai.com/v1',
+    authRef: 'openai',
+    contextWindow: 200_000,
+    maxOutputTokens: 100_000,
+    supportsThinking: true,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 1.1, output: 4.4, cachedInput: 0.275 },
+  },
+
+  // Anthropic
+  {
+    id: 'anthropic/claude-opus-4-1',
+    provider: 'anthropic',
+    api: 'anthropic-messages',
+    baseUrl: 'https://api.anthropic.com',
+    authRef: 'anthropic',
+    contextWindow: 200_000,
+    maxOutputTokens: 32_000,
+    supportsThinking: true,
+    cacheStyle: 'anthropic-breakpoints',
+    pricingPerMTok: { input: 15, output: 75, cachedInput: 1.5 },
+  },
+  {
+    id: 'anthropic/claude-sonnet-4-5',
+    provider: 'anthropic',
+    api: 'anthropic-messages',
+    baseUrl: 'https://api.anthropic.com',
+    authRef: 'anthropic',
+    contextWindow: 200_000,
+    maxOutputTokens: 64_000,
+    supportsThinking: true,
+    cacheStyle: 'anthropic-breakpoints',
+    pricingPerMTok: { input: 3, output: 15, cachedInput: 0.3 },
+  },
+  {
+    id: 'anthropic/claude-haiku-4-5',
+    provider: 'anthropic',
+    api: 'anthropic-messages',
+    baseUrl: 'https://api.anthropic.com',
+    authRef: 'anthropic',
+    contextWindow: 200_000,
+    maxOutputTokens: 16_384,
+    supportsThinking: false,
+    cacheStyle: 'anthropic-breakpoints',
+    pricingPerMTok: { input: 0.8, output: 4, cachedInput: 0.08 },
+  },
+
+  // Google Gemini Studio (AI Studio / Generative Language API)
+  {
+    id: 'google-studio/gemini-2.5-pro',
+    provider: 'google-studio',
+    api: 'google-genai',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    authRef: 'google-studio',
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    supportsThinking: true,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 1.25, output: 10 },
+  },
+  {
+    id: 'google-studio/gemini-2.5-flash',
+    provider: 'google-studio',
+    api: 'google-genai',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    authRef: 'google-studio',
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    supportsThinking: true,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 0.15, output: 0.6 },
+  },
+  {
+    id: 'google-studio/gemini-2.5-flash-lite',
+    provider: 'google-studio',
+    api: 'google-genai',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    authRef: 'google-studio',
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    supportsThinking: false,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 0.075, output: 0.3 },
+  },
+
+  // Google Vertex AI
+  {
+    id: 'google-vertex/gemini-2.5-pro',
+    provider: 'google-vertex',
+    api: 'google-genai',
+    baseUrl: 'https://us-central1-aiplatform.googleapis.com/v1',
+    authRef: 'google-vertex',
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    supportsThinking: true,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 1.25, output: 10 },
+  },
+  {
+    id: 'google-vertex/gemini-2.5-flash',
+    provider: 'google-vertex',
+    api: 'google-genai',
+    baseUrl: 'https://us-central1-aiplatform.googleapis.com/v1',
+    authRef: 'google-vertex',
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    supportsThinking: true,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 0.15, output: 0.6 },
+  },
+  {
+    id: 'google-vertex/gemini-2.0-flash',
+    provider: 'google-vertex',
+    api: 'google-genai',
+    baseUrl: 'https://us-central1-aiplatform.googleapis.com/v1',
+    authRef: 'google-vertex',
+    contextWindow: 1_048_576,
+    maxOutputTokens: 8_192,
+    supportsThinking: false,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 0.1, output: 0.4 },
+  },
+]
+
+export interface FetchProviderModelsResult {
+  provider: SupportedProviderId
+  source: 'live' | 'builtin'
+  models: ModelSpec[]
+  error?: string
+}
+
+export async function fetchProviderModels(opts: {
+  provider: SupportedProviderId
+  apiKey?: string
+  baseUrl?: string
+  signal?: AbortSignal
+}): Promise<FetchProviderModelsResult> {
+  const builtin = BUILTIN_MODEL_CATALOG.filter((m) => m.provider === opts.provider)
+  const meta = SUPPORTED_PROVIDERS.find((p) => p.id === opts.provider)
+  if (!meta || !meta.supportsLiveFetch) {
+    return { provider: opts.provider, source: 'builtin', models: builtin }
+  }
+
+  const base = (opts.baseUrl ?? meta.defaultBaseUrl).replace(/\/$/, '')
+  const signal = opts.signal ?? AbortSignal.timeout(5_000)
+
+  try {
+    if (opts.provider === 'openrouter') {
+      const headers: Record<string, string> = {}
+      if (opts.apiKey) headers.authorization = `Bearer ${opts.apiKey}`
+      const res = await fetch(`${base}/models`, { headers, signal })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const body = (await res.json()) as {
+        data?: Array<{ id: string; context_length?: number }>
+      }
+      const models: ModelSpec[] = (body.data ?? []).slice(0, 50).map((m) => ({
+        id: `openrouter/${m.id}`,
+        provider: 'openrouter',
+        api: 'openai-completions',
+        baseUrl: base,
+        authRef: 'openrouter',
+        contextWindow: m.context_length ?? 128_000,
+        maxOutputTokens: 16_384,
+        supportsThinking: /r1|thinking|claude|gemini-2\.5/i.test(m.id),
+        cacheStyle: 'auto-prefix',
+        pricingPerMTok: { input: 0, output: 0 },
+      }))
+      return models.length > 0
+        ? { provider: opts.provider, source: 'live', models }
+        : { provider: opts.provider, source: 'builtin', models: builtin }
+    }
+
+    if (opts.provider === 'openai') {
+      if (!opts.apiKey) {
+        return {
+          provider: opts.provider,
+          source: 'builtin',
+          models: builtin,
+          error: 'No OpenAI API key configured; showing built-in catalog',
+        }
+      }
+      const res = await fetch(`${base}/models`, {
+        headers: { authorization: `Bearer ${opts.apiKey}` },
+        signal,
+      })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const body = (await res.json()) as { data?: Array<{ id: string }> }
+      const filtered = (body.data ?? [])
+        .map((m) => m.id)
+        .filter((id) => /^(gpt-|o1|o3|o4|chatgpt-)/i.test(id))
+        .sort()
+        .slice(0, 40)
+      const models: ModelSpec[] = filtered.map((id) => ({
+        id: `openai/${id}`,
+        provider: 'openai',
+        api: 'openai-completions',
+        baseUrl: base,
+        authRef: 'openai',
+        contextWindow: 128_000,
+        maxOutputTokens: 16_384,
+        supportsThinking: /^o[134]/i.test(id),
+        cacheStyle: 'auto-prefix',
+        pricingPerMTok: { input: 0, output: 0 },
+      }))
+      return models.length > 0
+        ? { provider: opts.provider, source: 'live', models }
+        : { provider: opts.provider, source: 'builtin', models: builtin }
+    }
+
+    if (opts.provider === 'anthropic') {
+      if (!opts.apiKey) {
+        return {
+          provider: opts.provider,
+          source: 'builtin',
+          models: builtin,
+          error: 'No Anthropic API key configured; showing built-in catalog',
+        }
+      }
+      const res = await fetch(`${base}/v1/models`, {
+        headers: { 'x-api-key': opts.apiKey, 'anthropic-version': '2023-06-01' },
+        signal,
+      })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const body = (await res.json()) as { data?: Array<{ id: string }> }
+      const models: ModelSpec[] = (body.data ?? []).slice(0, 40).map((m) => ({
+        id: `anthropic/${m.id}`,
+        provider: 'anthropic',
+        api: 'anthropic-messages',
+        baseUrl: base,
+        authRef: 'anthropic',
+        contextWindow: 200_000,
+        maxOutputTokens: 16_384,
+        supportsThinking: /opus-4|sonnet-4|3-7/i.test(m.id),
+        cacheStyle: 'anthropic-breakpoints',
+        pricingPerMTok: { input: 0, output: 0 },
+      }))
+      return models.length > 0
+        ? { provider: opts.provider, source: 'live', models }
+        : { provider: opts.provider, source: 'builtin', models: builtin }
+    }
+
+    if (opts.provider === 'google-studio') {
+      if (!opts.apiKey) {
+        return {
+          provider: opts.provider,
+          source: 'builtin',
+          models: builtin,
+          error: 'No Gemini Studio API key configured; showing built-in catalog',
+        }
+      }
+      const res = await fetch(`${base}/models?key=${encodeURIComponent(opts.apiKey)}`, { signal })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const body = (await res.json()) as {
+        models?: Array<{
+          name: string
+          inputTokenLimit?: number
+          outputTokenLimit?: number
+          supportedGenerationMethods?: string[]
+        }>
+      }
+      const models: ModelSpec[] = (body.models ?? [])
+        .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
+        .slice(0, 40)
+        .map((m) => {
+          const shortName = m.name.replace(/^models\//, '')
+          return {
+            id: `google-studio/${shortName}`,
+            provider: 'google-studio',
+            api: 'google-genai',
+            baseUrl: base,
+            authRef: 'google-studio',
+            contextWindow: m.inputTokenLimit ?? 1_048_576,
+            maxOutputTokens: m.outputTokenLimit ?? 8_192,
+            supportsThinking: /2\.5|thinking/i.test(shortName),
+            cacheStyle: 'auto-prefix',
+            pricingPerMTok: { input: 0, output: 0 },
+          }
+        })
+      return models.length > 0
+        ? { provider: opts.provider, source: 'live', models }
+        : { provider: opts.provider, source: 'builtin', models: builtin }
+    }
+
+    return { provider: opts.provider, source: 'builtin', models: builtin }
+  } catch (err) {
+    return {
+      provider: opts.provider,
+      source: 'builtin',
+      models: builtin,
+      error: `Live model fetch failed (${(err as Error).message}); showing built-in catalog`,
+    }
+  }
+}

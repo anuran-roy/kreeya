@@ -5,7 +5,16 @@ import path from 'node:path'
 import { Context } from 'cordis'
 import { ConfigReloadResult, ConfigService } from '@kreeya/config'
 import { ControlBus } from '@kreeya/control-bus'
-import { AnthropicMessagesAdapter, LlmService, OpenAICompatibleAdapter } from '@kreeya/llm'
+import {
+  AnthropicMessagesAdapter,
+  BUILTIN_MODEL_CATALOG,
+  fetchProviderModels,
+  GoogleGenAiAdapter,
+  LlmService,
+  OpenAICompatibleAdapter,
+  SUPPORTED_PROVIDERS,
+  SupportedProviderId,
+} from '@kreeya/llm'
 import { DaemonPushEvent, IpcRequestSchema, IpcResponse } from '@kreeya/protocol'
 import { NonoCliSandbox } from '@kreeya/sandbox-nono'
 import { rehydrateAllSessions } from '@kreeya/session-store'
@@ -72,9 +81,15 @@ export class KreeyaDaemon {
       })
     })
     this.llm = new LlmService(this.rootCtx, (authRef) => this.authStore.resolveSecret(authRef))
+    this.llm.registerAdapter(new OpenAICompatibleAdapter('openrouter', 'https://openrouter.ai/api/v1'))
     this.llm.registerAdapter(new OpenAICompatibleAdapter('openai'))
     this.llm.registerAdapter(new OpenAICompatibleAdapter('local', 'http://127.0.0.1:8787/v1'))
     this.llm.registerAdapter(new AnthropicMessagesAdapter())
+    this.llm.registerAdapter(new GoogleGenAiAdapter('google-studio'))
+    this.llm.registerAdapter(new GoogleGenAiAdapter('google-vertex'))
+    for (const spec of BUILTIN_MODEL_CATALOG) {
+      this.llm.registerModel(spec)
+    }
 
     if (opts.enableReviewWorkflow !== false) {
       new ReviewWorkflowService(this.rootCtx, opts.reviewRunners)
@@ -369,7 +384,7 @@ export class KreeyaDaemon {
         return { kind: 'control', output: `Current model: ${prev}` }
       }
       const res = await this.config.applyConfigPatch(
-        'global',
+        'nearest',
         { preferences: { model: args } },
         session.workspace.paths.repoRoot,
       )
@@ -384,7 +399,9 @@ export class KreeyaDaemon {
       }
       return {
         kind: 'control',
-        output: res.ok ? `Model set to "${args}" (effective next turn).` : `Failed to set model.`,
+        output: res.ok
+          ? `Model set to "${args}" (saved to ${res.writtenPath ?? 'config.json'}, effective next turn).`
+          : `Failed to set model.`,
       }
     })
 
@@ -570,6 +587,38 @@ export class KreeyaDaemon {
             return { ok: true, data: { kind: 'prompt_template', output: turnRes.response, turn: turnRes } }
           }
           return { ok: true, data: res }
+        }
+
+        case 'list_models': {
+          const providers: SupportedProviderId[] = req.provider
+            ? [req.provider]
+            : SUPPORTED_PROVIDERS.map((p) => p.id)
+
+          const results = []
+          for (const provider of providers) {
+            if (req.refresh) {
+              const apiKey = await this.authStore.resolveSecret(provider)
+              const fetched = await fetchProviderModels({ provider, apiKey })
+              for (const m of fetched.models) {
+                this.llm.registerModel(m)
+              }
+              results.push(fetched)
+            } else {
+              const cached = this.llm.listModels().filter((m) => m.provider === provider)
+              results.push({
+                provider,
+                source: 'builtin' as const,
+                models: cached,
+              })
+            }
+          }
+          return {
+            ok: true,
+            data: {
+              providers: SUPPORTED_PROVIDERS,
+              catalogs: results,
+            },
+          }
         }
 
         case 'config_patch': {

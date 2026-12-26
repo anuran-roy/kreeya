@@ -24,6 +24,7 @@ export interface ConfigReloadResult {
   signal: ConfigDiffSignal | { level: 'error'; reason: string }
   snapshot: ConfigSnapshot
   warnings: string[]
+  writtenPath?: string
 }
 
 export function expandHome(p: string, homeDir = os.homedir()): string {
@@ -147,19 +148,58 @@ export class ConfigService extends Service {
   }
 
   /**
-   * Validates and atomically writes a config patch for global or repo scope.
+   * Resolves the nearest existing `.kreeya/config.json` walking upward from `repoRoot`,
+   * falling back to `~/.kreeya/config.json` when no repo/parent config exists.
+   */
+  resolveNearestConfigTarget(repoRoot = this.opts.repoRoot): {
+    scope: 'global' | 'repo'
+    path: string
+    repoDir?: string
+  } {
+    if (repoRoot) {
+      let cur = path.resolve(repoRoot)
+      const homeKreeya = path.resolve(this.opts.kreeyaHome)
+      while (true) {
+        const candidate = path.join(cur, '.kreeya', 'config.json')
+        if (path.dirname(candidate) !== homeKreeya && fs.existsSync(candidate)) {
+          return { scope: 'repo', path: candidate, repoDir: cur }
+        }
+        const parent = path.dirname(cur)
+        if (parent === cur) break
+        cur = parent
+      }
+    }
+    return {
+      scope: 'global',
+      path: path.join(this.opts.kreeyaHome, 'config.json'),
+    }
+  }
+
+  /**
+   * Validates and atomically writes a config patch for nearest, global, or repo scope.
    * Rejects non-monotonic security escalations before writing to disk.
    */
   async applyConfigPatch(
-    scope: 'global' | 'repo',
+    scope: 'nearest' | 'global' | 'repo',
     patch: Record<string, unknown>,
     repoRoot = this.opts.repoRoot,
   ): Promise<ConfigReloadResult> {
+    const resolvedTarget =
+      scope === 'nearest'
+        ? this.resolveNearestConfigTarget(repoRoot)
+        : scope === 'global'
+          ? { scope: 'global' as const, path: path.join(this.opts.kreeyaHome, 'config.json') }
+          : {
+              scope: 'repo' as const,
+              path: repoRoot ? path.join(repoRoot, '.kreeya', 'config.json') : '',
+              repoDir: repoRoot,
+            }
+
     const globalPath = path.join(this.opts.kreeyaHome, 'config.json')
     const globalRaw = (await this.readJsonFile(globalPath)) ?? {}
     const globalCfg = KreeyaConfigSchema.parse(globalRaw)
 
-    if (scope === 'global') {
+    if (resolvedTarget.scope === 'global') {
       const mergedGlobal = deepMergeObjects(globalRaw, patch)
       try {
         KreeyaConfigSchema.parse(mergedGlobal)
@@ -172,10 +212,12 @@ export class ConfigService extends Service {
         }
       }
       await this.writeJsonAtomic(globalPath, mergedGlobal)
-      return this.loadAndStage(repoRoot)
+      const res = await this.loadAndStage(repoRoot)
+      return { ...res, writtenPath: globalPath }
     }
 
-    if (!repoRoot) {
+    const targetRepoDir = resolvedTarget.repoDir ?? repoRoot
+    if (!targetRepoDir) {
       return {
         ok: false,
         signal: { level: 'error', reason: 'repoRoot is required for repo-scoped config_patch' },
@@ -184,8 +226,8 @@ export class ConfigService extends Service {
       }
     }
 
-    const trusted = await this.isTrustedRepo(repoRoot)
-    const repoPath = path.join(repoRoot, '.kreeya', 'config.json')
+    const trusted = await this.isTrustedRepo(targetRepoDir)
+    const repoPath = resolvedTarget.path
     const existingRepoRaw = (await this.readJsonFile(repoPath)) ?? {}
     const candidateRepoRaw = deepMergeObjects(existingRepoRaw, patch)
 
@@ -204,7 +246,8 @@ export class ConfigService extends Service {
     }
 
     await this.writeJsonAtomic(repoPath, candidateRepoRaw)
-    return this.loadAndStage(repoRoot)
+    const res = await this.loadAndStage(targetRepoDir)
+    return { ...res, writtenPath: repoPath }
   }
 
   async loadAndStage(repoRoot = this.opts.repoRoot): Promise<ConfigReloadResult> {
