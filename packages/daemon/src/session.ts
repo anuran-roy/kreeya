@@ -300,9 +300,10 @@ async function executeLlmToolCall(
         return { output: files.join('\n') || '(no matches)', isError: false }
       }
       case 'grep_files': {
+        const targetPath = input.subPath ?? input.path
         const matches = await tools.grep(
           String(input.pattern ?? ''),
-          input.subPath ? String(input.subPath) : '.',
+          targetPath ? String(targetPath) : '.',
         )
         const text = matches
           .slice(0, 100)
@@ -442,6 +443,9 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
   const MAX_TOKEN_CONTINUATIONS = 3
   let tokenContinuations = 0
   let hitRoundLimit = false
+  const exactToolCallCounts = new Map<string, number>()
+  let lastToolName = ''
+  let consecutiveSameToolCount = 0
 
   let fullReply = ''
   try {
@@ -528,19 +532,52 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
 
       for (const tc of roundToolCalls) {
         const targetPreview =
-          typeof tc.input.path === 'string'
-            ? tc.input.path
-            : typeof tc.input.command === 'string'
-              ? tc.input.command
-              : ''
-        const result = await executeLlmToolCall(
-          tools,
-          tc.name,
-          tc.input,
-          turnCtx.signal,
-          worktreePath,
-          turnCtx.onToolDiff,
-        )
+          tc.name === 'grep_files'
+            ? `${String(tc.input.subPath ?? tc.input.path ?? '.')} · /${String(tc.input.pattern ?? '')}/`
+            : typeof tc.input.path === 'string'
+              ? tc.input.path
+              : typeof tc.input.command === 'string'
+                ? tc.input.command
+                : ''
+
+        // Doom-loop guard: block repeated identical tool calls and warn on long search streaks
+        const callSignature = `${tc.name}:${JSON.stringify(tc.input)}`
+        const prevExact = exactToolCallCounts.get(callSignature) ?? 0
+        exactToolCallCounts.set(callSignature, prevExact + 1)
+
+        if (tc.name === lastToolName) {
+          consecutiveSameToolCount += 1
+        } else {
+          lastToolName = tc.name
+          consecutiveSameToolCount = 1
+        }
+
+        let result: { output: string; isError: boolean }
+        if (prevExact >= 2) {
+          result = {
+            output: `[loop-guard] Blocked repeated identical call to ${tc.name} (called ${prevExact + 1} times with the same arguments). Use the information already gathered, try a different tool/arguments, or finish your response.`,
+            isError: true,
+          }
+        } else {
+          result = await executeLlmToolCall(
+            tools,
+            tc.name,
+            tc.input,
+            turnCtx.signal,
+            worktreePath,
+            turnCtx.onToolDiff,
+          )
+          if (
+            (tc.name === 'grep_files' || tc.name === 'glob_files' || tc.name === 'read_file') &&
+            consecutiveSameToolCount >= 8
+          ) {
+            result = {
+              output: `${result.output}\n\n[loop-guard] You have called ${tc.name} ${consecutiveSameToolCount} times in a row. Stop searching and proceed with your edit or final response.`,
+              isError: result.isError,
+            }
+          }
+        }
+
         const notice = `\n> tool \`${tc.name}\`${targetPreview ? ` (${targetPreview})` : ''}: ${result.isError ? `error — ${result.output}` : 'ok'}\n\n`
         fullReply += notice
         turnCtx.onStreamDelta?.('text', notice)

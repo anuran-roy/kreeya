@@ -601,4 +601,102 @@ describe('End-to-end LLM turn execution & live stream_delta + usage sync', () =>
     expect(await fs.readFile(path.join(session.worktreePath, 'a.txt'), 'utf8')).toBe('alpha')
     expect(await fs.readFile(path.join(session.worktreePath, 'b.txt'), 'utf8')).toBe('beta')
   })
+
+  it('scopes grep_files by path alias and blocks repeated identical tool calls with [loop-guard]', async () => {
+    let round = 0
+    const seenToolOutputs: string[] = []
+    const mockLoopLlm = http.createServer((req, res) => {
+      if (req.url === '/v1/chat/completions') {
+        let body = ''
+        req.on('data', (c) => {
+          body += c.toString('utf8')
+        })
+        req.on('end', () => {
+          round += 1
+          const parsed = JSON.parse(body) as {
+            messages: Array<{ role: string; content?: string }>
+          }
+          const lastTool = [...parsed.messages].reverse().find((m) => m.role === 'tool')
+          if (lastTool?.content) seenToolOutputs.push(lastTool.content)
+
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          if (round <= 3) {
+            res.write(
+              `data: ${JSON.stringify({
+                choices: [
+                  {
+                    delta: {
+                      tool_calls: [
+                        {
+                          index: 0,
+                          id: `call_grep_${round}`,
+                          function: {
+                            name: 'grep_files',
+                            arguments: JSON.stringify({ path: 'index.ts', pattern: 'ok = true' }),
+                          },
+                        },
+                      ],
+                    },
+                    finish_reason: 'tool_calls',
+                  },
+                ],
+                usage: { prompt_tokens: 10, completion_tokens: 5 },
+              })}\n\n`,
+            )
+            res.write('data: [DONE]\n\n')
+            res.end()
+            return
+          }
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [{ delta: { content: 'Stopped looping and finished.' }, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 10, completion_tokens: 5 },
+            })}\n\n`,
+          )
+          res.write('data: [DONE]\n\n')
+          res.end()
+        })
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise<void>((resolve) => mockLoopLlm.listen(0, '127.0.0.1', () => resolve()))
+    const port = (mockLoopLlm.address() as { port: number }).port
+
+    const repo = await initTempGitRepo()
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-loopguard-home-'))
+    const daemon = new KreeyaDaemon({ kreeyaHome: home, repoRoot: repo })
+    daemon.llm.registerModel({
+      id: 'openrouter/loop-model',
+      provider: 'openrouter',
+      api: 'openai-completions',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      authRef: 'openrouter',
+      contextWindow: 128_000,
+      maxOutputTokens: 4096,
+      supportsThinking: false,
+      cacheStyle: 'auto-prefix',
+      pricingPerMTok: { input: 1, output: 2 },
+    })
+    await daemon.start()
+    cleanups.push(async () => {
+      await daemon.stop()
+      await new Promise<void>((resolve) => mockLoopLlm.close(() => resolve()))
+      await fs.rm(repo, { recursive: true, force: true })
+      await fs.rm(home, { recursive: true, force: true })
+    })
+
+    const client = new KreeyaIpcClient(daemon.socketPath)
+    await client.setAuth('openrouter', 'sk-or-v1-testkey12345')
+    await client.configPatch('global', { preferences: { model: 'openrouter/loop-model' } }, repo)
+    await client.createSession(repo, 'loop-1')
+
+    const res = await client.sendPrompt('loop-1', 'Check index.ts')
+    expect(res.response).toContain('Stopped looping and finished.')
+    // First grep_files with `path: 'index.ts'` matched index.ts directly
+    expect(seenToolOutputs[0]).toContain('index.ts:1: export const ok = true')
+    // Third identical call was blocked by [loop-guard]
+    expect(seenToolOutputs[2]).toContain('[loop-guard] Blocked repeated identical call')
+  })
 })
