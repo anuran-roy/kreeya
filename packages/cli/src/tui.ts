@@ -204,11 +204,15 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   })
   topBar.add(headerText)
 
-  // Full-width scrollable transcript
+  // Full-width scrollable transcript with native sticky-bottom auto-follow
   const transcriptBox = new ScrollBoxRenderable(renderer, {
     id: 'kreeya-transcript',
     flexGrow: 1,
     width: '100%',
+    scrollY: true,
+    scrollX: false,
+    stickyScroll: true,
+    stickyStart: 'bottom',
     paddingLeft: 1,
     paddingRight: 1,
     paddingTop: 1,
@@ -974,7 +978,6 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
             })
       transcriptNodes.push(node)
       transcriptBox.add(node)
-      transcriptBox.scrollBy(10_000)
       renderer.requestRender()
       return node
     }
@@ -991,12 +994,13 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     } as const
     const item = new TextRenderable(renderer, {
       id: `transcript-entry-${++entrySeq}`,
+      width: '100%',
+      flexShrink: 0,
       content: `${prefixMap[role]}${text}\n`,
       fg: colorMap[role],
     })
     transcriptNodes.push(item)
     transcriptBox.add(item)
-    transcriptBox.scrollBy(10_000)
     renderer.requestRender()
     return item
   }
@@ -1142,6 +1146,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           if (welcomeEntry.visible) welcomeEntry.visible = false
           thinkingNode = new TextRenderable(renderer, {
             id: `transcript-thinking-${++entrySeq}`,
+            width: '100%',
+            flexShrink: 0,
             content: `┄ thinking ┄\n${thinkingBuffer}\n`,
             fg: activeTheme.colors.thinkingText,
           })
@@ -1151,7 +1157,6 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           thinkingBuffer += ev.text
           thinkingNode.content = `┄ thinking ┄\n${thinkingBuffer}\n`
         }
-        transcriptBox.scrollBy(10_000)
         renderer.requestRender()
       }
     } else if (ev.event === 'stream_delta' && ev.kind === 'text') {
@@ -1165,7 +1170,6 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       } else {
         streamingBuffer += ev.text
         streamingNode.content = streamingBuffer
-        transcriptBox.scrollBy(10_000)
         renderer.requestRender()
       }
     } else if (ev.event === 'ui_config_updated') {
@@ -1717,6 +1721,19 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           suggestBox.visible = false
           return
         }
+      }
+
+      // PageUp / PageDown / Ctrl+U / Ctrl+D scroll the transcript cleanly
+      const pageStep = Math.max(4, Math.floor((termHeight - 8) / 2))
+      if (key.name === 'pageup' || (key.ctrl && key.name === 'u')) {
+        transcriptBox.scrollBy(-pageStep)
+        renderer.requestRender()
+        return
+      }
+      if (key.name === 'pagedown' || (key.ctrl && key.name === 'd')) {
+        transcriptBox.scrollBy(pageStep)
+        renderer.requestRender()
+        return
       }
 
       if (key.name === 'up') {

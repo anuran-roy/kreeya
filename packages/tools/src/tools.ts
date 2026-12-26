@@ -201,11 +201,12 @@ export class SessionToolsService extends Service {
   }
 
   async gitDiff(
-    baseSha: string,
-    headSha: string,
+    baseSha?: string,
+    headSha?: string,
     cwd = this.ctx.workspace.paths.worktreePath,
   ): Promise<string> {
-    const { stdout } = await runHardenedGit(cwd, ['diff', `${baseSha}..${headSha}`])
+    const args = baseSha && headSha ? ['diff', `${baseSha}..${headSha}`] : ['diff']
+    const { stdout } = await runHardenedGit(cwd, args)
     return stdout
   }
 

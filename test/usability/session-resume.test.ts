@@ -158,5 +158,14 @@ describe('Session resume (--resume, /resume, and exit resume banner)', () => {
     // Daemon /new slash command also creates a fresh session
     const newSlash = await client.slash('sess-recent', '/new')
     expect(newSlash.output).toContain('Started new session ')
+
+    // Daemon /export slash command writes Markdown transcript to default or custom path
+    const exportDefault = await client.slash('sess-recent', '/export')
+    const defaultExportPath = path.join(home, 'exports', 'sess-recent.md')
+    expect(exportDefault.output).toContain(defaultExportPath)
+    const exportedMd = await fs.readFile(defaultExportPath, 'utf8')
+    expect(exportedMd).toContain('# Kreeya Session sess-recent')
+    expect(exportedMd).toContain('Latest refactor task')
+    expect(exportedMd).toContain('Ack: Latest refactor task')
   })
 })

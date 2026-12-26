@@ -24,6 +24,7 @@ export const HELP_TEXT = [
   '  /sessions                    Open dialog of recent sessions to resume',
   '  /new                         Start a brand-new session in the current repo',
   '  /resume <session-id>         Resume a saved session by ID',
+  '  /export [path]               Export session transcript to a Markdown file',
   '  /skills [refresh]            List active and pending skills (turn-boundary scan)',
   '  /approve <skill-id>          Approve a pending skill with SHA-256 pin verification',
   '  /cycle <verify> -- <task>    Run the opt-in coder/reviewer workflow cycle',
