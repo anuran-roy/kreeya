@@ -773,7 +773,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     renderer.requestRender()
   }
 
+  let modelPickerOpenedAt = 0
+  let apiKeyOpenedAt = 0
+  let sessionsOpenedAt = 0
+
   const openModelPickerModal = (fromSettings: boolean) => {
+    modelPickerOpenedAt = Date.now()
     modelPickerCtrl = new ModelPickerController({
       activeModel,
       openedFromSettings: fromSettings,
@@ -782,7 +787,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     suggestBox.visible = false
     modelPickerBox.visible = true
     promptInput.blur()
-    modelSearchInput.focus()
+    setImmediate(() => {
+      if (modelPickerBox.visible && !apiKeyModalBox.visible) {
+        modelSearchInput.focus()
+        renderer.requestRender()
+      }
+    })
     refreshChrome()
     renderer.requestRender()
     // Automatically fetch full live /models catalogs in the background on open
@@ -840,12 +850,18 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     pendingModelId: string
     configScope: 'nearest' | 'repo' | 'global'
   }) => {
+    apiKeyOpenedAt = Date.now()
     apiKeyCtrl = new ApiKeyModalController(params)
     apiKeyInput.value = ''
     apiKeyModalBox.visible = true
     modelSearchInput.blur()
     promptInput.blur()
-    apiKeyInput.focus()
+    setImmediate(() => {
+      if (apiKeyModalBox.visible) {
+        apiKeyInput.focus()
+        renderer.requestRender()
+      }
+    })
     refreshChrome()
     renderer.requestRender()
   }
@@ -1413,6 +1429,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   }
 
   const openSessionsModal = async () => {
+    sessionsOpenedAt = Date.now()
     const listed = await opts.client
       .listSavedSessions({ repoRoot: appState.session.repoRoot, limit: 50 })
       .catch(() => ({ sessionsDir: '~/.kreeya/sessions', sessions: [] }))
@@ -1425,7 +1442,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     sessionsModalBox.visible = true
     suggestBox.visible = false
     promptInput.blur()
-    sessionsSearchInput.focus()
+    setImmediate(() => {
+      if (sessionsModalBox.visible) {
+        sessionsSearchInput.focus()
+        renderer.requestRender()
+      }
+    })
     refreshChrome()
     renderer.requestRender()
   }
@@ -1488,6 +1510,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   modelSearchInput.on(InputRenderableEvents.ENTER, () => {
     if (!modelPickerCtrl || !modelPickerBox.visible) return
+    if (Date.now() - modelPickerOpenedAt < 60) return
     void commitModelPickerSelection()
   })
 
@@ -1499,11 +1522,13 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   sessionsSearchInput.on(InputRenderableEvents.ENTER, () => {
     if (!sessionsCtrl || !sessionsModalBox.visible) return
+    if (Date.now() - sessionsOpenedAt < 60) return
     void commitSessionPickerSelection()
   })
 
   apiKeyInput.on(InputRenderableEvents.ENTER, () => {
     if (!apiKeyCtrl || !apiKeyModalBox.visible) return
+    if (Date.now() - apiKeyOpenedAt < 60) return
     void submitApiKeyModal()
   })
 
