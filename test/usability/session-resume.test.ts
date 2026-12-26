@@ -41,8 +41,7 @@ describe('Session resume (--resume, /resume, and exit resume banner)', () => {
     expect(parseCliArgs([]).resumeSessionId).toBeUndefined()
 
     const hint = formatResumeHint('sess_abc123')
-    expect(hint).toContain('Session saved (sess_abc123).')
-    expect(hint).toContain('kreeya --resume sess_abc123')
+    expect(hint).toContain('Resume session using kreeya --resume sess_abc123')
   })
 
   it('resumes a closed session after daemon restart, restores transcript, and re-provisions worktree', async () => {
