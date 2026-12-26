@@ -5,7 +5,7 @@ import { InstructionEntry } from '@kreeya/instructions'
 import { PolicyDecision } from '@kreeya/policy'
 import { KreeyaConfig } from '@kreeya/protocol'
 import { ExecResult } from '@kreeya/sandbox-nono'
-import { runHardenedGit } from '@kreeya/workspace'
+import { runHardenedGit, runHardenedWorktreeGit } from '@kreeya/workspace'
 
 declare module 'cordis' {
   interface Context {
@@ -77,6 +77,18 @@ export class SessionToolsService extends Service {
     }
 
     if (forWrite) {
+      // Block writes to git control files (.git, .git/*, .gitattributes, .gitmodules)
+      const relFromWorktree = path.relative(worktreeRoot, resolved)
+      const segments = relFromWorktree.split(path.sep).filter(Boolean)
+      const leaf = segments[segments.length - 1]
+      if (
+        segments.includes('.git') ||
+        leaf === '.gitattributes' ||
+        leaf === '.gitmodules'
+      ) {
+        throw new Error(`Write to git control file is forbidden: ${relOrAbs}`)
+      }
+
       // Also guard against existing symlink at candidate pointing outside worktree
       const lstat = await fs.lstat(candidate).catch(() => null)
       if (lstat?.isSymbolicLink()) {
@@ -190,13 +202,20 @@ export class SessionToolsService extends Service {
     return this.ctx.sessionSkills.readApprovedSkill(skillId)
   }
 
+  private runWtGit(cwd: string, args: string[], env?: NodeJS.ProcessEnv) {
+    if (cwd === this.ctx.workspace.paths.worktreePath && this.ctx.workspace.paths.worktreeGitDir) {
+      return runHardenedWorktreeGit(this.ctx.workspace.paths.worktreeGitDir, cwd, args, env)
+    }
+    return runHardenedGit(cwd, args, env)
+  }
+
   async gitHeadSha(cwd = this.ctx.workspace.paths.worktreePath): Promise<string> {
-    const { stdout } = await runHardenedGit(cwd, ['rev-parse', 'HEAD'])
+    const { stdout } = await this.runWtGit(cwd, ['rev-parse', 'HEAD'])
     return stdout.trim()
   }
 
   async gitStatus(cwd = this.ctx.workspace.paths.worktreePath): Promise<string> {
-    const { stdout } = await runHardenedGit(cwd, ['status', '--short'])
+    const { stdout } = await this.runWtGit(cwd, ['status', '--short'])
     return stdout
   }
 
@@ -206,7 +225,7 @@ export class SessionToolsService extends Service {
     cwd = this.ctx.workspace.paths.worktreePath,
   ): Promise<string> {
     const args = baseSha && headSha ? ['diff', `${baseSha}..${headSha}`] : ['diff']
-    const { stdout } = await runHardenedGit(cwd, args)
+    const { stdout } = await this.runWtGit(cwd, args)
     return stdout
   }
 
@@ -214,10 +233,10 @@ export class SessionToolsService extends Service {
     if (this.opts.readOnly) {
       throw new Error('Mutating git tools are stripped in readonly mode')
     }
-    await runHardenedGit(worktreePath, ['add', '-A'])
-    const { stdout: treeSha } = await runHardenedGit(worktreePath, ['write-tree'])
-    const { stdout: parentSha } = await runHardenedGit(worktreePath, ['rev-parse', 'HEAD'])
-    const { stdout: commitSha } = await runHardenedGit(
+    await this.runWtGit(worktreePath, ['add', '-A'])
+    const { stdout: treeSha } = await this.runWtGit(worktreePath, ['write-tree'])
+    const { stdout: parentSha } = await this.runWtGit(worktreePath, ['rev-parse', 'HEAD'])
+    const { stdout: commitSha } = await this.runWtGit(
       worktreePath,
       ['commit-tree', treeSha.trim(), '-p', parentSha.trim(), '-m', `kreeya snapshot ${refName}`],
       {
@@ -228,7 +247,7 @@ export class SessionToolsService extends Service {
       },
     )
     const sha = commitSha.trim()
-    await runHardenedGit(worktreePath, ['update-ref', refName, sha])
+    await this.runWtGit(worktreePath, ['update-ref', refName, sha])
     return sha
   }
 
@@ -236,8 +255,8 @@ export class SessionToolsService extends Service {
     if (this.opts.readOnly) {
       throw new Error('Mutating git tools are stripped in readonly mode')
     }
-    await runHardenedGit(cwd, ['add', '-A'])
-    await runHardenedGit(cwd, ['commit', '-m', message], {
+    await this.runWtGit(cwd, ['add', '-A'])
+    await this.runWtGit(cwd, ['commit', '-m', message], {
       GIT_AUTHOR_NAME: 'kreeya',
       GIT_AUTHOR_EMAIL: 'kreeya@local',
       GIT_COMMITTER_NAME: 'kreeya',

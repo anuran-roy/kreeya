@@ -63,7 +63,7 @@ export interface TurnContext {
 
 export type TurnHandler = (ctx: TurnContext) => Promise<string>
 
-function resolveOrSynthesizeModelSpec(sessionCtx: Context, modelId: string): ModelSpec | null {
+export function resolveOrSynthesizeModelSpec(sessionCtx: Context, modelId: string): ModelSpec | null {
   if (!sessionCtx.llm) return null
   try {
     return sessionCtx.llm.resolveModel(modelId)
@@ -100,7 +100,7 @@ function buildLlmToolsForSession(
   opts: { hasQuestionBroker?: boolean; canSpawnSubagent?: boolean; isRepoTrusted?: boolean } = {},
 ): LlmRequest['tools'] {
   const available = new Set(tools.availableToolNames)
-  const trusted = opts.isRepoTrusted !== false
+  const trusted = opts.isRepoTrusted === true
   const defs: LlmRequest['tools'] = [
     {
       name: 'read_file',
@@ -345,6 +345,7 @@ async function executeLlmToolCall(
   onToolDiff?: (payload: ToolDiffPayload) => void,
   extraCtx?: {
     sessionId: string
+    rootSessionId: string
     sessionCtx: Context
     isRepoTrusted: boolean
     spawnChild?: (spec: SubagentSpec) => Promise<SubagentResult>
@@ -454,7 +455,7 @@ async function executeLlmToolCall(
         let res = await tools.shell({ command, intentSummary }, { signal })
         if (res.decision.action === 'ask' && extraCtx?.sessionCtx.approvalBroker) {
           const approval = await extraCtx.sessionCtx.approvalBroker.requestApproval({
-            sessionId: extraCtx.sessionId,
+            sessionId: extraCtx.rootSessionId,
             tool: 'run_shell',
             command,
             reason: res.decision.reason,
@@ -496,7 +497,7 @@ async function executeLlmToolCall(
           return { output: 'ask_user requires a non-empty question and options array.', isError: true }
         }
         const answer = await extraCtx.sessionCtx.questionBroker.askUser({
-          sessionId: extraCtx.sessionId,
+          sessionId: extraCtx.rootSessionId,
           question,
           options: rawOptions,
           multiSelect: Boolean(input.multiSelect),
@@ -575,7 +576,7 @@ async function expandAtFileContext(
 
 export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> {
   const { prompt, tools, activeSkills, instructions, sessionCtx, config } = turnCtx
-  const isRepoTrusted = turnCtx.isRepoTrusted !== false
+  const isRepoTrusted = turnCtx.isRepoTrusted === true
   const trimmed = prompt.trim()
 
   if (trimmed.startsWith('!')) {
@@ -589,7 +590,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     )
     if (res.decision.action === 'ask' && sessionCtx.approvalBroker) {
       const approval = await sessionCtx.approvalBroker.requestApproval({
-        sessionId: turnCtx.sessionId,
+        sessionId: turnCtx.rootSessionId,
         tool: 'run_shell',
         command,
         reason: res.decision.reason,
@@ -784,7 +785,13 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
             turnCtx.signal,
             worktreePath,
             turnCtx.onToolDiff,
-            { sessionId: turnCtx.sessionId, sessionCtx, isRepoTrusted, spawnChild: turnCtx.spawnChild },
+            {
+              sessionId: turnCtx.sessionId,
+              rootSessionId: turnCtx.rootSessionId,
+              sessionCtx,
+              isRepoTrusted,
+              spawnChild: turnCtx.spawnChild,
+            },
           )
           if (
             (tc.name === 'grep_files' || tc.name === 'glob_files' || tc.name === 'read_file') &&
@@ -1215,7 +1222,7 @@ export class ManagedSession {
 
     const isRepoTrusted = this.sessionCtx.config
       ? await this.sessionCtx.config.isTrustedRepo(this.workspace.paths.repoRoot)
-      : true
+      : false
 
     this.state.turnCount += 1
     this.state.configGeneration = snapshot.generation
@@ -1297,6 +1304,7 @@ export class ManagedSession {
                 sessionId: rt.sessionId,
                 rootSessionId: this.state.rootSessionId,
                 depth: this.state.depth + 1,
+                isRepoTrusted,
                 sessionCtx: rt.childCtx,
                 turn: 1,
                 prompt: rt.spec.task,

@@ -19,6 +19,8 @@ export const HARDENED_GIT_FLAGS = [
   '-c',
   'core.fsmonitor=false',
   '-c',
+  'core.attributesFile=/dev/null',
+  '-c',
   'protocol.ext.allow=never',
 ] as const
 
@@ -31,6 +33,7 @@ export async function runHardenedGit(
     cwd,
     env: {
       ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
       ...env,
     },
     maxBuffer: 10 * 1024 * 1024,
@@ -38,10 +41,29 @@ export async function runHardenedGit(
   return { stdout, stderr }
 }
 
+/**
+ * Runs host-side git pinned to an immutable `--git-dir` outside the model-writable worktree,
+ * so tampering with `.git` inside the worktree cannot redirect git config or filters.
+ */
+export async function runHardenedWorktreeGit(
+  worktreeGitDir: string,
+  worktreePath: string,
+  args: string[],
+  env?: NodeJS.ProcessEnv,
+): Promise<{ stdout: string; stderr: string }> {
+  return runHardenedGit(
+    worktreePath,
+    ['--git-dir', worktreeGitDir, '--work-tree', worktreePath, ...args],
+    env,
+  )
+}
+
 export interface SessionWorkspacePaths {
   sessionId: string
   repoRoot: string
   parentGitDir: string
+  worktreeGitDir: string
+  baseSha: string
   scratchRoot: string
   worktreePath: string
   tmpDir: string
@@ -102,10 +124,20 @@ export class WorkspaceService extends Service {
       await runHardenedGit(opts.repoRoot, ['worktree', 'add', '--detach', worktreePath, ref])
     }
 
+    const { stdout: wtGitDirRaw } = await runHardenedGit(worktreePath, ['rev-parse', '--git-dir'])
+    const worktreeGitDir = path.resolve(worktreePath, wtGitDirRaw.trim())
+    const { stdout: baseShaRaw } = await runHardenedWorktreeGit(worktreeGitDir, worktreePath, [
+      'rev-parse',
+      'HEAD',
+    ])
+    const baseSha = baseShaRaw.trim()
+
     const svc = new WorkspaceService(ctx, {
       sessionId: opts.sessionId,
       repoRoot: opts.repoRoot,
       parentGitDir,
+      worktreeGitDir,
+      baseSha,
       scratchRoot,
       worktreePath,
       tmpDir,

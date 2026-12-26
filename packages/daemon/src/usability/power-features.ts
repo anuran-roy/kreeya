@@ -3,7 +3,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { Context, Service } from 'cordis'
-import { runHardenedGit } from '@kreeya/workspace'
+import { runHardenedGit, runHardenedWorktreeGit } from '@kreeya/workspace'
 
 declare module 'cordis' {
   interface Context {
@@ -61,19 +61,26 @@ export class CheckpointManager {
   constructor(
     private readonly sessionId: string,
     private readonly worktreePath: string,
+    private readonly worktreeGitDir?: string,
   ) {}
+
+  private git(args: string[], env?: NodeJS.ProcessEnv) {
+    if (this.worktreeGitDir) {
+      return runHardenedWorktreeGit(this.worktreeGitDir, this.worktreePath, args, env)
+    }
+    return runHardenedGit(this.worktreePath, args, env)
+  }
 
   async createCheckpoint(turn: number): Promise<{ ref: string; sha: string }> {
     const ref = `refs/kreeya/sessions/${this.sessionId}/turn-${turn}`
     const tmpIndex = path.join(os.tmpdir(), `kreeya-idx-${crypto.randomUUID().slice(0, 8)}`)
     const idxEnv = { GIT_INDEX_FILE: tmpIndex }
     try {
-      await runHardenedGit(this.worktreePath, ['read-tree', 'HEAD'], idxEnv)
-      await runHardenedGit(this.worktreePath, ['add', '-A'], idxEnv)
-      const { stdout: treeSha } = await runHardenedGit(this.worktreePath, ['write-tree'], idxEnv)
-      const { stdout: parentSha } = await runHardenedGit(this.worktreePath, ['rev-parse', 'HEAD'])
-      const { stdout: commitSha } = await runHardenedGit(
-        this.worktreePath,
+      await this.git(['read-tree', 'HEAD'], idxEnv)
+      await this.git(['add', '-A'], idxEnv)
+      const { stdout: treeSha } = await this.git(['write-tree'], idxEnv)
+      const { stdout: parentSha } = await this.git(['rev-parse', 'HEAD'])
+      const { stdout: commitSha } = await this.git(
         ['commit-tree', treeSha.trim(), '-p', parentSha.trim(), '-m', `kreeya checkpoint turn-${turn}`],
         {
           GIT_AUTHOR_NAME: 'kreeya',
@@ -83,7 +90,7 @@ export class CheckpointManager {
         },
       )
       const sha = commitSha.trim()
-      await runHardenedGit(this.worktreePath, ['update-ref', ref, sha])
+      await this.git(['update-ref', ref, sha])
       this.refs.push({ turn, ref, sha })
       return { ref, sha }
     } finally {
@@ -92,7 +99,7 @@ export class CheckpointManager {
   }
 
   async diff(): Promise<string> {
-    const { stdout } = await runHardenedGit(this.worktreePath, ['diff', 'HEAD'])
+    const { stdout } = await this.git(['diff', 'HEAD'])
     return stdout
   }
 
@@ -100,8 +107,8 @@ export class CheckpointManager {
     if (this.refs.length === 0) return null
     const targetIdx = Math.max(0, this.refs.length - turns)
     const target = this.refs[targetIdx]
-    await runHardenedGit(this.worktreePath, ['checkout', target.sha, '--', '.'])
-    await runHardenedGit(this.worktreePath, ['clean', '-fd'])
+    await this.git(['checkout', target.sha, '--', '.'])
+    await this.git(['clean', '-fd'])
     this.refs.splice(targetIdx)
     return { ref: target.ref, sha: target.sha }
   }
@@ -125,9 +132,24 @@ export class CompactionManager {
     return `${preview}\n\n[output truncated; full ${Buffer.byteLength(output, 'utf8')} bytes spilled to ${file}]`
   }
 
-  summarizeMessages(messages: Array<{ role: string; text: string }>, focus?: string): string {
-    const header = focus ? `Compacted summary (focus: ${focus}):` : 'Compacted summary:'
-    const lines = messages.slice(-10).map((m) => `- [${m.role}] ${m.text.slice(0, 140)}`)
-    return [header, ...lines].join('\n')
+  summarizeMessages(
+    messages: Array<{ role: string; text: string }>,
+    focus?: string,
+    priorSummary?: string,
+  ): string {
+    const parts: string[] = [
+      focus ? `Compacted summary (focus: ${focus}):` : 'Compacted summary:',
+    ]
+    if (priorSummary) {
+      parts.push('', 'Prior summary:', priorSummary)
+    }
+    if (messages.length > 0) {
+      parts.push('', 'Recent turns:')
+      for (const m of messages.slice(-20)) {
+        const clipped = m.text.length > 500 ? `${m.text.slice(0, 497)}...` : m.text
+        parts.push(`- [${m.role}] ${clipped}`)
+      }
+    }
+    return parts.join('\n')
   }
 }

@@ -32,8 +32,8 @@ import {
 import { NonoCliSandbox } from '@kreeya/sandbox-nono'
 import { rehydrateAllSessions } from '@kreeya/session-store'
 import { ReviewCycleRunners, ReviewWorkflowService } from '@kreeya/workflow-review'
-import { runHardenedGit } from '@kreeya/workspace'
-import { ManagedSession, TurnHandler } from './session'
+import { runHardenedGit, runHardenedWorktreeGit } from '@kreeya/workspace'
+import { ManagedSession, resolveOrSynthesizeModelSpec, TurnHandler } from './session'
 import { ApprovalBrokerService } from './usability/approval-broker'
 import { AuthStoreService } from './usability/auth-store'
 import { CommandRegistry } from './usability/command-registry'
@@ -255,7 +255,11 @@ export class KreeyaDaemon {
     this.sessions.set(session.sessionId, session)
     this.checkpoints.set(
       session.sessionId,
-      new CheckpointManager(session.sessionId, session.workspace.paths.worktreePath),
+      new CheckpointManager(
+        session.sessionId,
+        session.workspace.paths.worktreePath,
+        session.workspace.paths.worktreeGitDir,
+      ),
     )
     this.compactions.set(
       session.sessionId,
@@ -721,9 +725,12 @@ export class KreeyaDaemon {
     registry.register('compact', async (args) => {
       const events = await session.store.readEvents()
       let lastCompactionIdx = -1
+      let priorSummary: string | undefined
       for (let i = events.length - 1; i >= 0; i--) {
-        if (events[i].type === 'compaction_created') {
+        const ev = events[i]
+        if (ev.type === 'compaction_created') {
           lastCompactionIdx = i
+          priorSummary = ev.summary
           break
         }
       }
@@ -733,7 +740,55 @@ export class KreeyaDaemon {
           e.type === 'user_message' || e.type === 'assistant_message',
         )
         .map((e) => ({ role: e.type === 'user_message' ? 'user' : 'assistant', text: e.text }))
-      const summary = this.compactions.get(session.sessionId)?.summarizeMessages(msgs, args || undefined) ?? ''
+
+      let summary = ''
+      const modelId = this.config.getSnapshot().config.preferences.model
+      const spec = resolveOrSynthesizeModelSpec(session.sessionCtx, modelId)
+      if (spec && msgs.length > 0) {
+        try {
+          const transcriptText = [
+            priorSummary ? `Previous summary:\n${priorSummary}\n` : '',
+            'Recent turns:',
+            ...msgs.map((m) => `${m.role}: ${m.text}`),
+          ]
+            .filter(Boolean)
+            .join('\n')
+          const focusLine = args
+            ? `Pay special attention to: ${args}`
+            : 'Preserve key decisions, file paths, open tasks, and constraints.'
+          let llmSummary = ''
+          for await (const ev of this.llm.stream({
+            model: spec,
+            systemPrefix:
+              'You are compacting a coding session transcript into a concise, accurate memory summary for future turns. Preserve any prior summary context that is still relevant. Output plain markdown bullet points.',
+            messages: [
+              {
+                role: 'user',
+                content: `${focusLine}\n\n${transcriptText.slice(0, 60_000)}`,
+              },
+            ],
+            tools: [],
+            temperature: 0.2,
+            thinkingLevel: 'off',
+            signal: AbortSignal.timeout(30_000),
+          })) {
+            if (ev.type === 'text_delta') llmSummary += ev.text
+          }
+          if (llmSummary.trim()) {
+            summary = llmSummary.trim()
+          }
+        } catch {
+          // Fall back to deterministic summary below if model is unavailable or offline
+        }
+      }
+
+      if (!summary) {
+        summary =
+          this.compactions
+            .get(session.sessionId)
+            ?.summarizeMessages(msgs, args || undefined, priorSummary) ?? ''
+      }
+
       await session.store.appendEvent({
         type: 'compaction_created',
         summary,
@@ -745,16 +800,62 @@ export class KreeyaDaemon {
 
     registry.register('apply', async () => {
       const worktreePath = session.workspace.paths.worktreePath
+      const worktreeGitDir = session.workspace.paths.worktreeGitDir
       const repoRoot = session.workspace.paths.repoRoot
+      const baseSha = session.workspace.paths.baseSha
       const appliedFiles: string[] = []
+      const skippedFiles: string[] = []
+      const conflicts: string[] = []
 
-      // 1. Apply tracked diffs (both uncommitted and committed ahead of parent HEAD)
-      const { stdout: parentHead } = await runHardenedGit(repoRoot, ['rev-parse', 'HEAD'])
-      const { stdout: patch } = await runHardenedGit(worktreePath, [
-        'diff',
-        '--binary',
-        parentHead.trim(),
+      const runWtGit = (args: string[]) =>
+        worktreeGitDir
+          ? runHardenedWorktreeGit(worktreeGitDir, worktreePath, args)
+          : runHardenedGit(worktreePath, args)
+
+      // 1. Inspect new untracked files first and refuse to overwrite differing existing files in repoRoot
+      const { stdout: untrackedOut } = await runWtGit([
+        'ls-files',
+        '--others',
+        '--exclude-standard',
       ])
+      const untrackedToCopy: Array<{ rel: string; src: string; dst: string }> = []
+      for (const rel of untrackedOut.split('\n').map((l) => l.trim()).filter(Boolean)) {
+        const normRel = rel.replace(/\\/g, '/')
+        if (
+          normRel === '.git' ||
+          normRel.startsWith('.git/') ||
+          normRel === '.gitattributes' ||
+          normRel === '.gitmodules'
+        ) {
+          conflicts.push(`${rel} (git control file blocked)`)
+          continue
+        }
+        const src = path.join(worktreePath, rel)
+        const dst = path.join(repoRoot, rel)
+        const existing = await fs.readFile(dst).catch(() => null)
+        if (existing !== null) {
+          const incoming = await fs.readFile(src)
+          if (Buffer.compare(existing, incoming) === 0) {
+            skippedFiles.push(rel)
+          } else {
+            conflicts.push(`${rel} (already exists in ${repoRoot} with different content)`)
+          }
+        } else {
+          untrackedToCopy.push({ rel, src, dst })
+        }
+      }
+
+      if (conflicts.length > 0) {
+        return {
+          kind: 'control',
+          output: `Refused to apply: conflicting untracked files would be overwritten:\n${conflicts.map((c) => `  - ${c}`).join('\n')}`,
+        }
+      }
+
+      // 2. Diff tracked changes against the session's starting commit (baseSha), NEVER current repoRoot HEAD,
+      //    so mid-session commits to the main repository are preserved.
+      const diffBase = baseSha || (await runHardenedGit(repoRoot, ['rev-parse', 'HEAD'])).stdout.trim()
+      const { stdout: patch } = await runWtGit(['diff', '--binary', diffBase])
       if (patch.trim()) {
         const tmpPatch = path.join(
           session.workspace.paths.scratchRoot,
@@ -762,41 +863,50 @@ export class KreeyaDaemon {
         )
         await fs.writeFile(tmpPatch, patch, 'utf8')
         try {
-          await runHardenedGit(repoRoot, ['apply', '--whitespace=nowarn', tmpPatch])
-          const { stdout: statOut } = await runHardenedGit(worktreePath, [
-            'diff',
-            '--name-only',
-            parentHead.trim(),
+          const alreadyApplied = await runHardenedGit(repoRoot, [
+            'apply',
+            '--reverse',
+            '--check',
+            tmpPatch,
           ])
-          for (const f of statOut.split('\n').map((l) => l.trim()).filter(Boolean)) {
-            appliedFiles.push(f)
+            .then(() => true)
+            .catch(() => false)
+
+          const { stdout: statOut } = await runWtGit(['diff', '--name-only', diffBase])
+          const touched = statOut.split('\n').map((l) => l.trim()).filter(Boolean)
+
+          if (alreadyApplied) {
+            skippedFiles.push(...touched)
+          } else {
+            await runHardenedGit(repoRoot, ['apply', '--3way', '--whitespace=nowarn', tmpPatch])
+            appliedFiles.push(...touched)
           }
         } finally {
           await fs.rm(tmpPatch, { force: true }).catch(() => {})
         }
       }
 
-      // 2. Copy new untracked files created in the worktree
-      const { stdout: untrackedOut } = await runHardenedGit(worktreePath, [
-        'ls-files',
-        '--others',
-        '--exclude-standard',
-      ])
-      for (const rel of untrackedOut.split('\n').map((l) => l.trim()).filter(Boolean)) {
-        const src = path.join(worktreePath, rel)
-        const dst = path.join(repoRoot, rel)
-        await fs.mkdir(path.dirname(dst), { recursive: true })
-        await fs.copyFile(src, dst)
-        appliedFiles.push(rel)
+      // 3. Copy non-conflicting untracked files
+      for (const item of untrackedToCopy) {
+        await fs.mkdir(path.dirname(item.dst), { recursive: true })
+        await fs.copyFile(item.src, item.dst)
+        appliedFiles.push(item.rel)
       }
 
-      const unique = [...new Set(appliedFiles)]
-      if (unique.length === 0) {
+      const uniqueApplied = [...new Set(appliedFiles)]
+      const uniqueSkipped = [...new Set(skippedFiles)]
+      if (uniqueApplied.length === 0 && uniqueSkipped.length > 0) {
+        return {
+          kind: 'control',
+          output: `Already applied (${uniqueSkipped.length} file${uniqueSkipped.length === 1 ? '' : 's'} up to date in ${repoRoot}).`,
+        }
+      }
+      if (uniqueApplied.length === 0) {
         return { kind: 'control', output: 'No worktree changes to apply to main repository.' }
       }
       return {
         kind: 'control',
-        output: `Applied ${unique.length} file${unique.length === 1 ? '' : 's'} from worktree to ${repoRoot}:\n${unique.map((f) => `  - ${f}`).join('\n')}`,
+        output: `Applied ${uniqueApplied.length} file${uniqueApplied.length === 1 ? '' : 's'} from worktree to ${repoRoot}:\n${uniqueApplied.map((f) => `  - ${f}`).join('\n')}`,
       }
     })
 
