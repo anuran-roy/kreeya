@@ -104,4 +104,73 @@ describe('End-to-end LLM turn execution & live stream_delta + usage sync', () =>
 
     conn.detach()
   })
+
+  it('streams incremental SSE thinking_delta and text_delta chunks token-by-token', async () => {
+    const mockSse = http.createServer((req, res) => {
+      if (req.url === '/v1/chat/completions') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ delta: { reasoning: 'Let me think...' } }] })}\n\n`,
+        )
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: 'Hello ' } }] })}\n\n`,
+        )
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: 'streaming!' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } })}\n\n`,
+        )
+        res.write('data: [DONE]\n\n')
+        res.end()
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise<void>((resolve) => mockSse.listen(0, '127.0.0.1', () => resolve()))
+    const port = (mockSse.address() as { port: number }).port
+
+    const repo = await initTempGitRepo()
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-sse-home-'))
+    const daemon = new KreeyaDaemon({ kreeyaHome: home, repoRoot: repo })
+    daemon.llm.registerModel({
+      id: 'openrouter/sse-model',
+      provider: 'openrouter',
+      api: 'openai-completions',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      authRef: 'openrouter',
+      contextWindow: 128_000,
+      maxOutputTokens: 4096,
+      supportsThinking: true,
+      cacheStyle: 'auto-prefix',
+      pricingPerMTok: { input: 1, output: 2 },
+    })
+    await daemon.start()
+    cleanups.push(async () => {
+      await daemon.stop()
+      await new Promise<void>((resolve) => mockSse.close(() => resolve()))
+      await fs.rm(repo, { recursive: true, force: true })
+      await fs.rm(home, { recursive: true, force: true })
+    })
+
+    const client = new KreeyaIpcClient(daemon.socketPath)
+    await client.setAuth('openrouter', 'sk-or-v1-testkey12345')
+    await client.configPatch('global', { preferences: { model: 'openrouter/sse-model' } }, repo)
+    await client.createSession(repo, 'sse-1')
+
+    const deltas: Array<{ kind: string; text: string }> = []
+    const conn = await client.attach('sse-1', (ev) => {
+      if (ev.event === 'stream_delta') deltas.push({ kind: ev.kind, text: ev.text })
+    })
+
+    const res = await client.sendPrompt('sse-1', 'Stream something')
+    expect(res.response).toBe('Hello streaming!')
+    await new Promise((r) => setTimeout(r, 30))
+
+    expect(deltas).toEqual([
+      { kind: 'thinking', text: 'Let me think...' },
+      { kind: 'text', text: 'Hello ' },
+      { kind: 'text', text: 'streaming!' },
+    ])
+
+    conn.detach()
+  })
 })

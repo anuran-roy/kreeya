@@ -194,6 +194,22 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     paddingTop: 1,
   })
 
+  // Inline animated thinking/streaming loader bar (hidden when idle)
+  const loaderBar = new BoxRenderable(renderer, {
+    id: 'kreeya-loader-bar',
+    height: 1,
+    width: '100%',
+    paddingLeft: 1,
+    paddingRight: 1,
+    visible: false,
+  })
+  const loaderText = new TextRenderable(renderer, {
+    id: 'kreeya-loader-text',
+    content: '',
+    fg: activeTheme.colors.accent,
+  })
+  loaderBar.add(loaderText)
+
   // Inline auto-suggest popup (hidden until suggestions are active)
   const suggestBox = new BoxRenderable(renderer, {
     id: 'kreeya-suggest-box',
@@ -477,6 +493,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   rootContainer.add(topBar)
   rootContainer.add(transcriptBox)
+  rootContainer.add(loaderBar)
   rootContainer.add(suggestBox)
   rootContainer.add(inputBox)
   rootContainer.add(footerBar)
@@ -581,6 +598,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     rootContainer.backgroundColor = theme.colors.bg
     topBar.backgroundColor = theme.colors.surface
     headerText.fg = theme.colors.accent
+    loaderText.fg = theme.colors.accent
     suggestBox.borderColor = theme.colors.border
     suggestBox.backgroundColor = theme.colors.surface
     suggestText.fg = theme.colors.textMuted
@@ -922,15 +940,82 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     appendTranscript(initial.role, initial.text)
   }
 
+  const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+  const reducedMotion = process.env.REDUCED_MOTION === '1' || process.env.NO_COLOR === '1'
+  let loaderTimer: NodeJS.Timeout | null = null
+  let loaderFrame = 0
+  let loaderStartedAt = 0
+  let loaderPhase: 'thinking' | 'reasoning' | 'streaming' = 'thinking'
+
+  const renderLoaderFrame = () => {
+    const elapsedSec = ((Date.now() - loaderStartedAt) / 1000).toFixed(1)
+    const icon = reducedMotion ? '⋯' : SPINNER_FRAMES[loaderFrame % SPINNER_FRAMES.length]
+    const label =
+      loaderPhase === 'streaming'
+        ? 'Kreeya is streaming'
+        : loaderPhase === 'reasoning'
+          ? 'Kreeya is reasoning'
+          : 'Kreeya is thinking'
+    loaderText.content = `${icon} ${label}… (${elapsedSec}s)`
+    renderer.requestRender()
+  }
+
+  const startLoader = () => {
+    loaderStartedAt = Date.now()
+    loaderFrame = 0
+    loaderPhase = 'thinking'
+    loaderBar.visible = true
+    renderLoaderFrame()
+    if (loaderTimer) clearInterval(loaderTimer)
+    loaderTimer = setInterval(() => {
+      loaderFrame += 1
+      renderLoaderFrame()
+    }, reducedMotion ? 500 : 100)
+  }
+
+  const stopLoader = () => {
+    if (loaderTimer) {
+      clearInterval(loaderTimer)
+      loaderTimer = null
+    }
+    loaderBar.visible = false
+    loaderText.content = ''
+    renderer.requestRender()
+  }
+
   let streamingTurn: number | null = null
   let streamingBuffer = ''
   let streamingNode: TextRenderable | null = null
+  let thinkingTurn: number | null = null
+  let thinkingBuffer = ''
+  let thinkingNode: TextRenderable | null = null
 
   const attached = await opts.client
     .attach(opts.session.sessionId, (ev: DaemonPushEvent) => {
       if (ev.event === 'ui_state_sync') {
         applyUiStateSync(ev)
+      } else if (ev.event === 'stream_delta' && ev.kind === 'thinking') {
+        loaderPhase = 'reasoning'
+        if (activeUiPrefs.showThinking) {
+          if (thinkingTurn !== ev.turn || !thinkingNode) {
+            thinkingTurn = ev.turn
+            thinkingBuffer = ev.text
+            if (welcomeEntry.visible) welcomeEntry.visible = false
+            thinkingNode = new TextRenderable(renderer, {
+              id: `transcript-thinking-${++entrySeq}`,
+              content: `┄ thinking ┄\n${thinkingBuffer}\n`,
+              fg: activeTheme.colors.thinkingText,
+            })
+            transcriptBox.add(thinkingNode)
+          } else {
+            thinkingBuffer += ev.text
+            thinkingNode.content = `┄ thinking ┄\n${thinkingBuffer}\n`
+          }
+          transcriptBox.scrollBy(10_000)
+          renderer.requestRender()
+        }
       } else if (ev.event === 'stream_delta' && ev.kind === 'text') {
+        loaderPhase = 'streaming'
         if (streamingTurn !== ev.turn || !streamingNode) {
           streamingTurn = ev.turn
           streamingBuffer = ev.text
@@ -1402,6 +1487,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
     appendTranscript('user', text)
     busy = true
+    startLoader()
     refreshChrome()
     try {
       const res = await dispatchCliInput(
@@ -1428,7 +1514,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       streamingTurn = null
       streamingBuffer = ''
       streamingNode = null
+      thinkingTurn = null
+      thinkingBuffer = ''
+      thinkingNode = null
       if (res.shouldExit) {
+        stopLoader()
         process.stdout.off('resize', onStdoutResize)
         if (resizeTimer) clearTimeout(resizeTimer)
         attached?.detach()
@@ -1439,6 +1529,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       appendTranscript('error', (err as Error).message)
     } finally {
       busy = false
+      stopLoader()
       refreshChrome()
     }
   })
