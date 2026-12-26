@@ -15,7 +15,12 @@ import {
   SUPPORTED_PROVIDERS,
   SupportedProviderId,
 } from '@kreeya/llm'
-import { DaemonPushEvent, IpcRequestSchema, IpcResponse } from '@kreeya/protocol'
+import {
+  DaemonPushEvent,
+  IpcRequestSchema,
+  IpcResponse,
+  SessionStateSchema,
+} from '@kreeya/protocol'
 import { NonoCliSandbox } from '@kreeya/sandbox-nono'
 import { rehydrateAllSessions } from '@kreeya/session-store'
 import { ReviewCycleRunners, ReviewWorkflowService } from '@kreeya/workflow-review'
@@ -319,6 +324,54 @@ export class KreeyaDaemon {
     return session
   }
 
+  async resumeSession(sessionId: string): Promise<{
+    session: ManagedSession
+    transcript: Array<{ role: 'user' | 'assistant'; text: string }>
+    tamperedSkills: string[]
+  }> {
+    let session = this.sessions.get(sessionId)
+
+    if (!session) {
+      const sessionDir = path.join(this.kreeyaHome, 'sessions', sessionId)
+      const statePath = path.join(sessionDir, 'session.json')
+      const raw = await fs.readFile(statePath, 'utf8').catch(() => null)
+      if (!raw) {
+        throw new Error(`Cannot resume session "${sessionId}": no session.json found`)
+      }
+      const persistedState = SessionStateSchema.parse(JSON.parse(raw))
+      const worktreeExists = await fs
+        .stat(persistedState.worktreePath)
+        .then((s) => s.isDirectory())
+        .catch(() => false)
+
+      session = await ManagedSession.create({
+        rootCtx: this.rootCtx,
+        kreeyaHome: this.kreeyaHome,
+        repoRoot: persistedState.repoRoot,
+        sessionId: persistedState.sessionId,
+        initialSnapshot: this.config.getSnapshot(),
+        rehydratedState: worktreeExists
+          ? persistedState
+          : { ...persistedState, worktreePath: undefined as unknown as string },
+        turnHandler: this.turnHandler,
+      })
+      this.registerSessionHelpers(session)
+    }
+
+    // Re-hash every pinned skill on resume (marking drifted skills tampered)
+    const scan = await session.skills.scanAtUserTurn()
+    const tamperedSkills = scan.tampered.map((t) => t.pin.id)
+
+    const events = await session.store.readEvents()
+    const transcript: Array<{ role: 'user' | 'assistant'; text: string }> = []
+    for (const ev of events) {
+      if (ev.type === 'user_message') transcript.push({ role: 'user', text: ev.text })
+      else if (ev.type === 'assistant_message') transcript.push({ role: 'assistant', text: ev.text })
+    }
+
+    return { session, transcript, tamperedSkills }
+  }
+
   getSession(sessionId: string): ManagedSession | undefined {
     return this.sessions.get(sessionId)
   }
@@ -360,6 +413,17 @@ export class KreeyaDaemon {
         .map((s) => `${s.sessionId} (${s.getState().status}, turns=${s.getState().turnCount})`)
         .join('\n'),
     }))
+
+    registry.register('resume', async (args) => {
+      if (!args) {
+        return { kind: 'control', output: 'Usage: /resume <session-id>' }
+      }
+      const resumed = await this.resumeSession(args)
+      return {
+        kind: 'control',
+        output: `Resumed session ${resumed.session.sessionId} (${resumed.transcript.length} prior messages). To attach from CLI: kreeya --resume ${resumed.session.sessionId}`,
+      }
+    })
 
     registry.register('settings', async () => ({
       kind: 'control',
@@ -553,6 +617,18 @@ export class KreeyaDaemon {
           const s = this.sessions.get(req.sessionId)
           if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
           return { ok: true, data: s.getState() }
+        }
+
+        case 'resume_session': {
+          const resumed = await this.resumeSession(req.sessionId)
+          return {
+            ok: true,
+            data: {
+              state: resumed.session.getState(),
+              transcript: resumed.transcript,
+              tamperedSkills: resumed.tamperedSkills,
+            },
+          }
         }
 
         case 'attach': {

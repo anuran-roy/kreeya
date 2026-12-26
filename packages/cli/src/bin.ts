@@ -9,6 +9,7 @@ export interface CliArgs {
   repoRoot: string
   socketPath?: string
   sessionId?: string
+  resumeSessionId?: string
   prompt?: string
   theme?: string
   embeddedDaemon: boolean
@@ -17,10 +18,21 @@ export interface CliArgs {
   noColor: boolean
 }
 
+export function formatResumeHint(sessionId: string): string {
+  return [
+    '',
+    `Session saved (${sessionId}).`,
+    'Resume this session with:',
+    `  kreeya --resume ${sessionId}`,
+    '',
+  ].join('\n')
+}
+
 export function parseCliArgs(argv: string[]): CliArgs {
   let repoRoot = process.cwd()
   let socketPath: string | undefined
   let sessionId: string | undefined
+  let resumeSessionId: string | undefined
   let prompt: string | undefined
   let theme: string | undefined
   let embeddedDaemon = false
@@ -40,6 +52,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
       repoRoot = path.resolve(argv[++i])
     } else if (arg === '--socket' && argv[i + 1]) {
       socketPath = argv[++i]
+    } else if ((arg === '-r' || arg === '--resume') && argv[i + 1]) {
+      resumeSessionId = argv[++i]
     } else if (arg === '--session' && argv[i + 1]) {
       sessionId = argv[++i]
     } else if ((arg === '-p' || arg === '--prompt') && argv[i + 1]) {
@@ -55,6 +69,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     repoRoot,
     socketPath,
     sessionId,
+    resumeSessionId,
     prompt,
     theme,
     embeddedDaemon,
@@ -76,9 +91,10 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
         'Usage: kreeya [options]',
         '',
         'Options:',
+        '  -r, --resume <id>     Resume a previous session by ID (restores transcript & state)',
         '  -p, --prompt <text>   Run a single prompt or slash command non-interactively',
         '  --repo <path>         Target git repository (default: current directory)',
-        '  --session <id>        Attach to an existing session ID',
+        '  --session <id>        Attach to an active session ID',
         '  --theme <name>        Override TUI theme for this window',
         '  --socket <path>       Override kreeyad Unix socket path',
         '  --embedded            Force an embedded in-process daemon',
@@ -95,6 +111,14 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
 
   const client = new KreeyaIpcClient(args.socketPath)
   let embedded: KreeyaDaemon | null = null
+  let activeSessionId: string | null = null
+  let printedResumeHint = false
+
+  const printResumeOnce = () => {
+    if (printedResumeHint || !activeSessionId) return
+    printedResumeHint = true
+    process.stdout.write(formatResumeHint(activeSessionId))
+  }
 
   if (args.embeddedDaemon || !(await client.ping())) {
     embedded = new KreeyaDaemon({
@@ -111,16 +135,35 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
     }
   }
   process.once('SIGINT', () => {
-    void cleanup().finally(() => process.exit(0))
+    void cleanup().finally(() => {
+      printResumeOnce()
+      process.exit(0)
+    })
   })
   process.once('SIGTERM', () => {
-    void cleanup().finally(() => process.exit(0))
+    void cleanup().finally(() => {
+      printResumeOnce()
+      process.exit(0)
+    })
   })
 
   try {
-    const session = args.sessionId
-      ? await client.getSession(args.sessionId)
-      : await client.createSession(args.repoRoot)
+    let session
+    let initialTranscript: Array<{ role: 'user' | 'assistant'; text: string }> | undefined
+    let tamperedSkills: string[] | undefined
+
+    if (args.resumeSessionId) {
+      const resumed = await client.resumeSession(args.resumeSessionId)
+      session = resumed.state
+      initialTranscript = resumed.transcript
+      tamperedSkills = resumed.tamperedSkills
+    } else if (args.sessionId) {
+      session = await client.getSession(args.sessionId)
+    } else {
+      session = await client.createSession(args.repoRoot)
+    }
+
+    activeSessionId = session.sessionId
 
     if (args.prompt) {
       const res = await dispatchCliInput(client, session.sessionId, args.prompt)
@@ -139,7 +182,17 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
       return
     }
 
-    await launchKreeyaTui({ client, session, cliThemeOverride: args.theme })
+    await launchKreeyaTui({
+      client,
+      session,
+      cliThemeOverride: args.theme,
+      initialTranscript,
+      tamperedSkills,
+      onExit: () => {
+        printResumeOnce()
+      },
+    })
+    printResumeOnce()
   } finally {
     await cleanup()
   }

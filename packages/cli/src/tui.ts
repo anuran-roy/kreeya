@@ -105,6 +105,9 @@ export interface LaunchTuiOptions {
   client: KreeyaIpcClient
   session: SessionState
   cliThemeOverride?: string
+  initialTranscript?: Array<{ role: 'user' | 'assistant'; text: string }>
+  tamperedSkills?: string[]
+  onExit?: (sessionId: string) => void
 }
 
 export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
@@ -145,6 +148,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   const renderer = await createCliRenderer({
     exitOnCtrlC: true,
+    onDestroy: () => {
+      opts.onExit?.(appState.session.sessionId)
+    },
   })
 
   let termWidth = process.stdout.columns ?? renderer.terminalWidth ?? 100
@@ -934,6 +940,22 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   const initialBanner = appState.transcript.splice(0)
   for (const initial of initialBanner) {
     appendTranscript(initial.role, initial.text)
+  }
+
+  if (opts.initialTranscript && opts.initialTranscript.length > 0) {
+    appendTranscript(
+      'system',
+      `Resumed session ${opts.session.sessionId} (${opts.initialTranscript.length} prior messages).`,
+    )
+    for (const msg of opts.initialTranscript) {
+      appendTranscript(msg.role, msg.text)
+    }
+  }
+  if (opts.tamperedSkills && opts.tamperedSkills.length > 0) {
+    appendTranscript(
+      'error',
+      `Revoked tampered skills on resume: ${opts.tamperedSkills.join(', ')} (re-inspect via /skills).`,
+    )
   }
 
   const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']

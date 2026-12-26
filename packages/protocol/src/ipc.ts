@@ -20,6 +20,7 @@ export const IpcRequestSchema = z.discriminatedUnion('op', [
   }),
   z.object({ op: z.literal('list_sessions') }),
   z.object({ op: z.literal('get_session'), sessionId: z.string() }),
+  z.object({ op: z.literal('resume_session'), sessionId: z.string() }),
   z.object({
     op: z.literal('send_prompt'),
     sessionId: z.string(),

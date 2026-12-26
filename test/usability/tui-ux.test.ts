@@ -57,7 +57,8 @@ describe('TUI UX: AutoSuggestEngine, Settings Dialog, /redraw, and Below-Prompt 
 
     // Slash command matching
     const slashMatches = engine.update('/re', ctx)
-    expect(slashMatches.map((m) => m.value)).toEqual(['/reload', '/redraw'])
+    expect(slashMatches.map((m) => m.value)).toEqual(['/resume', '/reload', '/redraw'])
+    engine.moveSelection(1)
     engine.moveSelection(1)
     expect(engine.acceptSelected()).toBe('/redraw')
     expect(engine.isOpen).toBe(false)
