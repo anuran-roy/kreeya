@@ -254,6 +254,8 @@ export class ManagedSession {
     const state: SessionState = opts.rehydratedState
       ? {
           ...opts.rehydratedState,
+          worktreePath: workspace.paths.worktreePath,
+          scratchPath: workspace.paths.scratchRoot,
           status: 'idle',
           updatedAt: new Date().toISOString(),
         }

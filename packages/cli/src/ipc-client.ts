@@ -89,6 +89,14 @@ export class KreeyaIpcClient {
     return this.request<SessionState>({ op: 'get_session', sessionId })
   }
 
+  resumeSession(sessionId: string): Promise<{
+    state: SessionState
+    transcript: Array<{ role: 'user' | 'assistant'; text: string }>
+    tamperedSkills: string[]
+  }> {
+    return this.request({ op: 'resume_session', sessionId })
+  }
+
   sendPrompt(sessionId: string, prompt: string): Promise<SessionTurnResponse> {
     return this.request<SessionTurnResponse>({ op: 'send_prompt', sessionId, prompt })
   }
