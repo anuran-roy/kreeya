@@ -1,0 +1,530 @@
+import crypto from 'node:crypto'
+import os from 'node:os'
+import path from 'node:path'
+import { Context } from 'cordis'
+import { ConfigSnapshot } from '@kreeya/config'
+import { ControlSignal } from '@kreeya/control-bus'
+import {
+  formatInstructionTailUpdate,
+  InstructionEntry,
+  SessionInstructionsService,
+} from '@kreeya/instructions'
+import { ExecPolicyService } from '@kreeya/policy'
+import {
+  ApprovedSkillPin,
+  KreeyaConfig,
+  SessionState,
+  SessionTurnResponse,
+} from '@kreeya/protocol'
+import { SessionStore } from '@kreeya/session-store'
+import { DiscoveredSkill, SessionSkillsService, SkillRootSpec } from '@kreeya/skills'
+import { SessionToolsService, ShellToolOutput } from '@kreeya/tools'
+import { ReviewCycleOutcome, ReviewCycleRunners, ReviewCycleSpec } from '@kreeya/workflow-review'
+import { WorkspaceService } from '@kreeya/workspace'
+
+export interface TurnContext {
+  sessionId: string
+  turn: number
+  prompt: string
+  config: Readonly<KreeyaConfig>
+  tools: SessionToolsService
+  activeSkills: ApprovedSkillPin[]
+  instructions: InstructionEntry[]
+  tailNotices: string[]
+  signal: AbortSignal
+}
+
+export type TurnHandler = (ctx: TurnContext) => Promise<string>
+
+export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> {
+  const { prompt, tools, activeSkills, instructions } = turnCtx
+  const trimmed = prompt.trim()
+
+  if (trimmed.startsWith('!')) {
+    const command = trimmed.slice(1).trim()
+    const res = await tools.shell(
+      { command, intentSummary: `User shell request: ${command}` },
+      { signal: turnCtx.signal },
+    )
+    if (res.decision.action !== 'allow') {
+      return `[policy:${res.decision.action}] ${res.decision.reason}`
+    }
+    return [
+      `[exit ${res.exec?.code ?? 'null'}${res.exec?.timedOut ? ' timedOut' : ''}]`,
+      res.exec?.stdout ?? '',
+      res.exec?.stderr ? `stderr:\n${res.exec.stderr}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
+  }
+
+  return [
+    `[kreeya turn ${turnCtx.turn} | model=${turnCtx.config.preferences.model}]`,
+    `Received: ${trimmed}`,
+    `Active skills: ${activeSkills.map((s) => s.id).join(', ') || 'none'}`,
+    `Loaded instructions: ${instructions.length}`,
+  ].join('\n')
+}
+
+export interface ManagedSessionOptions {
+  rootCtx: Context
+  kreeyaHome: string
+  repoRoot: string
+  sessionId?: string
+  initialSnapshot: ConfigSnapshot
+  rehydratedState?: SessionState
+  turnHandler?: TurnHandler
+}
+
+export class ManagedSession {
+  readonly sessionId: string
+  readonly sessionCtx: Context
+  readonly store: SessionStore
+  readonly workspace: WorkspaceService
+  readonly policy: ExecPolicyService
+  readonly skills: SessionSkillsService
+  readonly instructions: SessionInstructionsService
+  readonly tools: SessionToolsService
+
+  private state: SessionState
+  private latestSnapshot: ConfigSnapshot
+  private turnConfig: Readonly<KreeyaConfig>
+  private activeTurnAbort: AbortController | null = null
+  private activeTurnPromise: Promise<unknown> | null = null
+  private draining = false
+  private readonly activeChildren = new Set<string>()
+  private readonly tailNotices: string[] = []
+  private readonly turnHandler: TurnHandler
+  private readonly kreeyaHome: string
+  private readonly unregisterBus: () => void
+
+  private constructor(params: {
+    sessionId: string
+    sessionCtx: Context
+    store: SessionStore
+    workspace: WorkspaceService
+    policy: ExecPolicyService
+    skills: SessionSkillsService
+    instructions: SessionInstructionsService
+    tools: SessionToolsService
+    state: SessionState
+    snapshot: ConfigSnapshot
+    turnHandler: TurnHandler
+    kreeyaHome: string
+    unregisterBus: () => void
+  }) {
+    this.sessionId = params.sessionId
+    this.sessionCtx = params.sessionCtx
+    this.store = params.store
+    this.workspace = params.workspace
+    this.policy = params.policy
+    this.skills = params.skills
+    this.instructions = params.instructions
+    this.tools = params.tools
+    this.state = params.state
+    this.latestSnapshot = params.snapshot
+    this.turnConfig = params.snapshot.config
+    this.turnHandler = params.turnHandler
+    this.kreeyaHome = params.kreeyaHome
+    this.unregisterBus = params.unregisterBus
+  }
+
+  static async create(opts: ManagedSessionOptions): Promise<ManagedSession> {
+    const sessionId = opts.sessionId ?? opts.rehydratedState?.sessionId ?? `sess_${crypto.randomUUID().slice(0, 8)}`
+    const sessionCtx = opts.rootCtx
+      .extend()
+      .isolate('execPolicy')
+      .isolate('sessionStore')
+      .isolate('workspace')
+      .isolate('sessionSkills')
+      .isolate('sessionInstructions')
+      .isolate('tools')
+
+    const workspace = await WorkspaceService.provision(sessionCtx, {
+      kreeyaHome: opts.kreeyaHome,
+      sessionId,
+      repoRoot: opts.repoRoot,
+      mode: 'root',
+      existingWorktreePath: opts.rehydratedState?.worktreePath,
+    })
+
+    const sessionDir = path.join(opts.kreeyaHome, 'sessions', sessionId)
+    const store = new SessionStore(sessionCtx, sessionDir)
+
+    const state: SessionState = opts.rehydratedState
+      ? {
+          ...opts.rehydratedState,
+          status: 'idle',
+          updatedAt: new Date().toISOString(),
+        }
+      : {
+          sessionId,
+          parentSessionId: null,
+          rootSessionId: sessionId,
+          depth: 0,
+          mode: 'root',
+          repoRoot: opts.repoRoot,
+          worktreePath: workspace.paths.worktreePath,
+          scratchPath: workspace.paths.scratchRoot,
+          configGeneration: opts.initialSnapshot.generation,
+          configHash: opts.initialSnapshot.hash,
+          turnCount: 0,
+          breaker: { consecutiveBlocks: 0, sessionBlocks: 0 },
+          approvedSkills: [],
+          status: 'idle',
+          updatedAt: new Date().toISOString(),
+        }
+
+    await store.init(state)
+
+    let currentTurnConfig: Readonly<KreeyaConfig> = opts.initialSnapshot.config
+
+    const policy = new ExecPolicyService(sessionCtx, () => currentTurnConfig)
+
+    const hostGlobalSkills = path.join(opts.kreeyaHome, 'skills')
+    const hostAgentsSkills = path.join(os.homedir(), '.agents', 'skills')
+    const getSkillRoots = (): SkillRootSpec[] => [
+      {
+        dir: hostGlobalSkills,
+        source: 'host-global',
+        allowedTargetRoots: [hostGlobalSkills, hostAgentsSkills],
+      },
+      {
+        dir: hostAgentsSkills,
+        source: 'host-global',
+        allowedTargetRoots: [hostGlobalSkills, hostAgentsSkills],
+      },
+      {
+        dir: path.join(workspace.paths.worktreePath, '.kreeya', 'skills'),
+        source: 'repo-committed',
+        allowedTargetRoots: [workspace.paths.worktreePath],
+      },
+      {
+        dir: path.join(workspace.paths.worktreePath, '.agents', 'skills'),
+        source: 'repo-locked',
+        allowedTargetRoots: [workspace.paths.worktreePath],
+      },
+    ]
+
+    let managedRef: ManagedSession | null = null
+
+    const skills = new SessionSkillsService(
+      sessionCtx,
+      getSkillRoots,
+      async (pin) => {
+        if (!managedRef) return
+        managedRef.state.approvedSkills = skills.getApprovedPins()
+        managedRef.state.updatedAt = new Date().toISOString()
+        await store.writeStateAtomic(managedRef.state)
+        await store.appendEvent({
+          type: 'skill_enabled',
+          id: pin.id,
+          sha256: pin.sha256,
+          source: pin.source,
+          turn: pin.approvedAtTurn,
+          ts: new Date().toISOString(),
+        })
+        managedRef.tailNotices.push(
+          `[skill_enabled] Skill "${pin.id}" is now approved; call load_skill("${pin.id}") to read it.`,
+        )
+      },
+      async (id, reason) => {
+        if (!managedRef) return
+        managedRef.state.approvedSkills = skills.getApprovedPins()
+        managedRef.state.updatedAt = new Date().toISOString()
+        await store.writeStateAtomic(managedRef.state)
+        await store.appendEvent({
+          type: 'skill_revoked',
+          id,
+          reason,
+          ts: new Date().toISOString(),
+        })
+      },
+      state.approvedSkills,
+    )
+
+    const instructions = new SessionInstructionsService(sessionCtx, {
+      hostGlobalPath: path.join(opts.kreeyaHome, 'AGENTS.md'),
+      hostGlobalFallbackPath: opts.initialSnapshot.config.preferences.allowGlobalClaudeMdFallback
+        ? path.join(os.homedir(), '.claude', 'CLAUDE.md')
+        : undefined,
+      worktreeRoot: workspace.paths.worktreePath,
+      maxProjectBytes: opts.initialSnapshot.config.security.maxProjectInstructionBytes,
+    })
+
+    const tools = new SessionToolsService(sessionCtx, {
+      readOnly: false,
+      getTurnConfig: () => currentTurnConfig,
+      onLazyInstructions: (entries) => {
+        if (!managedRef) return
+        for (const entry of entries) {
+          managedRef.tailNotices.push(formatInstructionTailUpdate(entry))
+          void store.appendEvent({
+            type: 'instruction_updated',
+            logicalPath: entry.logicalPath,
+            sha256: entry.sha256,
+            trust: entry.trust,
+            ts: new Date().toISOString(),
+          })
+        }
+      },
+    })
+
+    const unregisterBus = opts.rootCtx.controlBus.register(sessionCtx, {
+      sessionId,
+      latchClosedSync(reason: string) {
+        policy.latchClosedSync(reason)
+      },
+      async onSignal(signal: ControlSignal) {
+        if (!managedRef) return
+        await managedRef.handleControlSignal(signal)
+      },
+    })
+
+    managedRef = new ManagedSession({
+      sessionId,
+      sessionCtx,
+      store,
+      workspace,
+      policy,
+      skills,
+      instructions,
+      tools,
+      state,
+      snapshot: opts.initialSnapshot,
+      turnHandler: opts.turnHandler ?? defaultTurnHandler,
+      kreeyaHome: opts.kreeyaHome,
+      unregisterBus,
+    })
+
+    // Keep closure in sync when turnConfig updates at turn boundaries
+    const origSetTurn = managedRef.setTurnConfig.bind(managedRef)
+    managedRef.setTurnConfig = (cfg: Readonly<KreeyaConfig>) => {
+      currentTurnConfig = cfg
+      origSetTurn(cfg)
+    }
+
+    return managedRef
+  }
+
+  private setTurnConfig(cfg: Readonly<KreeyaConfig>) {
+    this.turnConfig = cfg
+  }
+
+  getState(): SessionState {
+    return {
+      ...this.state,
+      breaker: this.policy.getBreakerState(),
+      approvedSkills: this.skills.getApprovedPins(),
+    }
+  }
+
+  updateLatestSnapshot(snapshot: ConfigSnapshot) {
+    this.latestSnapshot = snapshot
+  }
+
+  private async handleControlSignal(signal: ControlSignal) {
+    if (signal.level === 'info') {
+      this.state.configGeneration = signal.generation
+      this.state.updatedAt = new Date().toISOString()
+      await this.store.writeStateAtomic(this.getState())
+      return
+    }
+
+    if (signal.level === 'drain') {
+      this.draining = true
+      this.state.status = 'draining'
+      await this.store.writeStateAtomic(this.getState())
+
+      if (this.activeTurnPromise) {
+        await Promise.race([
+          this.activeTurnPromise.catch(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, signal.graceMs)),
+        ])
+      }
+      this.sessionCtx.sandbox.killBySession(this.sessionId)
+      this.state.configGeneration = signal.generation
+      this.state.status = 'idle'
+      this.draining = false
+      await this.store.writeStateAtomic(this.getState())
+      return
+    }
+
+    if (signal.level === 'critical') {
+      this.activeTurnAbort?.abort(`critical: ${signal.reason}`)
+      const pids = this.sessionCtx.sandbox.activePidsForSession(this.sessionId)
+      this.sessionCtx.sandbox.killBySession(this.sessionId)
+      this.state.status = 'interrupted'
+      this.state.configGeneration = signal.generation
+      this.state.updatedAt = new Date().toISOString()
+      await this.store.appendEvent({
+        type: 'turn_interrupted',
+        turn: this.state.turnCount,
+        reason: signal.reason,
+        killedPid: pids[0],
+        ts: new Date().toISOString(),
+      })
+      await this.store.writeStateAtomic(this.getState())
+      // Re-open gate after cold-reloading the updated generation snapshot
+      this.setTurnConfig(this.latestSnapshot.config)
+      this.policy.reopenGate()
+    }
+  }
+
+  async runTurn(prompt: string): Promise<SessionTurnResponse> {
+    if (this.draining) {
+      throw new Error(`Session ${this.sessionId} is draining; retry after reload`)
+    }
+
+    // Freeze immutable turn-boundary config snapshot
+    const snapshot = this.latestSnapshot
+    this.setTurnConfig(snapshot.config)
+
+    this.state.turnCount += 1
+    this.state.configGeneration = snapshot.generation
+    this.state.configHash = snapshot.hash
+    this.state.status = 'running'
+    this.state.updatedAt = new Date().toISOString()
+
+    const turn = this.state.turnCount
+    await this.store.writeStateAtomic(this.getState())
+    await this.store.appendEvent({
+      type: 'turn_start',
+      turn,
+      generation: snapshot.generation,
+      ts: new Date().toISOString(),
+    })
+    await this.store.appendEvent({
+      type: 'user_message',
+      turn,
+      text: prompt,
+      ts: new Date().toISOString(),
+    })
+
+    // Turn-boundary discovery for skills and instructions
+    const skillScan = await this.skills.scanAtUserTurn()
+    const instrDelta = await this.instructions.scanAtUserTurn(this.workspace.paths.worktreePath)
+    for (const entry of [...instrDelta.added, ...instrDelta.updated]) {
+      this.tailNotices.push(formatInstructionTailUpdate(entry))
+      await this.store.appendEvent({
+        type: 'instruction_updated',
+        logicalPath: entry.logicalPath,
+        sha256: entry.sha256,
+        trust: entry.trust,
+        ts: new Date().toISOString(),
+      })
+    }
+
+    const abortController = new AbortController()
+    this.activeTurnAbort = abortController
+
+    const notices = this.tailNotices.splice(0)
+    const runPromise = this.turnHandler({
+      sessionId: this.sessionId,
+      turn,
+      prompt,
+      config: this.turnConfig,
+      tools: this.tools,
+      activeSkills: skillScan.active,
+      instructions: this.instructions.getLoadedInstructions(),
+      tailNotices: notices,
+      signal: abortController.signal,
+    })
+
+    this.activeTurnPromise = runPromise
+    try {
+      const response = await runPromise
+      await this.store.appendEvent({
+        type: 'assistant_message',
+        turn,
+        text: response,
+        ts: new Date().toISOString(),
+      })
+      this.state.status = 'idle'
+      this.state.updatedAt = new Date().toISOString()
+      await this.store.writeStateAtomic(this.getState())
+
+      return {
+        sessionId: this.sessionId,
+        turn,
+        response,
+        pendingSkills: skillScan.pending,
+        activeSkills: skillScan.active,
+        instructionUpdates: instrDelta.added.length + instrDelta.updated.length,
+        state: this.getState(),
+      }
+    } finally {
+      this.activeTurnAbort = null
+      this.activeTurnPromise = null
+    }
+  }
+
+  async runShell(
+    command: string,
+    intentSummary: string,
+    approvedByUser = false,
+  ): Promise<ShellToolOutput> {
+    return this.tools.shell({ command, intentSummary }, { approvedByUser })
+  }
+
+  async listSkills(refresh = false): Promise<{
+    active: ApprovedSkillPin[]
+    pending: DiscoveredSkill[]
+  }> {
+    if (refresh) {
+      const res = await this.skills.scanAtUserTurn()
+      return { active: res.active, pending: res.pending }
+    }
+    return {
+      active: this.skills.getApprovedPins(),
+      pending: this.skills.getPendingSkills(),
+    }
+  }
+
+  async enableSkill(skillId: string, expectedSha256: string): Promise<ApprovedSkillPin> {
+    return this.skills.enableByUser(skillId, expectedSha256, this.state.turnCount)
+  }
+
+  async runReviewCycle(
+    spec: ReviewCycleSpec,
+    runners?: Partial<ReviewCycleRunners>,
+  ): Promise<ReviewCycleOutcome> {
+    if (!this.sessionCtx.reviewWorkflow) {
+      throw new Error('Opt-in reviewWorkflow plugin is not enabled on this daemon')
+    }
+    const abortController = new AbortController()
+    this.activeTurnAbort = abortController
+    try {
+      return await this.sessionCtx.reviewWorkflow.run(
+        this.sessionCtx,
+        {
+          sessionId: this.sessionId,
+          rootSessionId: this.state.rootSessionId,
+          depth: this.state.depth,
+        },
+        this.latestSnapshot.config,
+        spec,
+        abortController.signal,
+        this.policy.createRootBreakerBridge(),
+        this.activeChildren,
+        {
+          kreeyaHome: this.kreeyaHome,
+          repoRoot: this.workspace.paths.repoRoot,
+          ...runners,
+        },
+      )
+    } finally {
+      this.activeTurnAbort = null
+    }
+  }
+
+  async close(): Promise<void> {
+    this.activeTurnAbort?.abort('session closed')
+    this.sessionCtx.sandbox.killBySession(this.sessionId)
+    this.unregisterBus()
+    this.state.status = 'closed'
+    this.state.updatedAt = new Date().toISOString()
+    await this.store.writeStateAtomic(this.getState())
+    await this.workspace.cleanup()
+  }
+}

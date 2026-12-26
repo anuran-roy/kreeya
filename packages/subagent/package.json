@@ -1,0 +1,24 @@
+{
+  "name": "@kreeya/subagent",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@kreeya/config": "workspace:*",
+    "@kreeya/control-bus": "workspace:*",
+    "@kreeya/instructions": "workspace:*",
+    "@kreeya/policy": "workspace:*",
+    "@kreeya/protocol": "workspace:*",
+    "@kreeya/sandbox-nono": "workspace:*",
+    "@kreeya/session-store": "workspace:*",
+    "@kreeya/skills": "workspace:*",
+    "@kreeya/tools": "workspace:*",
+    "@kreeya/workspace": "workspace:*",
+    "cordis": "4.0.0-rc.16"
+  }
+}

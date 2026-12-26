@@ -1,0 +1,19 @@
+{
+  "name": "@kreeya/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "kreeya": "./src/bin.ts"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@kreeya/daemon": "workspace:*",
+    "@kreeya/protocol": "workspace:*",
+    "@opentui/core": "0.9.19"
+  }
+}

@@ -1,0 +1,187 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import fsp from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { Context, Service } from 'cordis'
+import { KreeyaConfig, KreeyaConfigSchema } from '@kreeya/protocol'
+import { classifyConfigDiff, ConfigDiffSignal, mergeMonotonic } from './merge.js'
+
+declare module 'cordis' {
+  interface Context {
+    config: ConfigService
+  }
+}
+
+export interface ConfigSnapshot {
+  generation: number
+  hash: string
+  config: Readonly<KreeyaConfig>
+}
+
+export interface ConfigReloadResult {
+  ok: boolean
+  signal: ConfigDiffSignal | { level: 'error'; reason: string }
+  snapshot: ConfigSnapshot
+  warnings: string[]
+}
+
+export function expandHome(p: string, homeDir = os.homedir()): string {
+  if (p === '~') return homeDir
+  if (p.startsWith('~/')) return path.join(homeDir, p.slice(2))
+  return p
+}
+
+export function hashConfig(cfg: KreeyaConfig): string {
+  return crypto.createHash('sha256').update(JSON.stringify(cfg)).digest('hex')
+}
+
+function deepFreeze<T>(obj: T): Readonly<T> {
+  if (obj && typeof obj === 'object' && !Object.isFrozen(obj)) {
+    Object.freeze(obj)
+    for (const val of Object.values(obj as Record<string, unknown>)) {
+      deepFreeze(val)
+    }
+  }
+  return obj
+}
+
+export interface ConfigServiceOptions {
+  kreeyaHome: string
+  repoRoot?: string
+  onReload?: (result: ConfigReloadResult) => void | Promise<void>
+  watchDebounceMs?: number
+}
+
+export class ConfigService extends Service {
+  private generation = 0
+  private active: KreeyaConfig
+  private activeHash: string
+  private watcher: fs.FSWatcher | null = null
+  private debounceTimer: NodeJS.Timeout | null = null
+
+  constructor(
+    ctx: Context,
+    private readonly opts: ConfigServiceOptions,
+  ) {
+    super(ctx, 'config')
+    this.active = KreeyaConfigSchema.parse({})
+    this.activeHash = hashConfig(this.active)
+  }
+
+  getSnapshot(): ConfigSnapshot {
+    return {
+      generation: this.generation,
+      hash: this.activeHash,
+      config: deepFreeze(structuredClone(this.active)),
+    }
+  }
+
+  private async readJsonFile(filePath: string): Promise<Record<string, unknown> | null> {
+    const raw = await fsp.readFile(filePath, 'utf8').catch((err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return null
+      throw err
+    })
+    if (raw === null) return null
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`Config file must contain a JSON object: ${filePath}`)
+    }
+    return parsed as Record<string, unknown>
+  }
+
+  private async isTrustedRepo(repoRoot: string): Promise<boolean> {
+    const registryPath = path.join(this.opts.kreeyaHome, 'trusted-repos.json')
+    const raw = await fsp.readFile(registryPath, 'utf8').catch(() => null)
+    if (!raw) return false
+    try {
+      const parsed = JSON.parse(raw) as unknown
+      const realRepo = await fsp.realpath(repoRoot).catch(() => repoRoot)
+      const repoHash = crypto.createHash('sha256').update(realRepo).digest('hex')
+      if (Array.isArray(parsed)) {
+        return parsed.includes(realRepo) || parsed.includes(repoHash)
+      }
+      if (parsed && typeof parsed === 'object') {
+        const record = parsed as Record<string, unknown>
+        return Boolean(record[realRepo] || record[repoHash])
+      }
+      return false
+    } catch {
+      return false
+    }
+  }
+
+  async loadAndStage(repoRoot = this.opts.repoRoot): Promise<ConfigReloadResult> {
+    const warnings: string[] = []
+    try {
+      const globalPath = path.join(this.opts.kreeyaHome, 'config.json')
+      const globalRaw = await this.readJsonFile(globalPath)
+      let staged = KreeyaConfigSchema.parse(globalRaw ?? {})
+
+      if (repoRoot) {
+        const repoConfigPath = path.join(repoRoot, '.kreeya', 'config.json')
+        const repoRaw = await this.readJsonFile(repoConfigPath)
+        if (repoRaw) {
+          const trusted = await this.isTrustedRepo(repoRoot)
+          if (!trusted && 'rootServices' in repoRaw) {
+            warnings.push(
+              `Stripped untrusted rootServices from ${repoConfigPath} (repo not in trusted-repos.json)`,
+            )
+          }
+          staged = mergeMonotonic(staged, repoRaw, trusted)
+        }
+      }
+
+      const prev = this.active
+      const signal = classifyConfigDiff(prev, staged)
+      if (signal.level !== 'none') {
+        this.active = staged
+        this.generation += 1
+        this.activeHash = hashConfig(staged)
+      }
+
+      return {
+        ok: true,
+        signal,
+        snapshot: this.getSnapshot(),
+        warnings,
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        signal: { level: 'error', reason: (err as Error).message },
+        snapshot: this.getSnapshot(),
+        warnings,
+      }
+    }
+  }
+
+  startWatching() {
+    const globalPath = path.join(this.opts.kreeyaHome, 'config.json')
+    const dir = path.dirname(globalPath)
+    if (!fs.existsSync(dir)) return
+
+    const debounceMs = this.opts.watchDebounceMs ?? 150
+    this.watcher = fs.watch(dir, (_eventType, filename) => {
+      if (filename && filename !== 'config.json') return
+      if (this.debounceTimer) clearTimeout(this.debounceTimer)
+      this.debounceTimer = setTimeout(async () => {
+        const result = await this.loadAndStage()
+        await this.opts.onReload?.(result)
+      }, debounceMs)
+    })
+
+    this.ctx.effect(() => () => {
+      this.stopWatching()
+    })
+  }
+
+  stopWatching() {
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer)
+      this.debounceTimer = null
+    }
+    this.watcher?.close()
+    this.watcher = null
+  }
+}

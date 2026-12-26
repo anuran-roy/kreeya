@@ -1,0 +1,272 @@
+import crypto from 'node:crypto'
+import path from 'node:path'
+import { Context } from 'cordis'
+import { mergeMonotonic } from '@kreeya/config'
+import { ControlSignal } from '@kreeya/control-bus'
+import { SessionInstructionsService } from '@kreeya/instructions'
+import { ExecPolicyService, RootBreakerBridge } from '@kreeya/policy'
+import { KreeyaConfig, SessionState } from '@kreeya/protocol'
+import { SessionStore } from '@kreeya/session-store'
+import { SessionSkillsService } from '@kreeya/skills'
+import { SessionToolsService } from '@kreeya/tools'
+import { WorkspaceService } from '@kreeya/workspace'
+
+export interface SubagentSpec {
+  mode: 'readonly' | 'isolated-write'
+  role?: 'coder' | 'reviewer'
+  task: string
+  worktreePath?: string
+  readOnlyWorktreePath?: string
+  policyOverrides?: Record<string, unknown>
+}
+
+export interface SubagentRuntimeContext {
+  sessionId: string
+  childCtx: Context
+  childConfig: KreeyaConfig
+  signal: AbortSignal
+  spec: SubagentSpec
+}
+
+export type SubagentRunner = (
+  rt: SubagentRuntimeContext,
+) => Promise<{ finalOutput: string; patchRef?: string }>
+
+export interface SubagentResult {
+  sessionId: string
+  childConfig: KreeyaConfig
+  signal: AbortSignal
+  rootBreaker: RootBreakerBridge
+  interrupted: boolean
+  finalOutput: string
+  patchRef?: string
+}
+
+export interface SpawnSubagentOptions {
+  kreeyaHome: string
+  repoRoot: string
+  runner?: SubagentRunner
+}
+
+export async function spawnSubagent(
+  parentCtx: Context,
+  parentMeta: { sessionId: string; rootSessionId: string; depth: number },
+  parentConfig: KreeyaConfig,
+  spec: SubagentSpec,
+  rootBreaker: RootBreakerBridge,
+  activeChildren: Set<string>,
+  opts?: SpawnSubagentOptions,
+): Promise<SubagentResult> {
+  if (parentMeta.depth >= parentConfig.security.maxSubagentDepth) {
+    throw new Error(
+      `Sub-agent recursion depth limit (${parentConfig.security.maxSubagentDepth}) reached`,
+    )
+  }
+  if (activeChildren.size >= parentConfig.security.maxConcurrentSubagents) {
+    throw new Error(
+      `Max concurrent sub-agents (${parentConfig.security.maxConcurrentSubagents}) reached`,
+    )
+  }
+
+  // Strictly monotonic attenuation from the parent's frozen turn config
+  const childConfig = mergeMonotonic(parentConfig, spec.policyOverrides ?? {}, false)
+  const childId = `sub_${crypto.randomUUID().slice(0, 8)}`
+  const abortController = new AbortController()
+  activeChildren.add(childId)
+
+  const childCtx = parentCtx
+    .extend()
+    .isolate('execPolicy')
+    .isolate('sessionStore')
+    .isolate('workspace')
+    .isolate('sessionSkills')
+    .isolate('sessionInstructions')
+    .isolate('tools')
+
+  const kreeyaHome =
+    opts?.kreeyaHome ??
+    (parentCtx.workspace ? path.resolve(parentCtx.workspace.paths.scratchRoot, '../..') : '')
+  const repoRoot = opts?.repoRoot ?? parentCtx.workspace?.paths.repoRoot ?? process.cwd()
+
+  let interrupted = false
+  let provisionedWorkspace: WorkspaceService | null = null
+  const ownsWorktree = !spec.worktreePath && spec.mode === 'isolated-write'
+
+  // Tie child lifecycle directly to parent Cordis fiber
+  const disposeLink = parentCtx.effect(() => {
+    return () => {
+      interrupted = true
+      abortController.abort('parent session disposed')
+      parentCtx.sandbox?.killBySession(childId)
+    }
+  })
+
+  try {
+    // 1. Provision ~/.kreeya/scratch/<childId>/ (reuse worktreePath for multi-round coder)
+    if (kreeyaHome && parentCtx.workspace) {
+      provisionedWorkspace = await WorkspaceService.provision(childCtx, {
+        kreeyaHome,
+        sessionId: childId,
+        repoRoot,
+        mode: spec.mode,
+        existingWorktreePath:
+          spec.mode === 'readonly'
+            ? spec.readOnlyWorktreePath ?? parentCtx.workspace.paths.worktreePath
+            : spec.worktreePath,
+      })
+    }
+
+    const worktreePath =
+      provisionedWorkspace?.paths.worktreePath ??
+      spec.readOnlyWorktreePath ??
+      spec.worktreePath ??
+      parentCtx.workspace?.paths.worktreePath ??
+      repoRoot
+    const scratchPath =
+      provisionedWorkspace?.paths.scratchRoot ??
+      (kreeyaHome ? path.join(kreeyaHome, 'scratch', childId) : worktreePath)
+
+    // 2. SessionStore (flat under ~/.kreeya/sessions/<childId>/)
+    let childStore: SessionStore | null = null
+    if (kreeyaHome) {
+      childStore = new SessionStore(childCtx, path.join(kreeyaHome, 'sessions', childId))
+      const initialState: SessionState = {
+        sessionId: childId,
+        parentSessionId: parentMeta.sessionId,
+        rootSessionId: parentMeta.rootSessionId,
+        depth: parentMeta.depth + 1,
+        mode: spec.mode,
+        role: spec.role,
+        repoRoot,
+        worktreePath,
+        scratchPath,
+        configGeneration: 0,
+        configHash: '',
+        turnCount: 0,
+        breaker: {
+          consecutiveBlocks: 0,
+          sessionBlocks: rootBreaker.getRootSessionBlocks(),
+        },
+        approvedSkills: parentCtx.sessionSkills?.getApprovedPins() ?? [],
+        status: 'running',
+        updatedAt: new Date().toISOString(),
+      }
+      await childStore.init(initialState)
+    }
+
+    // 3. Mount child ExecPolicyService with rootBreaker rollup
+    const childPolicy = new ExecPolicyService(childCtx, () => childConfig, rootBreaker)
+
+    // 4. Inherit attenuated subset of parent's approved skills & verified instruction snapshots
+    const inheritedPins = parentCtx.sessionSkills?.getApprovedPins() ?? []
+    new SessionSkillsService(
+      childCtx,
+      () => [], // Sub-agents never run skill discovery
+      async () => {
+        throw new Error('Sub-agents cannot approve new skills')
+      },
+      async (id, reason) => {
+        await childStore?.appendEvent({
+          type: 'skill_revoked',
+          id,
+          reason,
+          ts: new Date().toISOString(),
+        })
+      },
+      inheritedPins,
+    )
+
+    const inheritedInstructions = parentCtx.sessionInstructions?.getLoadedInstructions() ?? []
+    new SessionInstructionsService(
+      childCtx,
+      {
+        hostGlobalPath: path.join(kreeyaHome || '.', 'AGENTS.md'),
+        worktreeRoot: worktreePath,
+        maxProjectBytes: childConfig.security.maxProjectInstructionBytes,
+      },
+      inheritedInstructions,
+    )
+
+    // 5. Strip mutating tools if spec.mode === 'readonly'
+    if (provisionedWorkspace && parentCtx.sandbox) {
+      new SessionToolsService(childCtx, {
+        readOnly: spec.mode === 'readonly',
+        getTurnConfig: () => childConfig,
+      })
+    }
+
+    // 6. Register child handle with root ControlBus so critical signals latch it synchronously
+    const unregisterBus = parentCtx.controlBus?.register(childCtx, {
+      sessionId: childId,
+      latchClosedSync(reason: string) {
+        childPolicy.latchClosedSync(reason)
+      },
+      async onSignal(sig: ControlSignal) {
+        if (sig.level === 'critical') {
+          interrupted = true
+          abortController.abort(`critical signal: ${sig.reason}`)
+          parentCtx.sandbox?.killBySession(childId)
+          await childStore?.appendEvent({
+            type: 'turn_interrupted',
+            turn: 1,
+            reason: sig.reason,
+            ts: new Date().toISOString(),
+          })
+        }
+      },
+    })
+
+    await parentCtx.sessionStore?.appendEvent({
+      type: 'subagent_spawn',
+      childId,
+      mode: spec.mode,
+      role: spec.role,
+      task: spec.task,
+      ts: new Date().toISOString(),
+    })
+
+    let finalOutput = ''
+    let patchRef: string | undefined
+
+    try {
+      if (opts?.runner) {
+        const res = await opts.runner({
+          sessionId: childId,
+          childCtx,
+          childConfig,
+          signal: abortController.signal,
+          spec,
+        })
+        finalOutput = res.finalOutput
+        patchRef = res.patchRef
+      }
+    } finally {
+      unregisterBus?.()
+    }
+
+    await parentCtx.sessionStore?.appendEvent({
+      type: 'subagent_complete',
+      childId,
+      ok: !interrupted && !abortController.signal.aborted,
+      summary: finalOutput.slice(0, 500),
+      patchRef,
+      ts: new Date().toISOString(),
+    })
+
+    return {
+      sessionId: childId,
+      childConfig,
+      signal: abortController.signal,
+      rootBreaker,
+      interrupted: interrupted || abortController.signal.aborted,
+      finalOutput,
+      patchRef,
+    }
+  } finally {
+    disposeLink()
+    if (ownsWorktree && provisionedWorkspace) {
+      await provisionedWorkspace.cleanup()
+    }
+    activeChildren.delete(childId)
+  }
+}
