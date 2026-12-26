@@ -28,6 +28,7 @@ import {
   renderWelcomeEmptyState,
 } from './tui/layout'
 import { ModelPickerController } from './tui/model-picker-modal'
+import { QuestionModalController, QuestionSubmission } from './tui/question-modal'
 import { SettingsModalController, SettingsModalViewData } from './tui/settings-modal'
 import { KreeyaTheme, resolveEffectiveTheme } from './tui/theme'
 
@@ -391,6 +392,57 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   })
   approvalModalBox.add(approvalModalText)
 
+  // AI Question Dialog with numbered options + automatic "Other…" textbox (zIndex 115)
+  const questionModalBox = new BoxRenderable(renderer, {
+    id: 'kreeya-question-modal',
+    position: 'absolute',
+    zIndex: 115,
+    top: '18%',
+    left: '12%',
+    width: '76%',
+    height: 18,
+    flexDirection: 'column',
+    border: true,
+    borderStyle: 'double',
+    borderColor: activeTheme.colors.accent,
+    backgroundColor: activeTheme.colors.surface,
+    title: 'Question from Assistant',
+    padding: 1,
+    gap: 1,
+    visible: false,
+  })
+  const questionHeaderText = new TextRenderable(renderer, {
+    id: 'kreeya-question-header',
+    content: '',
+    fg: activeTheme.colors.text,
+  })
+  const questionOtherBox = new BoxRenderable(renderer, {
+    id: 'kreeya-question-other-box',
+    height: 3,
+    width: '100%',
+    border: true,
+    borderStyle: 'rounded',
+    borderColor: activeTheme.colors.borderFocused,
+    title: 'Other…',
+    paddingLeft: 1,
+    paddingRight: 1,
+    visible: false,
+  })
+  const questionOtherInput = new InputRenderable(renderer, {
+    id: 'kreeya-question-other-input',
+    width: '100%',
+    placeholder: 'Type your custom answer and press Enter...',
+  })
+  questionOtherBox.add(questionOtherInput)
+  const questionFooterText = new TextRenderable(renderer, {
+    id: 'kreeya-question-footer',
+    content: '',
+    fg: activeTheme.colors.textMuted,
+  })
+  questionModalBox.add(questionHeaderText)
+  questionModalBox.add(questionOtherBox)
+  questionModalBox.add(questionFooterText)
+
   // Polite minimum-size resize gate overlay (zIndex 200)
   const tooSmallOverlay = new BoxRenderable(renderer, {
     id: 'kreeya-too-small',
@@ -432,12 +484,14 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   rootContainer.add(modelPickerBox)
   rootContainer.add(apiKeyModalBox)
   rootContainer.add(approvalModalBox)
+  rootContainer.add(questionModalBox)
   rootContainer.add(tooSmallOverlay)
   renderer.root.add(rootContainer)
 
   let settingsCtrl: SettingsModalController | null = null
   let modelPickerCtrl: ModelPickerController | null = null
   let apiKeyCtrl: ApiKeyModalController | null = null
+  let questionCtrl: QuestionModalController | null = null
   let modalStatusMsg = ''
 
   const getModalViewData = (): SettingsModalViewData => ({
@@ -503,6 +557,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     } else {
       approvalModalBox.visible = false
     }
+    if (questionCtrl && questionModalBox.visible) {
+      const innerWidth = Math.max(40, Math.floor(termWidth * 0.76) - 6)
+      questionHeaderText.content = questionCtrl.renderHeader(innerWidth)
+      questionOtherBox.visible = questionCtrl.otherInputActive
+      questionFooterText.content = questionCtrl.renderFooter(innerWidth)
+    }
   }
 
   const refreshSuggestions = () => {
@@ -540,6 +600,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     approvalModalBox.borderColor = theme.colors.warning
     approvalModalBox.backgroundColor = theme.colors.surface
     approvalModalText.fg = theme.colors.text
+    questionModalBox.borderColor = theme.colors.accent
+    questionModalBox.backgroundColor = theme.colors.surface
+    questionHeaderText.fg = theme.colors.text
+    questionOtherBox.borderColor = theme.colors.borderFocused
+    questionFooterText.fg = theme.colors.textMuted
     tooSmallOverlay.backgroundColor = theme.colors.bg
     tooSmallText.fg = theme.colors.warning
     welcomeEntry.fg = theme.colors.textMuted
@@ -607,6 +672,40 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     if (!returnToSettings) {
       promptInput.focus()
     }
+    refreshChrome()
+    renderer.requestRender()
+  }
+
+  const openQuestionModal = (spec: {
+    questionId: string
+    question: string
+    options: string[]
+    multiSelect: boolean
+  }) => {
+    questionCtrl = new QuestionModalController(spec)
+    questionOtherInput.value = ''
+    questionOtherBox.visible = false
+    questionModalBox.visible = true
+    suggestBox.visible = false
+    promptInput.blur()
+    refreshChrome()
+    renderer.requestRender()
+  }
+
+  const finishQuestionModal = async (submission: QuestionSubmission) => {
+    questionCtrl = null
+    questionOtherInput.value = ''
+    questionOtherInput.blur()
+    questionOtherBox.visible = false
+    questionModalBox.visible = false
+    promptInput.focus()
+    await opts.client.respondQuestion(submission).catch(() => {})
+    const summary = submission.cancelled
+      ? 'Question cancelled.'
+      : submission.customText
+        ? `Answered: ${submission.customText}`
+        : `Selected: ${submission.selectedOptions.join(', ')}`
+    appendTranscript('system', summary)
     refreshChrome()
     renderer.requestRender()
   }
@@ -841,6 +940,13 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         promptInput.blur()
         refreshChrome()
         renderer.requestRender()
+      } else if (ev.event === 'question_request') {
+        openQuestionModal({
+          questionId: ev.questionId,
+          question: ev.question,
+          options: ev.options,
+          multiSelect: ev.multiSelect,
+        })
       } else if (ev.event === 'control_alert') {
         appendTranscript('error', `[${ev.level}] ${ev.reason}`)
       }
@@ -858,6 +964,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         reason: first.reason,
       }
       refreshChrome()
+    } else if (attached.initialSync.pendingQuestions.length > 0) {
+      openQuestionModal(attached.initialSync.pendingQuestions[0])
     }
   }
 
@@ -886,6 +994,17 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     void submitApiKeyModal()
   })
 
+  questionOtherInput.on(InputRenderableEvents.ENTER, () => {
+    if (!questionCtrl || !questionModalBox.visible || !questionCtrl.otherInputActive) return
+    const res = questionCtrl.submitOtherText(questionOtherInput.value)
+    if (res.action === 'submit') {
+      void finishQuestionModal(res.submission)
+    } else {
+      refreshChrome()
+      renderer.requestRender()
+    }
+  })
+
   renderer.keyInput.on(
     'keypress',
     async (key: { name?: string; ctrl?: boolean; shift?: boolean; sequence?: string }) => {
@@ -893,6 +1012,62 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       if (apiKeyModalBox.visible && apiKeyCtrl) {
         if (key.name === 'escape') {
           closeApiKeyModal()
+        }
+        return
+      }
+
+      // AI Question Dialog with "Other…" textbox (zIndex 115)
+      if (questionModalBox.visible && questionCtrl) {
+        if (questionCtrl.otherInputActive) {
+          if (key.name === 'escape') {
+            questionCtrl.otherInputActive = false
+            questionOtherInput.blur()
+            refreshChrome()
+            renderer.requestRender()
+          }
+          return
+        }
+        if (key.name === 'escape') {
+          await finishQuestionModal(questionCtrl.cancel())
+          return
+        }
+        if (key.name === 'up') {
+          questionCtrl.moveSelection(-1)
+          refreshChrome()
+          return
+        }
+        if (key.name === 'down') {
+          questionCtrl.moveSelection(1)
+          refreshChrome()
+          return
+        }
+        if (key.sequence && /^[1-9]$/.test(key.sequence)) {
+          if (questionCtrl.selectByNumber(Number(key.sequence))) {
+            refreshChrome()
+          }
+          return
+        }
+        if (key.name === 'space' && questionCtrl.multiSelect) {
+          const { focusOtherInput } = questionCtrl.toggleCurrentMultiSelect()
+          refreshChrome()
+          if (focusOtherInput) {
+            questionOtherInput.focus()
+          }
+          renderer.requestRender()
+          return
+        }
+        if (key.name === 'return' || key.name === 'enter') {
+          const res = questionCtrl.confirmSelection()
+          if (res.action === 'focus_other_input') {
+            refreshChrome()
+            questionOtherInput.focus()
+            renderer.requestRender()
+          } else if (res.action === 'submit') {
+            await finishQuestionModal(res.submission)
+          } else {
+            refreshChrome()
+          }
+          return
         }
         return
       }
