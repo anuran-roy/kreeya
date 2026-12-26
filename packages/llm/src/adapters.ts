@@ -581,3 +581,183 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
     }
   }
 }
+
+export function resolveBedrockRegion(): string {
+  return process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? 'us-east-1'
+}
+
+export function buildBedrockConversePayload(req: LlmRequest): Record<string, unknown> {
+  const safe = sanitizeMessagesForProvider(req.messages, 'bedrock')
+  const messages: Array<{ role: 'user' | 'assistant'; content: Array<Record<string, unknown>> }> = []
+
+  const pushMsg = (role: 'user' | 'assistant', blocks: Array<Record<string, unknown>>) => {
+    if (blocks.length === 0) return
+    const prev = messages[messages.length - 1]
+    if (prev && prev.role === role) {
+      prev.content.push(...blocks)
+    } else {
+      messages.push({ role, content: blocks })
+    }
+  }
+
+  for (const msg of safe) {
+    if (msg.role === 'user') {
+      const text =
+        typeof msg.content === 'string'
+          ? msg.content
+          : msg.content.map((c) => c.text).join('\n')
+      pushMsg('user', [{ text }])
+    } else if (msg.role === 'assistant') {
+      const blocks: Array<Record<string, unknown>> = []
+      for (const b of msg.content) {
+        if (b.type === 'text' && b.text) {
+          blocks.push({ text: b.text })
+        } else if (b.type === 'tool_call') {
+          blocks.push({
+            toolUse: {
+              toolUseId: b.id,
+              name: b.name,
+              input: b.input,
+            },
+          })
+        }
+      }
+      if (blocks.length === 0) blocks.push({ text: '(continued)' })
+      pushMsg('assistant', blocks)
+    } else if (msg.role === 'tool_result') {
+      pushMsg('user', [
+        {
+          toolResult: {
+            toolUseId: msg.toolCallId,
+            content: [{ text: msg.output }],
+            status: msg.isError ? 'error' : 'success',
+          },
+        },
+      ])
+    }
+  }
+
+  const system: Array<{ text: string }> = [{ text: req.systemPrefix }]
+  if (req.tailContext) {
+    system.push({ text: req.tailContext })
+  }
+
+  const payload: Record<string, unknown> = {
+    system,
+    messages,
+    inferenceConfig: {
+      maxTokens: req.model.maxOutputTokens,
+      temperature: req.temperature ?? 0.2,
+    },
+  }
+
+  if (req.tools.length > 0) {
+    payload.toolConfig = {
+      tools: req.tools.map((t) => ({
+        toolSpec: {
+          name: t.name,
+          description: t.description,
+          inputSchema: { json: t.inputSchema },
+        },
+      })),
+    }
+  }
+
+  return payload
+}
+
+/**
+ * Amazon Bedrock Converse API adapter using Bedrock API Key (Bearer token) auth
+ * (`AWS_BEARER_TOKEN_BEDROCK` or `~/.kreeya/auth.json` under `"bedrock"`).
+ */
+export class BedrockConverseAdapter implements ProviderAdapter {
+  public readonly id = 'bedrock'
+
+  async *stream(req: LlmRequest, apiKey: string | undefined): AsyncIterable<LlmStreamEvent> {
+    if (!apiKey) {
+      throw classifyLlmHttpError(
+        401,
+        'Missing Amazon Bedrock API key (set AWS_BEARER_TOKEN_BEDROCK or save via /models)',
+      )
+    }
+
+    const region = resolveBedrockRegion()
+    const defaultBase = `https://bedrock-runtime.${region}.amazonaws.com`
+    const baseUrl = (req.model.baseUrl ?? defaultBase).replace(/\/$/, '')
+    const modelName = req.model.id.startsWith('bedrock/')
+      ? req.model.id.slice('bedrock/'.length)
+      : req.model.id
+
+    const url = `${baseUrl}/model/${encodeURIComponent(modelName)}/converse`
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${apiKey}`,
+      },
+      signal: req.signal,
+      body: JSON.stringify(buildBedrockConversePayload(req)),
+    })
+
+    if (!res.ok) {
+      throw classifyLlmHttpError(res.status, await res.text(), res.headers.get('retry-after'))
+    }
+
+    const body = (await res.json()) as {
+      output?: {
+        message?: {
+          content?: Array<{
+            text?: string
+            reasoningContent?: { reasoningText?: { text?: string } }
+            toolUse?: { toolUseId: string; name: string; input?: Record<string, unknown> }
+          }>
+        }
+      }
+      stopReason?: string
+      usage?: {
+        inputTokens?: number
+        outputTokens?: number
+        cacheReadInputTokens?: number
+      }
+    }
+
+    const blocks = body.output?.message?.content ?? []
+    let sawToolUse = false
+    for (const block of blocks) {
+      const reasoning = block.reasoningContent?.reasoningText?.text
+      if (reasoning) {
+        yield { type: 'thinking_delta', text: reasoning }
+      }
+      if (block.text) {
+        yield { type: 'text_delta', text: block.text }
+      }
+      if (block.toolUse) {
+        sawToolUse = true
+        yield {
+          type: 'tool_call_complete',
+          id: block.toolUse.toolUseId,
+          name: block.toolUse.name,
+          input: block.toolUse.input ?? {},
+        }
+      }
+    }
+
+    const stopReason =
+      body.stopReason === 'tool_use' || sawToolUse
+        ? 'tool_use'
+        : body.stopReason === 'max_tokens'
+          ? 'max_tokens'
+          : 'stop'
+
+    yield {
+      type: 'done',
+      stopReason,
+      usage: {
+        inputTokens: body.usage?.inputTokens ?? 0,
+        outputTokens: body.usage?.outputTokens ?? 0,
+        cachedTokens: body.usage?.cacheReadInputTokens ?? 0,
+        reasoningTokens: 0,
+      },
+    }
+  }
+}

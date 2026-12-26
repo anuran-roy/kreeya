@@ -77,7 +77,9 @@ function resolveOrSynthesizeModelSpec(sessionCtx: Context, modelId: string): Mod
           ? 'anthropic-messages'
           : provider === 'google-studio' || provider === 'google-vertex'
             ? 'google-genai'
-            : 'openai-completions',
+            : provider === 'bedrock'
+              ? 'bedrock-converse'
+              : 'openai-completions',
       baseUrl: meta?.defaultBaseUrl,
       authRef: meta?.authRef,
       contextWindow: 128_000,

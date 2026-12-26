@@ -7,6 +7,7 @@ import { ConfigReloadResult, ConfigService } from '@kreeya/config'
 import { ControlBus } from '@kreeya/control-bus'
 import {
   AnthropicMessagesAdapter,
+  BedrockConverseAdapter,
   BUILTIN_MODEL_CATALOG,
   fetchProviderModels,
   GoogleGenAiAdapter,
@@ -101,6 +102,7 @@ export class KreeyaDaemon {
     this.llm.registerAdapter(new AnthropicMessagesAdapter())
     this.llm.registerAdapter(new GoogleGenAiAdapter('google-studio'))
     this.llm.registerAdapter(new GoogleGenAiAdapter('google-vertex'))
+    this.llm.registerAdapter(new BedrockConverseAdapter())
     for (const spec of BUILTIN_MODEL_CATALOG) {
       this.llm.registerModel(spec)
     }

@@ -6,6 +6,7 @@ export type SupportedProviderId =
   | 'anthropic'
   | 'google-studio'
   | 'google-vertex'
+  | 'bedrock'
 
 export interface ProviderMetadata {
   id: SupportedProviderId
@@ -49,6 +50,13 @@ export const SUPPORTED_PROVIDERS: ProviderMetadata[] = [
     label: 'Google (Vertex AI)',
     authRef: 'google-vertex',
     defaultBaseUrl: 'https://us-central1-aiplatform.googleapis.com/v1',
+    supportsLiveFetch: true,
+  },
+  {
+    id: 'bedrock',
+    label: 'Amazon Bedrock',
+    authRef: 'bedrock',
+    defaultBaseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com',
     supportsLiveFetch: true,
   },
 ]
@@ -267,6 +275,92 @@ export const BUILTIN_MODEL_CATALOG: ModelSpec[] = [
     cacheStyle: 'auto-prefix',
     pricingPerMTok: { input: 0.1, output: 0.4 },
   },
+
+  // Amazon Bedrock
+  {
+    id: 'bedrock/us.anthropic.claude-sonnet-4-20250514-v1:0',
+    provider: 'bedrock',
+    api: 'bedrock-converse',
+    baseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com',
+    authRef: 'bedrock',
+    contextWindow: 200_000,
+    maxOutputTokens: 16_384,
+    supportsThinking: true,
+    cacheStyle: 'none',
+    pricingPerMTok: { input: 3, output: 15, cachedInput: 0.3 },
+  },
+  {
+    id: 'bedrock/us.anthropic.claude-opus-4-20250514-v1:0',
+    provider: 'bedrock',
+    api: 'bedrock-converse',
+    baseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com',
+    authRef: 'bedrock',
+    contextWindow: 200_000,
+    maxOutputTokens: 16_384,
+    supportsThinking: true,
+    cacheStyle: 'none',
+    pricingPerMTok: { input: 15, output: 75, cachedInput: 1.5 },
+  },
+  {
+    id: 'bedrock/us.anthropic.claude-3-7-sonnet-20250219-v1:0',
+    provider: 'bedrock',
+    api: 'bedrock-converse',
+    baseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com',
+    authRef: 'bedrock',
+    contextWindow: 200_000,
+    maxOutputTokens: 16_384,
+    supportsThinking: true,
+    cacheStyle: 'none',
+    pricingPerMTok: { input: 3, output: 15, cachedInput: 0.3 },
+  },
+  {
+    id: 'bedrock/us.amazon.nova-pro-v1:0',
+    provider: 'bedrock',
+    api: 'bedrock-converse',
+    baseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com',
+    authRef: 'bedrock',
+    contextWindow: 300_000,
+    maxOutputTokens: 5_120,
+    supportsThinking: false,
+    cacheStyle: 'none',
+    pricingPerMTok: { input: 0.8, output: 3.2 },
+  },
+  {
+    id: 'bedrock/us.amazon.nova-lite-v1:0',
+    provider: 'bedrock',
+    api: 'bedrock-converse',
+    baseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com',
+    authRef: 'bedrock',
+    contextWindow: 300_000,
+    maxOutputTokens: 5_120,
+    supportsThinking: false,
+    cacheStyle: 'none',
+    pricingPerMTok: { input: 0.06, output: 0.24 },
+  },
+  {
+    id: 'bedrock/us.deepseek.r1-v1:0',
+    provider: 'bedrock',
+    api: 'bedrock-converse',
+    baseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com',
+    authRef: 'bedrock',
+    contextWindow: 128_000,
+    maxOutputTokens: 16_384,
+    supportsThinking: true,
+    cacheStyle: 'none',
+    pricingPerMTok: { input: 1.35, output: 5.4 },
+  },
+  {
+    id: 'bedrock/us.meta.llama4-maverick-17b-instruct-v1:0',
+    provider: 'bedrock',
+    api: 'bedrock-converse',
+    baseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com',
+    authRef: 'bedrock',
+    contextWindow: 1_000_000,
+    maxOutputTokens: 8_192,
+    supportsThinking: false,
+    cacheStyle: 'none',
+    pricingPerMTok: { input: 0.24, output: 0.97 },
+  },
 ]
 
 export interface FetchProviderModelsResult {
@@ -468,6 +562,50 @@ export async function fetchProviderModels(opts: {
           maxOutputTokens: 65_536,
           supportsThinking: /2\.5|thinking/i.test(shortName),
           cacheStyle: 'auto-prefix',
+          pricingPerMTok: { input: 0, output: 0 },
+        }))
+      return models.length > 0
+        ? { provider: opts.provider, source: 'live', models }
+        : { provider: opts.provider, source: 'builtin', models: builtin }
+    }
+
+    if (opts.provider === 'bedrock') {
+      const region = process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? 'us-east-1'
+      const runtimeBase = (opts.baseUrl ?? `https://bedrock-runtime.${region}.amazonaws.com`).replace(/\/$/, '')
+      const controlBase = opts.baseUrl
+        ? opts.baseUrl.replace(/\/$/, '')
+        : `https://bedrock.${region}.amazonaws.com`
+      if (!opts.apiKey) {
+        return {
+          provider: opts.provider,
+          source: 'builtin',
+          models: builtin,
+          error: 'Set AWS_BEARER_TOKEN_BEDROCK or configure bedrock key to fetch live Bedrock models',
+        }
+      }
+      const res = await fetch(
+        `${controlBase}/foundation-models?byOutputModality=TEXT&byInferenceType=ON_DEMAND`,
+        {
+          headers: { authorization: `Bearer ${opts.apiKey}` },
+          signal,
+        },
+      )
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const body = (await res.json()) as {
+        modelSummaries?: Array<{ modelId: string; modelName?: string }>
+      }
+      const models: ModelSpec[] = (body.modelSummaries ?? [])
+        .filter((m) => Boolean(m.modelId))
+        .map((m) => ({
+          id: `bedrock/${m.modelId}`,
+          provider: 'bedrock',
+          api: 'bedrock-converse',
+          baseUrl: runtimeBase,
+          authRef: 'bedrock',
+          contextWindow: /claude|nova/i.test(m.modelId) ? 200_000 : 128_000,
+          maxOutputTokens: 8_192,
+          supportsThinking: /claude-(3-7|sonnet-4|opus-4)|deepseek.*r1/i.test(m.modelId),
+          cacheStyle: 'none',
           pricingPerMTok: { input: 0, output: 0 },
         }))
       return models.length > 0

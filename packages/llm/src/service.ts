@@ -37,7 +37,12 @@ export type LlmStreamEvent =
 export interface ModelSpec {
   id: string
   provider: string
-  api: 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-genai'
+  api:
+    | 'openai-completions'
+    | 'openai-responses'
+    | 'anthropic-messages'
+    | 'google-genai'
+    | 'bedrock-converse'
   baseUrl?: string
   authRef?: string
   contextWindow: number
