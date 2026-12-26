@@ -4,6 +4,7 @@ import {
   classifyLlmHttpError,
   LlmRequest,
   LlmStreamEvent,
+  LlmUsage,
   ProviderAdapter,
 } from './service'
 
@@ -23,7 +24,6 @@ export function sanitizeMessagesForProvider(
         if (block.originProvider === targetProvider) {
           blocks.push(block)
         } else if (block.text.trim().length > 0) {
-          // Drop foreign opaqueSignature; downgrade to plain non-signature thinking or omit
           blocks.push({
             type: 'thinking',
             text: block.text,
@@ -36,6 +36,36 @@ export function sanitizeMessagesForProvider(
     }
     return { ...msg, content: blocks }
   })
+}
+
+async function* readSseDataLines(body: ReadableStream<Uint8Array>): AsyncIterable<string> {
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let buf = ''
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+      let nl = buf.indexOf('\n')
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).replace(/\r$/, '')
+        buf = buf.slice(nl + 1)
+        if (line.startsWith('data:')) {
+          const data = line.slice(5).trim()
+          if (data) yield data
+        }
+        nl = buf.indexOf('\n')
+      }
+    }
+    const tail = buf.trim()
+    if (tail.startsWith('data:')) {
+      const data = tail.slice(5).trim()
+      if (data) yield data
+    }
+  } finally {
+    reader.releaseLock()
+  }
 }
 
 export function buildOpenAiMessages(req: LlmRequest): Array<Record<string, unknown>> {
@@ -87,7 +117,7 @@ export function buildOpenAiMessages(req: LlmRequest): Array<Record<string, unkno
   return out
 }
 
-export function buildAnthropicPayload(req: LlmRequest): Record<string, unknown> {
+export function buildAnthropicPayload(req: LlmRequest, stream = true): Record<string, unknown> {
   const safe = sanitizeMessagesForProvider(req.messages, 'anthropic')
   const messages: Array<Record<string, unknown>> = []
 
@@ -133,12 +163,22 @@ export function buildAnthropicPayload(req: LlmRequest): Record<string, unknown> 
     systemBlocks.push({ type: 'text', text: req.tailContext })
   }
 
+  const thinkingBudgets: Record<string, number> = { low: 2048, medium: 6144, high: 12288 }
+  const enableThinking =
+    req.model.supportsThinking && req.thinkingLevel && req.thinkingLevel !== 'off'
+
   return {
-    model: req.model.id.startsWith('anthropic/') ? req.model.id.slice('anthropic/'.length) : req.model.id,
+    model: req.model.id.startsWith('anthropic/')
+      ? req.model.id.slice('anthropic/'.length)
+      : req.model.id,
     max_tokens: req.model.maxOutputTokens,
-    temperature: req.temperature ?? 0.2,
+    temperature: enableThinking ? 1 : (req.temperature ?? 0.2),
+    stream,
     system: systemBlocks,
     messages,
+    ...(enableThinking
+      ? { thinking: { type: 'enabled', budget_tokens: thinkingBudgets[req.thinkingLevel!] ?? 4096 } }
+      : {}),
     ...(req.tools.length > 0
       ? {
           tools: req.tools.map((t) => ({
@@ -172,6 +212,8 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         model: modelName,
         temperature: req.temperature ?? 0.2,
         max_tokens: req.model.maxOutputTokens,
+        stream: true,
+        stream_options: { include_usage: true },
         messages: buildOpenAiMessages(req),
         ...(req.tools.length > 0
           ? {
@@ -192,10 +234,93 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       throw classifyLlmHttpError(res.status, await res.text(), res.headers.get('retry-after'))
     }
 
+    const contentType = res.headers.get('content-type') ?? ''
+    if (contentType.includes('text/event-stream') && res.body) {
+      const usage: LlmUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0 }
+      let stopReason: 'stop' | 'tool_use' | 'max_tokens' | 'aborted' = 'stop'
+      const toolBuffers = new Map<number, { id: string; name: string; args: string }>()
+
+      for await (const data of readSseDataLines(res.body)) {
+        if (data === '[DONE]') break
+        let chunk: {
+          choices?: Array<{
+            delta?: {
+              content?: string | null
+              reasoning?: string | null
+              reasoning_content?: string | null
+              tool_calls?: Array<{
+                index: number
+                id?: string
+                function?: { name?: string; arguments?: string }
+              }>
+            }
+            finish_reason?: string | null
+          }>
+          usage?: {
+            prompt_tokens?: number
+            completion_tokens?: number
+            prompt_tokens_details?: { cached_tokens?: number }
+            completion_tokens_details?: { reasoning_tokens?: number }
+          }
+        }
+        try {
+          chunk = JSON.parse(data)
+        } catch {
+          continue
+        }
+
+        if (chunk.usage) {
+          usage.inputTokens = chunk.usage.prompt_tokens ?? usage.inputTokens
+          usage.outputTokens = chunk.usage.completion_tokens ?? usage.outputTokens
+          usage.cachedTokens = chunk.usage.prompt_tokens_details?.cached_tokens ?? usage.cachedTokens
+          usage.reasoningTokens =
+            chunk.usage.completion_tokens_details?.reasoning_tokens ?? usage.reasoningTokens
+        }
+
+        const choice = chunk.choices?.[0]
+        const delta = choice?.delta
+        if (delta) {
+          const thinking = delta.reasoning_content ?? delta.reasoning
+          if (thinking) {
+            yield { type: 'thinking_delta', text: thinking }
+          }
+          if (delta.content) {
+            yield { type: 'text_delta', text: delta.content }
+          }
+          for (const tc of delta.tool_calls ?? []) {
+            const existing = toolBuffers.get(tc.index) ?? { id: tc.id ?? '', name: '', args: '' }
+            if (tc.id) existing.id = tc.id
+            if (tc.function?.name) existing.name += tc.function.name
+            if (tc.function?.arguments) existing.args += tc.function.arguments
+            toolBuffers.set(tc.index, existing)
+          }
+        }
+
+        if (choice?.finish_reason === 'tool_calls') stopReason = 'tool_use'
+        else if (choice?.finish_reason === 'length') stopReason = 'max_tokens'
+      }
+
+      for (const tc of toolBuffers.values()) {
+        let input: Record<string, unknown> = {}
+        try {
+          input = JSON.parse(tc.args || '{}') as Record<string, unknown>
+        } catch {
+          input = { _rawArguments: tc.args }
+        }
+        yield { type: 'tool_call_complete', id: tc.id, name: tc.name, input }
+      }
+
+      yield { type: 'done', stopReason, usage }
+      return
+    }
+
+    // Non-streaming JSON fallback (for mock servers or non-SSE proxies)
     const body = (await res.json()) as {
       choices?: Array<{
         message?: {
           content?: string
+          reasoning?: string
+          reasoning_content?: string
           tool_calls?: Array<{ id: string; function: { name: string; arguments: string } }>
         }
         finish_reason?: string
@@ -204,6 +329,10 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     }
 
     const choice = body.choices?.[0]
+    const thinking = choice?.message?.reasoning_content ?? choice?.message?.reasoning
+    if (thinking) {
+      yield { type: 'thinking_delta', text: thinking }
+    }
     const text = choice?.message?.content ?? ''
     if (text) {
       yield { type: 'text_delta', text }
@@ -245,13 +374,52 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
       method: 'POST',
       headers,
       signal: req.signal,
-      body: JSON.stringify(buildAnthropicPayload(req)),
+      body: JSON.stringify(buildAnthropicPayload(req, true)),
     })
 
     if (!res.ok) {
       throw classifyLlmHttpError(res.status, await res.text(), res.headers.get('retry-after'))
     }
 
+    const contentType = res.headers.get('content-type') ?? ''
+    if (contentType.includes('text/event-stream') && res.body) {
+      const usage: LlmUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0 }
+      let stopReason: 'stop' | 'tool_use' | 'max_tokens' | 'aborted' = 'stop'
+
+      for await (const data of readSseDataLines(res.body)) {
+        let ev: {
+          type?: string
+          message?: { usage?: { input_tokens?: number; cache_read_input_tokens?: number } }
+          delta?: { type?: string; text?: string; thinking?: string; stop_reason?: string }
+          usage?: { output_tokens?: number }
+        }
+        try {
+          ev = JSON.parse(data)
+        } catch {
+          continue
+        }
+
+        if (ev.type === 'message_start' && ev.message?.usage) {
+          usage.inputTokens = ev.message.usage.input_tokens ?? usage.inputTokens
+          usage.cachedTokens = ev.message.usage.cache_read_input_tokens ?? usage.cachedTokens
+        } else if (ev.type === 'content_block_delta' && ev.delta) {
+          if (ev.delta.type === 'thinking_delta' && ev.delta.thinking) {
+            yield { type: 'thinking_delta', text: ev.delta.thinking }
+          } else if (ev.delta.type === 'text_delta' && ev.delta.text) {
+            yield { type: 'text_delta', text: ev.delta.text }
+          }
+        } else if (ev.type === 'message_delta') {
+          if (ev.usage?.output_tokens) usage.outputTokens = ev.usage.output_tokens
+          if (ev.delta?.stop_reason === 'tool_use') stopReason = 'tool_use'
+          else if (ev.delta?.stop_reason === 'max_tokens') stopReason = 'max_tokens'
+        }
+      }
+
+      yield { type: 'done', stopReason, usage }
+      return
+    }
+
+    // Non-streaming JSON fallback
     const body = (await res.json()) as {
       content?: Array<
         | { type: 'text'; text: string }
@@ -295,7 +463,8 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
       .filter((m) => m.role === 'user' || m.role === 'assistant')
       .map((m) => {
         if (m.role === 'user') {
-          const text = typeof m.content === 'string' ? m.content : m.content.map((c) => c.text).join('\n')
+          const text =
+            typeof m.content === 'string' ? m.content : m.content.map((c) => c.text).join('\n')
           return { role: 'user', parts: [{ text }] }
         }
         const text = m.content
@@ -321,13 +490,19 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
     let url: string
     const headers: Record<string, string> = { 'content-type': 'application/json' }
     if (this.id === 'google-studio') {
-      const base = (req.model.baseUrl ?? 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, '')
-      url = `${base}/models/${encodeURIComponent(modelName)}:generateContent${apiKey ? `?key=${encodeURIComponent(apiKey)}` : ''}`
+      const base = (req.model.baseUrl ?? 'https://generativelanguage.googleapis.com/v1beta').replace(
+        /\/$/,
+        '',
+      )
+      url = `${base}/models/${encodeURIComponent(modelName)}:streamGenerateContent?alt=sse${apiKey ? `&key=${encodeURIComponent(apiKey)}` : ''}`
     } else {
-      const base = (req.model.baseUrl ?? 'https://us-central1-aiplatform.googleapis.com/v1').replace(/\/$/, '')
+      const base = (req.model.baseUrl ?? 'https://us-central1-aiplatform.googleapis.com/v1').replace(
+        /\/$/,
+        '',
+      )
       const project = process.env.GOOGLE_CLOUD_PROJECT ?? 'default-project'
       const location = process.env.GOOGLE_CLOUD_LOCATION ?? 'us-central1'
-      url = `${base}/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodeURIComponent(modelName)}:generateContent`
+      url = `${base}/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodeURIComponent(modelName)}:streamGenerateContent?alt=sse`
       if (apiKey) headers.authorization = `Bearer ${apiKey}`
     }
 
@@ -342,21 +517,56 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
       throw classifyLlmHttpError(res.status, await res.text(), res.headers.get('retry-after'))
     }
 
+    const usage: LlmUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0 }
+    const contentType = res.headers.get('content-type') ?? ''
+
+    if (contentType.includes('text/event-stream') && res.body) {
+      for await (const data of readSseDataLines(res.body)) {
+        let chunk: {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>
+          usageMetadata?: {
+            promptTokenCount?: number
+            candidatesTokenCount?: number
+            cachedContentTokenCount?: number
+            thoughtsTokenCount?: number
+          }
+        }
+        try {
+          chunk = JSON.parse(data)
+        } catch {
+          continue
+        }
+        for (const part of chunk.candidates?.[0]?.content?.parts ?? []) {
+          if (!part.text) continue
+          if (part.thought) yield { type: 'thinking_delta', text: part.text }
+          else yield { type: 'text_delta', text: part.text }
+        }
+        if (chunk.usageMetadata) {
+          usage.inputTokens = chunk.usageMetadata.promptTokenCount ?? usage.inputTokens
+          usage.outputTokens = chunk.usageMetadata.candidatesTokenCount ?? usage.outputTokens
+          usage.cachedTokens = chunk.usageMetadata.cachedContentTokenCount ?? usage.cachedTokens
+          usage.reasoningTokens = chunk.usageMetadata.thoughtsTokenCount ?? usage.reasoningTokens
+        }
+      }
+      yield { type: 'done', stopReason: 'stop', usage }
+      return
+    }
+
+    // Non-streaming JSON fallback
     const body = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>
       usageMetadata?: {
         promptTokenCount?: number
         candidatesTokenCount?: number
         cachedContentTokenCount?: number
+        thoughtsTokenCount?: number
       }
     }
 
-    const text =
-      body.candidates?.[0]?.content?.parts
-        ?.map((p) => p.text ?? '')
-        .join('') ?? ''
-    if (text) {
-      yield { type: 'text_delta', text }
+    for (const part of body.candidates?.[0]?.content?.parts ?? []) {
+      if (!part.text) continue
+      if (part.thought) yield { type: 'thinking_delta', text: part.text }
+      else yield { type: 'text_delta', text: part.text }
     }
 
     yield {
@@ -366,7 +576,7 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
         inputTokens: body.usageMetadata?.promptTokenCount ?? 0,
         outputTokens: body.usageMetadata?.candidatesTokenCount ?? 0,
         cachedTokens: body.usageMetadata?.cachedContentTokenCount ?? 0,
-        reasoningTokens: 0,
+        reasoningTokens: body.usageMetadata?.thoughtsTokenCount ?? 0,
       },
     }
   }
