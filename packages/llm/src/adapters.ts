@@ -109,6 +109,9 @@ export function buildAnthropicPayload(req: LlmRequest): Record<string, unknown> 
           content.push({ type: 'tool_use', id: b.id, name: b.name, input: b.input })
         }
       }
+      if (content.length === 0) {
+        content.push({ type: 'text', text: '(continued)' })
+      }
       messages.push({ role: 'assistant', content })
     } else if (msg.role === 'tool_result') {
       messages.push({
@@ -125,12 +128,26 @@ export function buildAnthropicPayload(req: LlmRequest): Record<string, unknown> 
     }
   }
 
+  const systemBlocks: Array<Record<string, unknown>> = [{ type: 'text', text: req.systemPrefix }]
+  if (req.tailContext) {
+    systemBlocks.push({ type: 'text', text: req.tailContext })
+  }
+
   return {
-    model: req.model.id.replace(/^anthropic\//, ''),
+    model: req.model.id.startsWith('anthropic/') ? req.model.id.slice('anthropic/'.length) : req.model.id,
     max_tokens: req.model.maxOutputTokens,
     temperature: req.temperature ?? 0.2,
-    system: req.systemPrefix,
+    system: systemBlocks,
     messages,
+    ...(req.tools.length > 0
+      ? {
+          tools: req.tools.map((t) => ({
+            name: t.name,
+            description: t.description,
+            input_schema: t.inputSchema,
+          })),
+        }
+      : {}),
   }
 }
 
@@ -144,16 +161,30 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     const baseUrl = (req.model.baseUrl ?? this.defaultBaseUrl).replace(/\/$/, '')
     const headers: Record<string, string> = { 'content-type': 'application/json' }
     if (apiKey) headers.authorization = `Bearer ${apiKey}`
+    const prefix = `${this.id}/`
+    const modelName = req.model.id.startsWith(prefix) ? req.model.id.slice(prefix.length) : req.model.id
 
     const res = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
       headers,
       signal: req.signal,
       body: JSON.stringify({
-        model: req.model.id.replace(new RegExp(`^${this.id}/`), ''),
+        model: modelName,
         temperature: req.temperature ?? 0.2,
         max_tokens: req.model.maxOutputTokens,
         messages: buildOpenAiMessages(req),
+        ...(req.tools.length > 0
+          ? {
+              tools: req.tools.map((t) => ({
+                type: 'function',
+                function: {
+                  name: t.name,
+                  description: t.description,
+                  parameters: t.inputSchema,
+                },
+              })),
+            }
+          : {}),
       }),
     })
 
@@ -178,7 +209,12 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       yield { type: 'text_delta', text }
     }
     for (const tc of choice?.message?.tool_calls ?? []) {
-      const input = JSON.parse(tc.function.arguments || '{}') as Record<string, unknown>
+      let input: Record<string, unknown> = {}
+      try {
+        input = JSON.parse(tc.function.arguments || '{}') as Record<string, unknown>
+      } catch {
+        input = { _rawArguments: tc.function.arguments }
+      }
       yield { type: 'tool_call_complete', id: tc.id, name: tc.function.name, input }
     }
     yield {

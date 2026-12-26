@@ -4,29 +4,31 @@ import path from 'node:path'
 import { z } from 'zod'
 import { UiPreferences } from '@kreeya/protocol'
 
+const HexColorSchema = z.string().regex(/^#[0-9a-fA-F]{6}$/, 'Must be #RRGGBB hex')
+
 export const ThemeSchema = z.object({
   id: z.string(),
   name: z.string(),
   appearance: z.enum(['dark', 'light']),
   colors: z.object({
-    bg: z.string(),
-    surface: z.string(),
-    border: z.string(),
-    borderFocused: z.string(),
-    text: z.string(),
-    textMuted: z.string(),
-    accent: z.string(),
-    userPrompt: z.string(),
-    assistantText: z.string(),
-    thinkingText: z.string(),
-    toolHeader: z.string(),
-    diffAdd: z.string(),
-    diffRemove: z.string(),
-    success: z.string(),
-    warning: z.string(),
-    danger: z.string(),
-    badgeBg: z.string(),
-    badgeText: z.string(),
+    bg: HexColorSchema,
+    surface: HexColorSchema,
+    border: HexColorSchema,
+    borderFocused: HexColorSchema,
+    text: HexColorSchema,
+    textMuted: HexColorSchema,
+    accent: HexColorSchema,
+    userPrompt: HexColorSchema,
+    assistantText: HexColorSchema,
+    thinkingText: HexColorSchema,
+    toolHeader: HexColorSchema,
+    diffAdd: HexColorSchema,
+    diffRemove: HexColorSchema,
+    success: HexColorSchema,
+    warning: HexColorSchema,
+    danger: HexColorSchema,
+    badgeBg: HexColorSchema,
+    badgeText: HexColorSchema,
   }),
 })
 

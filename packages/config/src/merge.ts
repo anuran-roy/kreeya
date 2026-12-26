@@ -197,7 +197,11 @@ export function classifyConfigDiff(prev: KreeyaConfig, next: KreeyaConfig): Conf
     next.security.memoryLimitMb < prev.security.memoryLimitMb ||
     next.security.maxOutputBytes < prev.security.maxOutputBytes ||
     next.security.maxConsecutiveBlocks < prev.security.maxConsecutiveBlocks ||
-    next.security.maxSessionBlocks < prev.security.maxSessionBlocks
+    next.security.maxSessionBlocks < prev.security.maxSessionBlocks ||
+    next.security.maxSubagentDepth < prev.security.maxSubagentDepth ||
+    next.security.maxConcurrentSubagents < prev.security.maxConcurrentSubagents ||
+    next.security.maxProjectInstructionBytes < prev.security.maxProjectInstructionBytes ||
+    next.security.maxReviewRounds < prev.security.maxReviewRounds
 
   if (
     revokedDomain ||

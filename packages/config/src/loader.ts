@@ -132,15 +132,18 @@ export class ConfigService extends Service {
 
   private async writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
     await fsp.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 })
-    const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`
+    const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`
     const handle = await fsp.open(tmp, 'w', 0o600)
     try {
       await handle.writeFile(`${JSON.stringify(data, null, 2)}\n`, 'utf8')
       await handle.sync()
-    } finally {
       await handle.close()
+      await fsp.rename(tmp, filePath)
+    } catch (err) {
+      await handle.close().catch(() => {})
+      await fsp.rm(tmp, { force: true }).catch(() => {})
+      throw err
     }
-    await fsp.rename(tmp, filePath)
   }
 
   /**
@@ -158,8 +161,16 @@ export class ConfigService extends Service {
 
     if (scope === 'global') {
       const mergedGlobal = deepMergeObjects(globalRaw, patch)
-      // Validate against full schema before writing
-      KreeyaConfigSchema.parse(mergedGlobal)
+      try {
+        KreeyaConfigSchema.parse(mergedGlobal)
+      } catch (err) {
+        return {
+          ok: false,
+          signal: { level: 'error', reason: (err as Error).message },
+          snapshot: this.getSnapshot(),
+          warnings: [],
+        }
+      }
       await this.writeJsonAtomic(globalPath, mergedGlobal)
       return this.loadAndStage(repoRoot)
     }
@@ -178,8 +189,10 @@ export class ConfigService extends Service {
     const existingRepoRaw = (await this.readJsonFile(repoPath)) ?? {}
     const candidateRepoRaw = deepMergeObjects(existingRepoRaw, patch)
 
-    // Enforce monotonic merge against global config BEFORE writing
+    // Validate schema (including strict #RRGGBB hex rules even before untrusted stripping)
+    // and enforce monotonic merge against global config BEFORE writing
     try {
+      mergeMonotonic(globalCfg, candidateRepoRaw, true)
       mergeMonotonic(globalCfg, candidateRepoRaw, trusted)
     } catch (err) {
       return {

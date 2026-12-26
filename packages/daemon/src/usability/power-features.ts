@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { Context, Service } from 'cordis'
 import { runHardenedGit } from '@kreeya/workspace'
@@ -64,23 +65,30 @@ export class CheckpointManager {
 
   async createCheckpoint(turn: number): Promise<{ ref: string; sha: string }> {
     const ref = `refs/kreeya/sessions/${this.sessionId}/turn-${turn}`
-    await runHardenedGit(this.worktreePath, ['add', '-A'])
-    const { stdout: treeSha } = await runHardenedGit(this.worktreePath, ['write-tree'])
-    const { stdout: parentSha } = await runHardenedGit(this.worktreePath, ['rev-parse', 'HEAD'])
-    const { stdout: commitSha } = await runHardenedGit(
-      this.worktreePath,
-      ['commit-tree', treeSha.trim(), '-p', parentSha.trim(), '-m', `kreeya checkpoint turn-${turn}`],
-      {
-        GIT_AUTHOR_NAME: 'kreeya',
-        GIT_AUTHOR_EMAIL: 'kreeya@local',
-        GIT_COMMITTER_NAME: 'kreeya',
-        GIT_COMMITTER_EMAIL: 'kreeya@local',
-      },
-    )
-    const sha = commitSha.trim()
-    await runHardenedGit(this.worktreePath, ['update-ref', ref, sha])
-    this.refs.push({ turn, ref, sha })
-    return { ref, sha }
+    const tmpIndex = path.join(os.tmpdir(), `kreeya-idx-${crypto.randomUUID().slice(0, 8)}`)
+    const idxEnv = { GIT_INDEX_FILE: tmpIndex }
+    try {
+      await runHardenedGit(this.worktreePath, ['read-tree', 'HEAD'], idxEnv)
+      await runHardenedGit(this.worktreePath, ['add', '-A'], idxEnv)
+      const { stdout: treeSha } = await runHardenedGit(this.worktreePath, ['write-tree'], idxEnv)
+      const { stdout: parentSha } = await runHardenedGit(this.worktreePath, ['rev-parse', 'HEAD'])
+      const { stdout: commitSha } = await runHardenedGit(
+        this.worktreePath,
+        ['commit-tree', treeSha.trim(), '-p', parentSha.trim(), '-m', `kreeya checkpoint turn-${turn}`],
+        {
+          GIT_AUTHOR_NAME: 'kreeya',
+          GIT_AUTHOR_EMAIL: 'kreeya@local',
+          GIT_COMMITTER_NAME: 'kreeya',
+          GIT_COMMITTER_EMAIL: 'kreeya@local',
+        },
+      )
+      const sha = commitSha.trim()
+      await runHardenedGit(this.worktreePath, ['update-ref', ref, sha])
+      this.refs.push({ turn, ref, sha })
+      return { ref, sha }
+    } finally {
+      await fs.rm(tmpIndex, { force: true }).catch(() => {})
+    }
   }
 
   async diff(): Promise<string> {
@@ -93,6 +101,7 @@ export class CheckpointManager {
     const targetIdx = Math.max(0, this.refs.length - turns)
     const target = this.refs[targetIdx]
     await runHardenedGit(this.worktreePath, ['checkout', target.sha, '--', '.'])
+    this.refs.splice(targetIdx)
     return { ref: target.ref, sha: target.sha }
   }
 }

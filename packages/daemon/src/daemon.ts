@@ -170,12 +170,16 @@ export class KreeyaDaemon {
         while (nl !== -1) {
           const line = buf.slice(0, nl)
           buf = buf.slice(nl + 1)
-          chain = chain.then(async () => {
-            const response = await this.handleRawIpc(line, socket)
-            if (!socket.destroyed) {
-              socket.write(`${JSON.stringify(response)}\n`)
-            }
-          })
+          chain = chain
+            .then(async () => {
+              const response = await this.handleRawIpc(line, socket)
+              if (!socket.destroyed) {
+                socket.write(`${JSON.stringify(response)}\n`)
+              }
+            })
+            .catch(() => {
+              // Keep socket promise chain alive on transient write errors
+            })
           nl = buf.indexOf('\n')
         }
       })
@@ -346,7 +350,11 @@ export class KreeyaDaemon {
           output: `Current theme: ${cur}\nBuilt-in themes: kreeya-dark, kreeya-light, high-contrast, nord, catppuccin-mocha, ansi-16`,
         }
       }
-      const res = await this.config.applyConfigPatch('global', { preferences: { ui: { theme: args } } })
+      const res = await this.config.applyConfigPatch(
+        'global',
+        { preferences: { ui: { theme: args } } },
+        session.workspace.paths.repoRoot,
+      )
       await this.handleConfigReload(res)
       return {
         kind: 'control',
@@ -359,7 +367,11 @@ export class KreeyaDaemon {
       if (!args) {
         return { kind: 'control', output: `Current model: ${prev}` }
       }
-      const res = await this.config.applyConfigPatch('global', { preferences: { model: args } })
+      const res = await this.config.applyConfigPatch(
+        'global',
+        { preferences: { model: args } },
+        session.workspace.paths.repoRoot,
+      )
       await this.handleConfigReload(res)
       if (res.ok) {
         await session.store.appendEvent({
@@ -380,7 +392,11 @@ export class KreeyaDaemon {
       if (!['off', 'low', 'medium', 'high'].includes(level)) {
         return { kind: 'control', output: 'Usage: /thinking <off|low|medium|high>' }
       }
-      const res = await this.config.applyConfigPatch('global', { preferences: { thinkingLevel: level } })
+      const res = await this.config.applyConfigPatch(
+        'global',
+        { preferences: { thinkingLevel: level } },
+        session.workspace.paths.repoRoot,
+      )
       await this.handleConfigReload(res)
       return { kind: 'control', output: `Thinking level set to "${level}".` }
     })
@@ -452,7 +468,11 @@ export class KreeyaDaemon {
       if (!['off', 'shadow', 'enforce'].includes(args)) {
         return { kind: 'control', output: 'Usage: /classifier <status|off|shadow|enforce>' }
       }
-      const res = await this.config.applyConfigPatch('global', { rootServices: { classifierMode: args } })
+      const res = await this.config.applyConfigPatch(
+        'global',
+        { rootServices: { classifierMode: args } },
+        session.workspace.paths.repoRoot,
+      )
       await this.handleConfigReload(res)
       return { kind: 'control', output: `Classifier mode set to "${args}".` }
     })
@@ -614,6 +634,9 @@ export class KreeyaDaemon {
           const s = this.sessions.get(req.sessionId)
           if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
           this.approvalBroker.clearSession(req.sessionId)
+          for (const [sock, sid] of [...this.attachedClients.entries()]) {
+            if (sid === req.sessionId) this.attachedClients.delete(sock)
+          }
           await s.close()
           this.sessions.delete(req.sessionId)
           this.checkpoints.delete(req.sessionId)

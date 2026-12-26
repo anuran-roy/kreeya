@@ -72,6 +72,12 @@ export class ApprovalBrokerService extends Service {
     reason: string
     signal?: AbortSignal
   }): Promise<{ approvalId: string; decision: ApprovalDecision }> {
+    if (params.signal?.aborted) {
+      return Promise.resolve({
+        approvalId: `aborted_${crypto.randomUUID().slice(0, 8)}`,
+        decision: 'deny-once',
+      })
+    }
     if (this.hasSessionGrant(params.sessionId, params.tool, params.command)) {
       return Promise.resolve({
         approvalId: `grant_${crypto.randomUUID().slice(0, 8)}`,
