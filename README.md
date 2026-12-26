@@ -10,7 +10,7 @@ But the DX of Claude Code ~~was~~ is good, and I mean, like **G.O.O.D**. So I wo
 
 And that's how Kreeya came.
 
-> **Kreeya first ensures you FIRST TRUST whatever you're working with, ONLY THEN it lets your AI models go wild.**
+> **Kreeya ensures you FIRST TRUST whatever you're working with, ONLY THEN it lets your AI models go wild.**
 
 ## What Kreeya is
 
@@ -30,10 +30,25 @@ I have had enough of AI agents or swarms, or whatever you call it, messing up co
 - **Sandbox as the default and ONLY choice** - Every shell command runs inside a kernel-enforced `nono` sandbox (`--block-net` by default). **No arbitrary access to external folders outside your current Kreeya workspace.**
 - **Code lives in worktrees** - Every session runs in an isolated git worktree + scratch root, with file tools strictly confined to the worktree boundary.
 - **Deterministic Rollback** - Built on Cordis (`ctx.isolate()`) with per-turn git checkpoints (`/undo`) and atomic session persistence (yes, I am looking at you, Antigravity 🙄).
-- **Safety classifier model** - A stateless `kreeya-classifier` sits between shell commands and execution (fail-closed in `enforce` mode), and you can bring your own local classifier model (unlike some mis-anthropists 😎).
+- **Safety classifier model** - A stateless `kreeya-classifier` sits between shell commands and execution (fail-closed in `enforce` mode) that ships by default, and you can bring your own local classifier model (unlike some mis-anthropists 😎).
 - **Explicit skill use approval** - In Kreeya, the user must approve the skills that they are willing to use in the workspace. Skills cannot auto-download other skills and run them without the user's explicit consent. That reduces your chances of getting compromised from the new generation of [skill-based supply chain attacks](https://www.stepsecurity.io/blog/fake-ai-agent-skills-topped-skills-sh-and-dropped-a-windows-infostealer).
 - **Explicit workspace trust requirement** - Yes, every workspace is assumed to be untrusted by default. And yes, you have to explicitly trust a workspace with the `/trust` command.
 - **Multi-provider, OpenCode-style TUI** - Streaming Markdown, interleaved thinking, red/green unified diffs (`Ctrl+O` to expand/collapse), `@file` workspace mentions, message queuing, `Esc` turn interruption, session resume (`--resume`, `/sessions`, `/new`, `/export`), and searchable model switching (`Ctrl+M`) across **OpenRouter, OpenAI, Anthropic, Google Gemini Studio, Google Vertex AI, and Amazon Bedrock**.
+
+## Quirks
+
+The above choices result in some interesting quirks:
+
+### No long and illegible terminal commands
+Which is good for most cases, but might backfire in case you want to use something like  `aws sts get-caller-identity ...` . You're better off doing it manually (again, my opinion)
+
+You can change this by [**changing the classifier**](docs/diving-deeper/gating-commands-with-exec-policy-and-classifier.md) though (staying true to the hacker spirit!)
+
+### Worktree-based edits instead of in-place edits
+Kreeya edits everything in git worktrees, so that they are tractable. This means that instead of in-place edits, you need to get used to worktrees, which is more reliable (again, IMHO).
+
+### Limited bash capabilities while doing task
+Kreeya works with Nono - an agent sandbox, and as such, has relatively limited capabilities compared to the actual shell in your PC. This is (again) done to prevent irreversible losses.
 
 ## Requirements
 
