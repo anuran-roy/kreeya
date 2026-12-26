@@ -146,6 +146,22 @@ export function buildColoredDiffStyledText(diffText: string, theme: KreeyaTheme)
   return new StyledText(chunks)
 }
 
+export function buildCompactDiffPreview(
+  diffText: string,
+  maxLines = 10,
+): { preview: string; truncated: boolean; hiddenLines: number } {
+  const lines = diffText.replace(/\r\n/g, '\n').split('\n')
+  if (lines.length <= maxLines) {
+    return { preview: diffText, truncated: false, hiddenLines: 0 }
+  }
+  const hiddenLines = lines.length - maxLines
+  const preview = [
+    ...lines.slice(0, maxLines),
+    `… +${hiddenLines} more lines (press Ctrl+O to expand full diff)`,
+  ].join('\n')
+  return { preview, truncated: true, hiddenLines }
+}
+
 /**
  * Creates a diff Renderable:
  * - Full unified diffs (with @@ hunks) use OpenTUI's native DiffRenderable with

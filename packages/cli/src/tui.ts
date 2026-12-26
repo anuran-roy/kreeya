@@ -32,6 +32,8 @@ import {
   renderWelcomeEmptyState,
 } from './tui/layout'
 import {
+  buildColoredDiffStyledText,
+  buildCompactDiffPreview,
   createDiffRenderable,
   createMarkdownSyntaxStyle,
   createStreamingMarkdownRenderable,
@@ -965,6 +967,16 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let entrySeq = 0
   const transcriptNodes: Renderable[] = []
   const thinkingNodes: TextRenderable[] = []
+  const diffEntries: Array<{
+    header: TextRenderable
+    tool: 'edit_file' | 'write_file'
+    filePath: string
+    addedLines: number
+    removedLines: number
+    previewNode: Renderable | null
+    fullNode: Renderable
+    truncated: boolean
+  }> = []
   const queuedMessages: string[] = []
   const appendTranscript = (
     role: 'system' | 'user' | 'assistant' | 'error',
@@ -1023,6 +1035,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       transcriptBox.remove(node)
     }
     thinkingNodes.length = 0
+    diffEntries.length = 0
     queuedMessages.length = 0
     appState.transcript.length = 0
     streamingTurn = null
@@ -1206,6 +1219,72 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         streamingNode.content = streamingBuffer
         renderer.requestRender()
       }
+    } else if (ev.event === 'tool_diff') {
+      // Finalize any open streaming/thinking block so the diff interleaves chronologically
+      if (streamingNode) {
+        streamingNode.streaming = false
+        streamingNode.content = streamingBuffer
+        streamingNode = null
+        streamingBuffer = ''
+      }
+      thinkingNode = null
+      thinkingBuffer = ''
+      lastStreamKind = null
+      if (welcomeEntry.visible) welcomeEntry.visible = false
+
+      const { preview, truncated } = buildCompactDiffPreview(ev.diff, 10)
+      const expanded = activeUiPrefs.showThinking || !truncated
+      const hint = truncated
+        ? expanded
+          ? ' · Ctrl+O collapse diff'
+          : ' · Ctrl+O expand full diff'
+        : ''
+      const header = new TextRenderable(renderer, {
+        id: `transcript-diff-header-${++entrySeq}`,
+        width: '100%',
+        flexShrink: 0,
+        content: `✎ ${ev.tool} ${ev.filePath} (+${ev.addedLines} -${ev.removedLines})${hint}`,
+        fg: activeTheme.colors.accent,
+      })
+      const fullNode = createDiffRenderable(
+        renderer,
+        `transcript-diff-full-${++entrySeq}`,
+        ev.diff,
+        activeTheme,
+        activeSyntaxStyle,
+      )
+      fullNode.visible = expanded
+
+      let previewNode: Renderable | null = null
+      if (truncated) {
+        previewNode = new TextRenderable(renderer, {
+          id: `transcript-diff-preview-${++entrySeq}`,
+          width: '100%',
+          flexShrink: 0,
+          content: buildColoredDiffStyledText(preview, activeTheme),
+          visible: !expanded,
+        })
+      }
+
+      transcriptNodes.push(header)
+      transcriptBox.add(header)
+      if (previewNode) {
+        transcriptNodes.push(previewNode)
+        transcriptBox.add(previewNode)
+      }
+      transcriptNodes.push(fullNode)
+      transcriptBox.add(fullNode)
+      diffEntries.push({
+        header,
+        tool: ev.tool,
+        filePath: ev.filePath,
+        addedLines: ev.addedLines,
+        removedLines: ev.removedLines,
+        previewNode,
+        fullNode,
+        truncated,
+      })
+      renderer.requestRender()
     } else if (ev.event === 'ui_config_updated') {
       activeUiPrefs = UiPreferencesSchema.parse(ev.ui)
       void resolveEffectiveTheme({
@@ -1757,17 +1836,29 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         }
       }
 
-      // Ctrl+O: toggle showing thinking blocks live (and retroactively)
+      // Ctrl+O: toggle showing thinking blocks and full diffs live (and retroactively)
       if (key.ctrl && key.name === 'o') {
         const nextShowThinking = !activeUiPrefs.showThinking
         activeUiPrefs = { ...activeUiPrefs, showThinking: nextShowThinking }
         for (const node of thinkingNodes) {
           node.visible = nextShowThinking
         }
+        for (const entry of diffEntries) {
+          if (!entry.truncated) continue
+          entry.fullNode.visible = nextShowThinking
+          if (entry.previewNode) {
+            entry.previewNode.visible = !nextShowThinking
+          }
+          const hint = nextShowThinking ? ' · Ctrl+O collapse diff' : ' · Ctrl+O expand full diff'
+          entry.header.content = `✎ ${entry.tool} ${entry.filePath} (+${entry.addedLines} -${entry.removedLines})${hint}`
+        }
         if (busy) {
           renderLoaderFrame()
         } else {
-          appendTranscript('system', `Thinking display: ${nextShowThinking ? 'ON' : 'OFF'} (Ctrl+O)`)
+          appendTranscript(
+            'system',
+            `Thinking & full diffs: ${nextShowThinking ? 'ON' : 'OFF'} (Ctrl+O)`,
+          )
         }
         void opts.client
           .configPatch(

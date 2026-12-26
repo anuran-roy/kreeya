@@ -203,6 +203,16 @@ export type DaemonPushEvent =
       text: string
     }
   | {
+      event: 'tool_diff'
+      sessionId: string
+      turn: number
+      tool: 'edit_file' | 'write_file'
+      filePath: string
+      diff: string
+      addedLines: number
+      removedLines: number
+    }
+  | {
       event: 'control_alert'
       level: 'error' | 'warning'
       reason: string

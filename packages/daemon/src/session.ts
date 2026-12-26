@@ -32,6 +32,14 @@ import { SessionToolsService, ShellToolOutput } from '@kreeya/tools'
 import { ReviewCycleOutcome, ReviewCycleRunners, ReviewCycleSpec } from '@kreeya/workflow-review'
 import { WorkspaceService } from '@kreeya/workspace'
 
+export interface ToolDiffPayload {
+  tool: 'edit_file' | 'write_file'
+  filePath: string
+  diff: string
+  addedLines: number
+  removedLines: number
+}
+
 export interface TurnContext {
   sessionId: string
   rootSessionId: string
@@ -46,6 +54,7 @@ export interface TurnContext {
   tailNotices: string[]
   signal: AbortSignal
   onStreamDelta?: (kind: 'text' | 'thinking', text: string) => void
+  onToolDiff?: (payload: ToolDiffPayload) => void
 }
 
 export type TurnHandler = (ctx: TurnContext) => Promise<string>
@@ -176,12 +185,76 @@ function buildLlmToolsForSession(tools: SessionToolsService): LlmRequest['tools'
   return defs
 }
 
+export function buildUnifiedDiff(
+  filePath: string,
+  before: string,
+  after: string,
+  contextLines = 3,
+): { diff: string; addedLines: number; removedLines: number } {
+  const oldLines = before === '' ? [] : before.replace(/\r\n/g, '\n').split('\n')
+  const newLines = after === '' ? [] : after.replace(/\r\n/g, '\n').split('\n')
+
+  // Find common prefix and suffix to isolate the changed region cleanly
+  let prefix = 0
+  while (
+    prefix < oldLines.length &&
+    prefix < newLines.length &&
+    oldLines[prefix] === newLines[prefix]
+  ) {
+    prefix++
+  }
+
+  let suffix = 0
+  while (
+    suffix < oldLines.length - prefix &&
+    suffix < newLines.length - prefix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix++
+  }
+
+  const removed = oldLines.slice(prefix, oldLines.length - suffix)
+  const added = newLines.slice(prefix, newLines.length - suffix)
+
+  if (removed.length === 0 && added.length === 0) {
+    return { diff: '', addedLines: 0, removedLines: 0 }
+  }
+
+  const ctxBeforeStart = Math.max(0, prefix - contextLines)
+  const ctxBefore = oldLines.slice(ctxBeforeStart, prefix)
+  const ctxAfterEnd = Math.min(oldLines.length, oldLines.length - suffix + contextLines)
+  const ctxAfter = oldLines.slice(oldLines.length - suffix, ctxAfterEnd)
+
+  const oldStart = ctxBeforeStart + 1
+  const oldCount = ctxBefore.length + removed.length + ctxAfter.length
+  const newStart = ctxBeforeStart + 1
+  const newCount = ctxBefore.length + added.length + ctxAfter.length
+
+  const normPath = filePath.replace(/^\/+/, '')
+  const out: string[] = [
+    `--- a/${normPath}`,
+    `+++ b/${normPath}`,
+    `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`,
+    ...ctxBefore.map((l) => ` ${l}`),
+    ...removed.map((l) => `-${l}`),
+    ...added.map((l) => `+${l}`),
+    ...ctxAfter.map((l) => ` ${l}`),
+  ]
+
+  return {
+    diff: out.join('\n'),
+    addedLines: added.length,
+    removedLines: removed.length,
+  }
+}
+
 async function executeLlmToolCall(
   tools: SessionToolsService,
   name: string,
   input: Record<string, unknown>,
   signal: AbortSignal,
   worktreePath: string,
+  onToolDiff?: (payload: ToolDiffPayload) => void,
 ): Promise<{ output: string; isError: boolean }> {
   try {
     switch (name) {
@@ -193,14 +266,32 @@ async function executeLlmToolCall(
       case 'write_file': {
         const p = String(input.path ?? '')
         const content = String(input.content ?? '')
+        const before = await tools.read(p).catch(() => '')
         await tools.writeFile(p, content)
+        const { diff, addedLines, removedLines } = buildUnifiedDiff(p, before, content)
+        if (diff) {
+          onToolDiff?.({ tool: 'write_file', filePath: p, diff, addedLines, removedLines })
+        }
         const abs = path.isAbsolute(p) ? p : path.resolve(worktreePath, p)
         return { output: `Wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${abs}`, isError: false }
       }
       case 'edit_file': {
         const p = String(input.path ?? '')
-        await tools.edit(p, String(input.target ?? ''), String(input.replacement ?? ''))
-        return { output: `Updated ${p}`, isError: false }
+        const target = String(input.target ?? '')
+        const replacement = String(input.replacement ?? '')
+        const before = await tools.read(p)
+        await tools.edit(p, target, replacement)
+        const after = await tools.read(p)
+        const { diff, addedLines, removedLines } = buildUnifiedDiff(p, before, after)
+        if (diff) {
+          onToolDiff?.({ tool: 'edit_file', filePath: p, diff, addedLines, removedLines })
+        }
+        return {
+          output: diff
+            ? `Updated ${p} (+${addedLines} -${removedLines})\n${diff}`
+            : `Updated ${p}`,
+          isError: false,
+        }
       }
       case 'glob_files': {
         const files = await tools.glob(String(input.pattern ?? '**/*'))
@@ -377,6 +468,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
           tc.input,
           turnCtx.signal,
           worktreePath,
+          turnCtx.onToolDiff,
         )
         const notice = `\n> tool \`${tc.name}\`${targetPreview ? ` (${targetPreview})` : ''}: ${result.isError ? `error — ${result.output}` : 'ok'}\n\n`
         fullReply += notice
@@ -740,7 +832,10 @@ export class ManagedSession {
 
   async runTurn(
     prompt: string,
-    opts?: { onStreamDelta?: (kind: 'text' | 'thinking', text: string) => void },
+    opts?: {
+      onStreamDelta?: (kind: 'text' | 'thinking', text: string) => void
+      onToolDiff?: (payload: ToolDiffPayload) => void
+    },
   ): Promise<SessionTurnResponse> {
     if (this.draining) {
       throw new Error(`Session ${this.sessionId} is draining; retry after reload`)
@@ -819,6 +914,7 @@ export class ManagedSession {
       tailNotices: notices,
       signal: abortController.signal,
       onStreamDelta: opts?.onStreamDelta,
+      onToolDiff: opts?.onToolDiff,
     })
 
     this.activeTurnPromise = runPromise
