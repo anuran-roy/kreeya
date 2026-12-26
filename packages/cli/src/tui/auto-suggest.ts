@@ -7,13 +7,14 @@ export interface SuggestionItem {
   value: string
   label: string
   description: string
-  kind: 'command' | 'arg' | 'history'
+  kind: 'command' | 'arg' | 'history' | 'file'
 }
 
 export interface AutoSuggestContext {
   pendingSkills: PendingSkillSummary[]
   themes?: string[]
   models?: string[]
+  workspaceFiles?: string[]
   history: HistoryEntry[]
 }
 
@@ -101,7 +102,14 @@ export class AutoSuggestEngine {
     const themes = ctx.themes ?? Object.keys(BUILTIN_THEMES)
     const models = ctx.models ?? BUILTIN_MODEL_CATALOG.map((m) => m.id)
 
-    if (input.startsWith('/')) {
+    // Detect active @file mention token at the end of the prompt (e.g. "Explain @src/app")
+    const atMatch = /(^|\s)@([^\s]*)$/.exec(rawInput)
+    if (atMatch) {
+      const prefixBeforeAt = rawInput.slice(0, atMatch.index + atMatch[1].length)
+      const fileQuery = atMatch[2].toLowerCase()
+      const files = ctx.workspaceFiles ?? []
+      this.items = this.computeFileSuggestions(prefixBeforeAt, fileQuery, files)
+    } else if (input.startsWith('/')) {
       this.items = this.computeSlashSuggestions(input, themes, models, ctx.pendingSkills)
     } else if (input.length >= 2) {
       this.items = this.computeHistorySuggestions(input, ctx.history).slice(0, 8)
@@ -215,6 +223,34 @@ export class AutoSuggestEngine {
     }
 
     return []
+  }
+
+  private computeFileSuggestions(
+    prefixBeforeAt: string,
+    query: string,
+    files: string[],
+  ): SuggestionItem[] {
+    const scored: Array<{ file: string; score: number }> = []
+    for (const file of files) {
+      const lower = file.toLowerCase()
+      const base = lower.split('/').pop() ?? lower
+      if (!query) {
+        scored.push({ file, score: 0 })
+      } else if (base.startsWith(query)) {
+        scored.push({ file, score: 3 })
+      } else if (lower.startsWith(query)) {
+        scored.push({ file, score: 2 })
+      } else if (lower.includes(query)) {
+        scored.push({ file, score: 1 })
+      }
+    }
+    scored.sort((a, b) => b.score - a.score || a.file.localeCompare(b.file))
+    return scored.slice(0, 40).map(({ file }) => ({
+      value: `${prefixBeforeAt}@${file} `,
+      label: `@${file}`,
+      description: 'workspace file',
+      kind: 'file',
+    }))
   }
 
   private computeHistorySuggestions(input: string, history: HistoryEntry[]): SuggestionItem[] {

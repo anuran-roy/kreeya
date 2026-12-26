@@ -1,27 +1,36 @@
-# kreeya
+# Kreeya - Claude Code with trust issues.
 
-A local-first agent harness for Linux and macOS that separates plugin lifecycle (`kreeyad` on Cordis), stateless command risk triage (`kreeya-classifier`), kernel-enforced shell sandboxing (`nono`), and an interactive OpenTUI (`@opentui/core`) client.
+> **I DO NOT trust Claude Code!**
+>
+>   ~ Pretty much every engineer now.
 
-```text
-+------------------------------------------------------------------------------+
-| kreeya · ○ ready · sess_4a1c                     nono:net-off · cls:enforce  |
-+------------------------------------------------------------------------------+
-|                                                                              |
-|  kreeya — local-first confined agent harness                                 |
-|                                                                              |
-|  Session   sess_4a1c                                                         |
-|  Model     openrouter/anthropic/claude-sonnet-4                              |
-|                                                                              |
-|  +------------------------------------------------------------------------+  |
-|  | ▸ /settings               Open interactive settings dialog (Ctrl+,)    |  |
-|  |   /theme                  Switch TUI theme live (/theme <name>)        |  |
-|  +------------------------------------------------------------------------+  |
-|  +------------------------------------------------------------------------+  |
-|  | /se█                                                                   |  |
-|  +------------------------------------------------------------------------+  |
-| model: openrouter/anthropic/claude-sonnet-4 · tokens: 1.2k in / 340 out     |
-+------------------------------------------------------------------------------+
-```
+Joke's on you - I never trusted Claude Code with important projects in the first place 🙃.
+
+But the DX of Claude Code ~~was~~ is good, and I mean like **G.O.O.D**. So I wondered: why not take the best parts of Claude Code, merge it with a banger TUI like OpenCode, and try to build something?
+
+And that's how Kreeya came.
+
+## What Kreeya is
+
+A local-first agent harness for Linux and macOS that separates plugin lifecycle, stateless command risk triage, kernel-enforced shell sandboxing, and an interactive client.
+
+AND ALL OF THIS IS HACKABLE - YOU CAN TRULY MAKE KREEYA YOUR OWN, unlike things by Closed AI 😉
+
+## What Kreeya solves
+### TRUST ISSUES
+
+I have had enough of AI agents or swarms, or whatever you call it, messing up code at unintended places. For example, if I just referenced a project from another directory, it edited that project as well without my permission. That was a strict dealbreaker for me for trying out autonomous agentic coding for long-horizon tasks.
+
+**Kreeya is built to deterministically prevent such scenarios.**
+
+## What makes Kreeya different
+Kreeya has some interesting features, which makes it different from both Claude Code and OpenCode.
+
+- **Sandbox as the default and ONLY choice** - Yes, sandboxes are the default choice, and you don't have any other choice other than this. Kreeya is supposed to be opinionated, and sandboxes are the first and the foremost thing, in my opinion, for secure development without disrupting anything else. Kreeya uses local sandboxing as the only choice. **No arbitrary access to external folders other than your current Kreeya workspace.**
+
+- **Deterministic Rollback** - Yes, I took inspiration from the deepseek harness here. The backbone of Kreeya is Cordis, allowing for deterministic rollbacks of code (yes, I am looking at you, Antigravity 🙄).
+
+- **Safety classifier model** - A model sits between the shell commands and the instructions to issue them. You know, can't trust a model to not do `rm -rf /` 🥸. You can bring your own classfication models too (unlike some mis-anthropists 😎).
 
 ## Requirements
 

@@ -348,6 +348,42 @@ async function executeLlmToolCall(
   }
 }
 
+export function extractAtFileMentions(prompt: string): string[] {
+  const matches = new Set<string>()
+  const re = /(?:^|\s)@([A-Za-z0-9_./~-]+)/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(prompt)) !== null) {
+    const cleaned = m[1].replace(/[.,:;!?)]+$/, '')
+    if (cleaned) matches.add(cleaned)
+  }
+  return [...matches]
+}
+
+async function expandAtFileContext(
+  prompt: string,
+  tools: SessionToolsService,
+): Promise<string> {
+  const mentions = extractAtFileMentions(prompt)
+  if (mentions.length === 0) return prompt
+
+  const blocks: string[] = []
+  for (const relPath of mentions) {
+    try {
+      const content = await tools.read(relPath)
+      const clipped =
+        content.length > 40_000
+          ? `${content.slice(0, 40_000)}\n... [truncated at 40,000 chars]`
+          : content
+      blocks.push(`<referenced_file path="${relPath}">\n${clipped}\n</referenced_file>`)
+    } catch {
+      // Ignore @mentions that don't resolve to a readable file in the worktree (e.g. @scope/pkg)
+    }
+  }
+
+  if (blocks.length === 0) return prompt
+  return `${prompt}\n\n${blocks.join('\n\n')}`
+}
+
 export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> {
   const { prompt, tools, activeSkills, instructions, sessionCtx, config } = turnCtx
   const trimmed = prompt.trim()
@@ -397,7 +433,11 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     turnCtx.tailNotices.length > 0 ? turnCtx.tailNotices.join('\n') : undefined
 
   const llmTools = buildLlmToolsForSession(tools)
-  const messages: CanonicalMessage[] = [...turnCtx.history, { role: 'user', content: trimmed }]
+  const expandedUserPrompt = await expandAtFileContext(trimmed, tools)
+  const messages: CanonicalMessage[] = [
+    ...turnCtx.history,
+    { role: 'user', content: expandedUserPrompt },
+  ]
   const MAX_TOOL_ROUNDS = 12
 
   let fullReply = ''

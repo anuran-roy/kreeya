@@ -80,6 +80,15 @@ describe('TUI UX: AutoSuggestEngine, Settings Dialog, /redraw, and Below-Prompt 
     expect(histMatches.map((m) => m.value)).toEqual(['fix the build pipeline'])
     expect(engine.formatPopup()).toContain('fix the build pipeline')
 
+    // @file workspace mention autocomplete preserves prefix before @
+    const fileCtx = {
+      ...ctx,
+      workspaceFiles: ['README.md', 'src/index.ts', 'src/utils/format.ts'],
+    }
+    const fileMatches = engine.update('Explain @ind', fileCtx)
+    expect(fileMatches[0]?.label).toBe('@src/index.ts')
+    expect(engine.acceptSelected()).toBe('Explain @src/index.ts ')
+
     // Dismiss hides popup
     engine.dismiss()
     expect(engine.isOpen).toBe(false)
