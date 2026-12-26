@@ -9,7 +9,7 @@ import {
   HeuristicRiskScorer,
   LlamaServerScorer,
   RiskScorer,
-} from './scorer.js'
+} from './scorer'
 
 const MAX_IN_FLIGHT_DEFAULT = 8
 const MAX_LINE_BYTES = 32 * 1024

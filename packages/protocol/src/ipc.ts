@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { ApprovedSkillPinSchema, ReviewVerdictSchema, SessionStateSchema, SkillSourceSchema } from './types.js'
+import { ApprovedSkillPinSchema, ReviewVerdictSchema, SessionStateSchema, SkillSourceSchema } from './types'
 
 export const PendingSkillSummarySchema = z.object({
   id: z.string(),

@@ -1,7 +1,7 @@
 import { BUILTIN_MODEL_CATALOG } from '@kreeya/llm'
 import { PendingSkillSummary } from '@kreeya/protocol'
-import { HistoryEntry } from './history-navigator.js'
-import { BUILTIN_THEMES } from './theme.js'
+import { HistoryEntry } from './history-navigator'
+import { BUILTIN_THEMES } from './theme'
 
 export interface SuggestionItem {
   value: string

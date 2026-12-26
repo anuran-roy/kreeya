@@ -5,7 +5,7 @@ import {
   LlmRequest,
   LlmStreamEvent,
   ProviderAdapter,
-} from './service.js'
+} from './service'
 
 /**
  * Strips provider-specific opaque fields (e.g. encrypted thinking signatures from another provider)

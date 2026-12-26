@@ -1,6 +1,6 @@
 import { Context } from 'cordis'
 import { describe, expect, it } from 'vitest'
-import { ControlBus } from './bus.js'
+import { ControlBus } from './bus'
 
 describe('ControlBus', () => {
   it('latches all registered sessions synchronously on critical signal before any await', async () => {

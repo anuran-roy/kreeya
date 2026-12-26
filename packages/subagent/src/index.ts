@@ -1,1 +1,1 @@
-export * from './spawn.js'
+export * from './spawn'

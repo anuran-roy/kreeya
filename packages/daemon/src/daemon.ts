@@ -19,12 +19,12 @@ import { DaemonPushEvent, IpcRequestSchema, IpcResponse } from '@kreeya/protocol
 import { NonoCliSandbox } from '@kreeya/sandbox-nono'
 import { rehydrateAllSessions } from '@kreeya/session-store'
 import { ReviewCycleRunners, ReviewWorkflowService } from '@kreeya/workflow-review'
-import { ManagedSession, TurnHandler } from './session.js'
-import { ApprovalBrokerService } from './usability/approval-broker.js'
-import { AuthStoreService } from './usability/auth-store.js'
-import { CommandRegistry } from './usability/command-registry.js'
-import { HistoryStoreService } from './usability/history-store.js'
-import { CheckpointManager, CompactionManager, UsageLedgerService } from './usability/power-features.js'
+import { ManagedSession, TurnHandler } from './session'
+import { ApprovalBrokerService } from './usability/approval-broker'
+import { AuthStoreService } from './usability/auth-store'
+import { CommandRegistry } from './usability/command-registry'
+import { HistoryStoreService } from './usability/history-store'
+import { CheckpointManager, CompactionManager, UsageLedgerService } from './usability/power-features'
 
 export interface KreeyaDaemonOptions {
   kreeyaHome?: string

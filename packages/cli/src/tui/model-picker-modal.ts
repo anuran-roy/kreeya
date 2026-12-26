@@ -4,7 +4,7 @@ import {
   SUPPORTED_PROVIDERS,
   SupportedProviderId,
 } from '@kreeya/llm'
-import { formatCompactCount, padEndToWidth, truncateToWidth } from './layout.js'
+import { formatCompactCount, padEndToWidth, truncateToWidth } from './layout'
 
 export type ProviderFilter = 'all' | SupportedProviderId
 

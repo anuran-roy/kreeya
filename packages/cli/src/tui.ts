@@ -13,10 +13,10 @@ import {
   SessionState,
   UiPreferencesSchema,
 } from '@kreeya/protocol'
-import { dispatchCliInput } from './commands.js'
-import { KreeyaIpcClient } from './ipc-client.js'
-import { AutoSuggestEngine } from './tui/auto-suggest.js'
-import { HistoryEntry, PromptHistoryNavigator } from './tui/history-navigator.js'
+import { dispatchCliInput } from './commands'
+import { KreeyaIpcClient } from './ipc-client'
+import { AutoSuggestEngine } from './tui/auto-suggest'
+import { HistoryEntry, PromptHistoryNavigator } from './tui/history-navigator'
 import {
   ApprovalModalData,
   formatResponsiveFooterBar,
@@ -25,10 +25,10 @@ import {
   renderApprovalModalContent,
   renderTooSmallScreen,
   renderWelcomeEmptyState,
-} from './tui/layout.js'
-import { ModelPickerController } from './tui/model-picker-modal.js'
-import { SettingsModalController, SettingsModalViewData } from './tui/settings-modal.js'
-import { KreeyaTheme, resolveEffectiveTheme } from './tui/theme.js'
+} from './tui/layout'
+import { ModelPickerController } from './tui/model-picker-modal'
+import { SettingsModalController, SettingsModalViewData } from './tui/settings-modal'
+import { KreeyaTheme, resolveEffectiveTheme } from './tui/theme'
 
 export interface TokenUsageSummary {
   inputTokens: number
