@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildColoredDiffStyledText,
+  buildCompactDiffPreview,
   buildMarkdownStyleDefs,
   BUILTIN_THEMES,
   classifyDiffLine,
@@ -70,5 +71,22 @@ describe('Streaming Markdown & Diff rendering helpers', () => {
     expect(styles['markup.raw']).toBeDefined()
     expect(styles['markup.quote']).toBeDefined()
     expect(styles.keyword).toBeDefined()
+  })
+
+  it('truncates long diffs for compact preview with Ctrl+O expand hint', () => {
+    const shortRes = buildCompactDiffPreview(SAMPLE_GIT_DIFF, 10)
+    expect(shortRes.truncated).toBe(false)
+    expect(shortRes.hiddenLines).toBe(0)
+
+    const longDiff = [
+      '--- a/big.ts',
+      '+++ b/big.ts',
+      '@@ -1,15 +1,15 @@',
+      ...Array.from({ length: 15 }, (_, i) => `+line ${i + 1}`),
+    ].join('\n')
+    const longRes = buildCompactDiffPreview(longDiff, 8)
+    expect(longRes.truncated).toBe(true)
+    expect(longRes.hiddenLines).toBe(10)
+    expect(longRes.preview).toContain('Ctrl+O to expand full diff')
   })
 })

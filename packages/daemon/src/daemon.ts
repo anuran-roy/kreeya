@@ -845,6 +845,14 @@ export class KreeyaDaemon {
                 text,
               })
             },
+            onToolDiff: (payload) => {
+              this.pushToSessionClients(s.sessionId, {
+                event: 'tool_diff',
+                sessionId: s.sessionId,
+                turn: nextTurn,
+                ...payload,
+              })
+            },
           })
           this.pushToSessionClients(s.sessionId, this.buildUiStateSync(s))
           return { ok: true, data: res }

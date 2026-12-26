@@ -332,4 +332,111 @@ describe('End-to-end LLM turn execution & live stream_delta + usage sync', () =>
     const secondRes = await client.sendPrompt('int-1', 'Follow-up prompt')
     expect(secondRes.response).toBe('Second turn ok: Follow-up prompt')
   })
+
+  it('emits tool_diff push event with unified diff when edit_file runs', async () => {
+    let callCount = 0
+    const mockEditLlm = http.createServer((req, res) => {
+      if (req.url === '/v1/chat/completions') {
+        let body = ''
+        req.on('data', (c) => {
+          body += c.toString('utf8')
+        })
+        req.on('end', () => {
+          callCount += 1
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          if (callCount === 1) {
+            res.write(
+              `data: ${JSON.stringify({
+                choices: [
+                  {
+                    delta: {
+                      tool_calls: [
+                        {
+                          index: 0,
+                          id: 'call_edit_1',
+                          function: {
+                            name: 'edit_file',
+                            arguments: JSON.stringify({
+                              path: 'index.ts',
+                              target: 'export const ok = true',
+                              replacement: 'export const ok = false\nexport const version = 2',
+                            }),
+                          },
+                        },
+                      ],
+                    },
+                    finish_reason: 'tool_calls',
+                  },
+                ],
+                usage: { prompt_tokens: 20, completion_tokens: 10 },
+              })}\n\n`,
+            )
+            res.write('data: [DONE]\n\n')
+            res.end()
+            return
+          }
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [{ delta: { content: 'Edited index.ts.' }, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 25, completion_tokens: 5 },
+            })}\n\n`,
+          )
+          res.write('data: [DONE]\n\n')
+          res.end()
+        })
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise<void>((resolve) => mockEditLlm.listen(0, '127.0.0.1', () => resolve()))
+    const port = (mockEditLlm.address() as { port: number }).port
+
+    const repo = await initTempGitRepo()
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-editdiff-home-'))
+    const daemon = new KreeyaDaemon({ kreeyaHome: home, repoRoot: repo })
+    daemon.llm.registerModel({
+      id: 'openrouter/edit-model',
+      provider: 'openrouter',
+      api: 'openai-completions',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      authRef: 'openrouter',
+      contextWindow: 128_000,
+      maxOutputTokens: 4096,
+      supportsThinking: false,
+      cacheStyle: 'auto-prefix',
+      pricingPerMTok: { input: 1, output: 2 },
+    })
+    await daemon.start()
+    cleanups.push(async () => {
+      await daemon.stop()
+      await new Promise<void>((resolve) => mockEditLlm.close(() => resolve()))
+      await fs.rm(repo, { recursive: true, force: true })
+      await fs.rm(home, { recursive: true, force: true })
+    })
+
+    const client = new KreeyaIpcClient(daemon.socketPath)
+    await client.setAuth('openrouter', 'sk-or-v1-testkey12345')
+    await client.configPatch('global', { preferences: { model: 'openrouter/edit-model' } }, repo)
+    await client.createSession(repo, 'edit-1')
+
+    const diffEvents: Array<Extract<DaemonPushEvent, { event: 'tool_diff' }>> = []
+    const conn = await client.attach('edit-1', (ev) => {
+      if (ev.event === 'tool_diff') diffEvents.push(ev)
+    })
+
+    await client.sendPrompt('edit-1', 'Flip ok to false in index.ts')
+    await new Promise((r) => setTimeout(r, 30))
+
+    expect(diffEvents).toHaveLength(1)
+    expect(diffEvents[0].tool).toBe('edit_file')
+    expect(diffEvents[0].filePath).toBe('index.ts')
+    expect(diffEvents[0].removedLines).toBe(1)
+    expect(diffEvents[0].addedLines).toBe(2)
+    expect(diffEvents[0].diff).toContain('-export const ok = true')
+    expect(diffEvents[0].diff).toContain('+export const ok = false')
+    expect(diffEvents[0].diff).toContain('+export const version = 2')
+
+    conn.detach()
+  })
 })
