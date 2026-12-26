@@ -21,6 +21,7 @@ import { dispatchCliInput } from './commands'
 import { KreeyaIpcClient } from './ipc-client'
 import { ApiKeyModalController } from './tui/api-key-modal'
 import { AutoSuggestEngine } from './tui/auto-suggest'
+import { copyToClipboard } from './tui/clipboard'
 import { HistoryEntry, PromptHistoryNavigator } from './tui/history-navigator'
 import {
   ApprovalModalData,
@@ -176,6 +177,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   const renderer = await createCliRenderer({
     exitOnCtrlC: false,
+    selectionBg: activeTheme.colors.accent,
+    selectionFg: activeTheme.colors.bg,
     onDestroy: () => {
       opts.onExit?.(appState.session.sessionId)
       resolveExit?.()
@@ -187,6 +190,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let termWidth = process.stdout.columns ?? renderer.terminalWidth ?? 100
   let termHeight = process.stdout.rows ?? renderer.terminalHeight ?? 30
   let busy = false
+  let copiedToast = ''
   let pendingApproval: ApprovalModalData | null = null
   let configuredProviders: string[] = (await opts.client.authStatus().catch(() => ({ configuredProviders: [] })))
     .configuredProviders
@@ -629,13 +633,17 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       busy,
       width: termWidth,
     })
-    footerText.content = formatResponsiveFooterBar({
-      model: activeModel,
-      showTokenCounter: activeUiPrefs.showTokenCounter,
-      usage: activeUsage,
-      busy,
-      width: termWidth,
-    })
+    if (copiedToast) {
+      footerText.content = copiedToast
+    } else {
+      footerText.content = formatResponsiveFooterBar({
+        model: activeModel,
+        showTokenCounter: activeUiPrefs.showTokenCounter,
+        usage: activeUsage,
+        busy,
+        width: termWidth,
+      })
+    }
     if (settingsCtrl && settingsModalBox.visible) {
       const innerWidth = Math.max(40, Math.floor(termWidth * 0.84) - 6)
       settingsModalText.content = settingsCtrl.renderContent(getModalViewData(), innerWidth)
@@ -699,6 +707,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   const applyTheme = (theme: KreeyaTheme) => {
     activeTheme = theme
+    renderer.setSelectionColors(theme.colors.accent, theme.colors.bg)
     activeSyntaxStyle = createMarkdownSyntaxStyle(renderer.nativeScene, theme)
     for (const node of transcriptNodes) {
       if (node instanceof MarkdownRenderable || node instanceof DiffRenderable) {
@@ -1496,11 +1505,56 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   await attachToSession(opts.session.sessionId)
 
+  let copiedToastTimer: NodeJS.Timeout | null = null
+  let lastCopiedSelection = ''
+
+  const showCopiedToast = (charCount: number) => {
+    copiedToast = `✓ Copied ${charCount} char${charCount === 1 ? '' : 's'} to clipboard`
+    if (copiedToastTimer) clearTimeout(copiedToastTimer)
+    copiedToastTimer = setTimeout(() => {
+      copiedToast = ''
+      copiedToastTimer = null
+      refreshChrome()
+    }, 2000)
+    refreshChrome()
+  }
+
+  const copyCurrentSelection = async (clearAfter = false): Promise<boolean> => {
+    const sel = renderer.getSelection()
+    if (!sel || sel.isDragging) return false
+    const selectedText = sel.getSelectedText()
+    if (!selectedText) return false
+    const res = await copyToClipboard(selectedText, (t) => renderer.copyToClipboardOSC52(t))
+    if (res.copied) {
+      lastCopiedSelection = selectedText
+      showCopiedToast(selectedText.length)
+      if (clearAfter) {
+        renderer.clearSelection()
+        renderer.requestRender()
+      }
+      return true
+    }
+    return false
+  }
+
+  renderer.on('selection', (selection) => {
+    if (!selection || selection.isDragging) return
+    const selectedText = selection.getSelectedText()
+    if (!selectedText || selectedText === lastCopiedSelection) return
+    void copyToClipboard(selectedText, (t) => renderer.copyToClipboardOSC52(t)).then((res) => {
+      if (res.copied) {
+        lastCopiedSelection = selectedText
+        showCopiedToast(selectedText.length)
+      }
+    })
+  })
+
   let shuttingDown = false
   const shutdownTui = () => {
     if (shuttingDown) return
     shuttingDown = true
     stopLoader()
+    if (copiedToastTimer) clearTimeout(copiedToastTimer)
     process.stdout.off('resize', onStdoutResize)
     if (resizeTimer) clearTimeout(resizeTimer)
     attached?.detach()
@@ -1555,8 +1609,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   renderer.keyInput.on(
     'keypress',
     async (key: { name?: string; ctrl?: boolean; shift?: boolean; sequence?: string }) => {
-      // Ctrl+C exits cleanly after restoring the main terminal screen so the resume banner is visible
+      // Ctrl+C copies active text selection if present; otherwise exits cleanly
       if (key.ctrl && key.name === 'c') {
+        if (renderer.hasSelection) {
+          const copied = await copyCurrentSelection(true)
+          if (copied) return
+        }
         shutdownTui()
         return
       }
