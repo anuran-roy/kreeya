@@ -44,19 +44,20 @@ export function buildNonoArgs(
     'run',
     '--silent',
     '--no-diagnostics',
-    '--allow-cwd',
     '--allow',
     spec.scratchRoot,
     '--read',
     spec.parentGitDir,
   ]
 
-  if (opts.supportsDenyFlag) {
-    args.push('--deny', path.join(spec.parentGitDir, 'config'))
-  }
-
   if (spec.readOnlyWorktree) {
     args.push('--read', spec.worktreeDir)
+  } else {
+    args.push('--allow-cwd')
+  }
+
+  if (opts.supportsDenyFlag) {
+    args.push('--deny', path.join(spec.parentGitDir, 'config'))
   }
 
   if (spec.allowDomains.length > 0) {

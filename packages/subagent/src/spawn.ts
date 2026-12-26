@@ -128,9 +128,10 @@ export async function spawnSubagent(
 
     // 2. SessionStore (flat under ~/.kreeya/sessions/<childId>/)
     let childStore: SessionStore | null = null
+    let childState: SessionState | null = null
     if (kreeyaHome) {
       childStore = new SessionStore(childCtx, path.join(kreeyaHome, 'sessions', childId))
-      const initialState: SessionState = {
+      childState = {
         sessionId: childId,
         parentSessionId: parentMeta.sessionId,
         rootSessionId: parentMeta.rootSessionId,
@@ -151,11 +152,34 @@ export async function spawnSubagent(
         status: 'running',
         updatedAt: new Date().toISOString(),
       }
-      await childStore.init(initialState)
+      await childStore.init(childState)
     }
 
-    // 3. Mount child ExecPolicyService with rootBreaker rollup
-    const childPolicy = new ExecPolicyService(childCtx, () => childConfig, rootBreaker)
+    // 3. Mount child ExecPolicyService with rootBreaker rollup & sandbox envelope
+    const childPolicy = new ExecPolicyService(childCtx, () => childConfig, {
+      rootBreaker,
+      getSandboxEnvelope: () => ({
+        scratchRoot: scratchPath,
+        parentGitDir:
+          provisionedWorkspace?.paths.parentGitDir ??
+          parentCtx.workspace?.paths.parentGitDir ??
+          path.join(repoRoot, '.git'),
+        role: spec.role,
+      }),
+      onClassifierVerdict: async (command, verdict) => {
+        await childStore?.appendEvent({
+          type: 'classifier_verdict',
+          command,
+          risk: verdict.risk,
+          category: verdict.category,
+          confidence: verdict.confidence,
+          reason: verdict.reason,
+          latencyMs: verdict.latencyMs,
+          modelId: verdict.modelId,
+          ts: new Date().toISOString(),
+        })
+      },
+    })
 
     // 4. Inherit attenuated subset of parent's approved skills & verified instruction snapshots
     const inheritedPins = parentCtx.sessionSkills?.getApprovedPins() ?? []
@@ -242,6 +266,12 @@ export async function spawnSubagent(
       }
     } finally {
       unregisterBus?.()
+      if (childStore && childState) {
+        childState.status = interrupted || abortController.signal.aborted ? 'interrupted' : 'closed'
+        childState.breaker = childPolicy.getBreakerState()
+        childState.updatedAt = new Date().toISOString()
+        await childStore.writeStateAtomic(childState)
+      }
     }
 
     await parentCtx.sessionStore?.appendEvent({

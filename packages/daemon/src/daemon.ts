@@ -87,17 +87,23 @@ export class KreeyaDaemon {
     await fs.rm(this.socketPath, { force: true })
     this.server = net.createServer((socket) => {
       let buf = ''
-      socket.on('data', async (chunk) => {
+      let chain = Promise.resolve()
+      socket.on('data', (chunk) => {
         buf += chunk.toString('utf8')
         let nl = buf.indexOf('\n')
         while (nl !== -1) {
           const line = buf.slice(0, nl)
           buf = buf.slice(nl + 1)
-          const response = await this.handleRawIpc(line)
-          socket.write(`${JSON.stringify(response)}\n`)
+          chain = chain.then(async () => {
+            const response = await this.handleRawIpc(line)
+            if (!socket.destroyed) {
+              socket.write(`${JSON.stringify(response)}\n`)
+            }
+          })
           nl = buf.indexOf('\n')
         }
       })
+      socket.on('error', () => socket.destroy())
     })
 
     await new Promise<void>((resolve, reject) => {

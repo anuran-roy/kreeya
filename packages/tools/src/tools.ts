@@ -46,7 +46,22 @@ export class SessionToolsService extends Service {
   get availableToolNames(): string[] {
     const base = ['read', 'grep', 'glob', 'load_skill', 'shell', 'gitStatus', 'gitDiff', 'gitHeadSha']
     if (this.opts.readOnly) return base
-    return [...base, 'edit', 'gitSnapshotCommit', 'gitCommit']
+    return [...base, 'edit', 'writeFile', 'gitSnapshotCommit', 'gitCommit']
+  }
+
+  private async resolveExistingAncestorRealpath(target: string): Promise<string> {
+    const trailing: string[] = []
+    let cur = target
+    while (true) {
+      const real = await fs.realpath(cur).catch(() => null)
+      if (real) {
+        return trailing.length > 0 ? path.join(real, ...trailing.reverse()) : real
+      }
+      const parent = path.dirname(cur)
+      if (parent === cur) return target
+      trailing.push(path.basename(cur))
+      cur = parent
+    }
   }
 
   private async resolveWorktreePath(relOrAbs: string, forWrite = false): Promise<string> {
@@ -55,16 +70,23 @@ export class SessionToolsService extends Service {
       ? relOrAbs
       : path.resolve(worktreeRoot, relOrAbs)
 
-    const parentReal = await fs.realpath(path.dirname(candidate)).catch(() => null)
-    const checkTarget = forWrite
-      ? parentReal
-        ? path.join(parentReal, path.basename(candidate))
-        : candidate
-      : await fs.realpath(candidate).catch(() => candidate)
-
-    if (!isInsideOrEqual(checkTarget, worktreeRoot)) {
+    // Always resolve through existing symlinks (or nearest existing ancestor for new files)
+    const resolved = await this.resolveExistingAncestorRealpath(candidate)
+    if (!isInsideOrEqual(resolved, worktreeRoot)) {
       throw new Error(`Path escapes worktree boundary: ${relOrAbs}`)
     }
+
+    if (forWrite) {
+      // Also guard against existing symlink at candidate pointing outside worktree
+      const lstat = await fs.lstat(candidate).catch(() => null)
+      if (lstat?.isSymbolicLink()) {
+        const linkTarget = await fs.realpath(candidate).catch(() => null)
+        if (!linkTarget || !isInsideOrEqual(linkTarget, worktreeRoot)) {
+          throw new Error(`Symlink write target escapes worktree boundary: ${relOrAbs}`)
+        }
+      }
+    }
+
     return candidate
   }
 
@@ -97,7 +119,7 @@ export class SessionToolsService extends Service {
 
   async writeFile(filePath: string, content: string): Promise<void> {
     if (this.opts.readOnly) {
-      throw new Error('Tool "edit" is stripped in readonly mode')
+      throw new Error('Tool "writeFile" is stripped in readonly mode')
     }
     const abs = await this.resolveWorktreePath(filePath, true)
     await fs.mkdir(path.dirname(abs), { recursive: true })
@@ -135,23 +157,25 @@ export class SessionToolsService extends Service {
     const matches: GrepMatch[] = []
 
     const walk = async (dir: string) => {
-      const stat = await fs.stat(dir).catch(() => null)
+      const real = await fs.realpath(dir).catch(() => null)
+      if (!real || !isInsideOrEqual(real, worktreeRoot)) return
+      const stat = await fs.stat(real).catch(() => null)
       if (!stat) return
       if (stat.isFile()) {
-        await this.notifyLazyInstructions(dir)
-        const content = await fs.readFile(dir, 'utf8').catch(() => '')
+        await this.notifyLazyInstructions(real)
+        const content = await fs.readFile(real, 'utf8').catch(() => '')
         const lines = content.split('\n')
         lines.forEach((text, idx) => {
           if (re.test(text)) {
-            matches.push({ file: path.relative(worktreeRoot, dir), line: idx + 1, text })
+            matches.push({ file: path.relative(worktreeRoot, real), line: idx + 1, text })
           }
         })
         return
       }
-      const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => [])
+      const entries = await fs.readdir(real, { withFileTypes: true }).catch(() => [])
       for (const entry of entries) {
         if (entry.name === '.git' || entry.name === 'node_modules') continue
-        await walk(path.join(dir, entry.name))
+        await walk(path.join(real, entry.name))
       }
     }
 

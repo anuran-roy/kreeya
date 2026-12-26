@@ -1,0 +1,7 @@
+audience:
+  primary: "TypeScript engineers building on, extending, or operating the kreeya local-first agent harness"
+  secondary:
+    - "Security engineers auditing kreeya trust boundaries, sandbox confinement, and classifier evaluation"
+    - "Contributors adding Cordis services, opt-in workflows, or OpenTUI views"
+last_synced_sha: "31d71b5"
+ask_audience: false

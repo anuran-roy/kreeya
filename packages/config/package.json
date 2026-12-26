@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@kreeya/protocol": "workspace:*",
-    "cordis": "4.0.0-rc.16"
+    "cordis": "4.0.0-rc.16",
+    "zod": "3.24.4"
   }
 }

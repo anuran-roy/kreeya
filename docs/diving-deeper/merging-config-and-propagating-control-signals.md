@@ -1,0 +1,48 @@
+# Merging configuration and propagating control signals
+
+## Intent
+
+`kreeya` loads configuration top-down from host-global `~/.kreeya/config.json` into repository `.kreeya/config.json` and sub-agent overrides. Lower layers may tighten security policies or adjust preferences, but can never widen parent permissions.
+
+## Design decisions
+
+### Enforcing monotonic merge operators
+
+`mergeMonotonic(parent, rawChild, isTrustedRepo)` validates child overlays against a deep-partial schema with no default values so omitted nested fields inherit parent values intact. It then applies four operators:
+
+- **Allowlists (`allowDomains`, `allowRead`, `allowedPlugins`):** Strict set intersection. Any child entry absent from the parent throws an error.
+- **Denylists (`hardDeny`, `askCheckpoints`, `blockedPaths`):** Set union.
+- **Numeric budgets (`timeoutMs`, `memoryLimitMb`, `maxOutputBytes`, `maxConsecutiveBlocks`, `maxSessionBlocks`, `maxSubagentDepth`, `maxConcurrentSubagents`, `maxProjectInstructionBytes`, `maxReviewRounds`):** `Math.min(parent, child)`.
+- **Preferences (`model`, `temperature`, `drainGraceMs`, `allowGlobalClaudeMdFallback`):** Last-writer-wins.
+
+For repositories absent from `~/.kreeya/trusted-repos.json`, `stripUntrustedRepoFields` removes `rootServices` before merging so cloned repos cannot swap `classifierSocket`, weaken `classifierMode`, register MCP servers, or load Cordis plugins.
+
+### Staging reloads before touching live sessions
+
+`ConfigService.loadAndStage()` parses JSON, validates schemas, and computes the monotonic merge into a staging object. Invalid JSON or escalation attempts emit a `control/alert` `error` event while active sessions continue running on the last valid generation.
+
+### Classifying diffs into `ControlBus` signals
+
+`classifyConfigDiff(prev, next)` picks the lowest-impact signal:
+
+- **`info`:** Preference changes only. Root sessions pick up the new frozen snapshot at the next turn boundary.
+- **`drain`:** `rootServices` changes. Sessions latch against new turns, wait for in-flight turns and review cycles up to `drainGraceMs`, reap lingering sandbox PIDs, and flush `session.json`.
+- **`critical`:** Any security tightening (revoked domain/read/plugin, added `hardDeny`/`askCheckpoints`/`blockedPaths`, or lowered security budget). `ControlBus.broadcast` calls `latchClosedSync(reason)` on every root session and sub-agent synchronously on the current tick before any `await`, then aborts active turns, `SIGKILL`s sandbox trees, and appends `turn_interrupted` to `events.jsonl`.
+
+## API walkthrough
+
+### Registering a session with `ControlBus`
+
+```ts
+const unregister = rootCtx.controlBus.register(sessionCtx, {
+  sessionId,
+  latchClosedSync(reason) {
+    policy.latchClosedSync(reason)
+  },
+  async onSignal(signal) {
+    await handleControlSignal(signal)
+  },
+})
+```
+
+Registration binds to `sessionCtx.effect()`, removing the handle automatically when the session fiber disposes.
