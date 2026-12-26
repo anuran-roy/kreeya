@@ -10,6 +10,7 @@ export interface CliArgs {
   socketPath?: string
   sessionId?: string
   prompt?: string
+  theme?: string
   embeddedDaemon: boolean
 }
 
@@ -18,6 +19,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   let socketPath: string | undefined
   let sessionId: string | undefined
   let prompt: string | undefined
+  let theme: string | undefined
   let embeddedDaemon = false
 
   for (let i = 0; i < argv.length; i++) {
@@ -30,12 +32,14 @@ export function parseCliArgs(argv: string[]): CliArgs {
       sessionId = argv[++i]
     } else if ((arg === '-p' || arg === '--prompt') && argv[i + 1]) {
       prompt = argv[++i]
+    } else if (arg === '--theme' && argv[i + 1]) {
+      theme = argv[++i]
     } else if (arg === '--embedded') {
       embeddedDaemon = true
     }
   }
 
-  return { repoRoot, socketPath, sessionId, prompt, embeddedDaemon }
+  return { repoRoot, socketPath, sessionId, prompt, theme, embeddedDaemon }
 }
 
 export async function runCli(argv: string[] = process.argv.slice(2)): Promise<void> {
@@ -77,7 +81,7 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
       return
     }
 
-    await launchKreeyaTui({ client, session })
+    await launchKreeyaTui({ client, session, cliThemeOverride: args.theme })
   } finally {
     await cleanup()
   }

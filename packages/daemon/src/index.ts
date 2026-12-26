@@ -1,2 +1,7 @@
 export * from './session.js'
 export * from './daemon.js'
+export * from './usability/auth-store.js'
+export * from './usability/history-store.js'
+export * from './usability/approval-broker.js'
+export * from './usability/power-features.js'
+export * from './usability/command-registry.js'

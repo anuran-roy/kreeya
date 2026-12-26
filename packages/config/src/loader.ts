@@ -90,7 +90,7 @@ export class ConfigService extends Service {
     return parsed as Record<string, unknown>
   }
 
-  private async isTrustedRepo(repoRoot: string): Promise<boolean> {
+  async isTrustedRepo(repoRoot: string): Promise<boolean> {
     const registryPath = path.join(this.opts.kreeyaHome, 'trusted-repos.json')
     const raw = await fsp.readFile(registryPath, 'utf8').catch(() => null)
     if (!raw) return false
@@ -109,6 +109,89 @@ export class ConfigService extends Service {
     } catch {
       return false
     }
+  }
+
+  async trustRepo(repoRoot: string): Promise<string> {
+    const registryPath = path.join(this.opts.kreeyaHome, 'trusted-repos.json')
+    const realRepo = await fsp.realpath(repoRoot).catch(() => repoRoot)
+    const repoHash = crypto.createHash('sha256').update(realRepo).digest('hex')
+    const raw = await fsp.readFile(registryPath, 'utf8').catch(() => null)
+    let list: string[] = []
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as unknown
+        if (Array.isArray(parsed)) list = parsed.filter((x): x is string => typeof x === 'string')
+      } catch {
+        list = []
+      }
+    }
+    if (!list.includes(repoHash)) list.push(repoHash)
+    await this.writeJsonAtomic(registryPath, list)
+    return repoHash
+  }
+
+  private async writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
+    await fsp.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 })
+    const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`
+    const handle = await fsp.open(tmp, 'w', 0o600)
+    try {
+      await handle.writeFile(`${JSON.stringify(data, null, 2)}\n`, 'utf8')
+      await handle.sync()
+    } finally {
+      await handle.close()
+    }
+    await fsp.rename(tmp, filePath)
+  }
+
+  /**
+   * Validates and atomically writes a config patch for global or repo scope.
+   * Rejects non-monotonic security escalations before writing to disk.
+   */
+  async applyConfigPatch(
+    scope: 'global' | 'repo',
+    patch: Record<string, unknown>,
+    repoRoot = this.opts.repoRoot,
+  ): Promise<ConfigReloadResult> {
+    const globalPath = path.join(this.opts.kreeyaHome, 'config.json')
+    const globalRaw = (await this.readJsonFile(globalPath)) ?? {}
+    const globalCfg = KreeyaConfigSchema.parse(globalRaw)
+
+    if (scope === 'global') {
+      const mergedGlobal = deepMergeObjects(globalRaw, patch)
+      // Validate against full schema before writing
+      KreeyaConfigSchema.parse(mergedGlobal)
+      await this.writeJsonAtomic(globalPath, mergedGlobal)
+      return this.loadAndStage(repoRoot)
+    }
+
+    if (!repoRoot) {
+      return {
+        ok: false,
+        signal: { level: 'error', reason: 'repoRoot is required for repo-scoped config_patch' },
+        snapshot: this.getSnapshot(),
+        warnings: [],
+      }
+    }
+
+    const trusted = await this.isTrustedRepo(repoRoot)
+    const repoPath = path.join(repoRoot, '.kreeya', 'config.json')
+    const existingRepoRaw = (await this.readJsonFile(repoPath)) ?? {}
+    const candidateRepoRaw = deepMergeObjects(existingRepoRaw, patch)
+
+    // Enforce monotonic merge against global config BEFORE writing
+    try {
+      mergeMonotonic(globalCfg, candidateRepoRaw, trusted)
+    } catch (err) {
+      return {
+        ok: false,
+        signal: { level: 'error', reason: (err as Error).message },
+        snapshot: this.getSnapshot(),
+        warnings: [],
+      }
+    }
+
+    await this.writeJsonAtomic(repoPath, candidateRepoRaw)
+    return this.loadAndStage(repoRoot)
   }
 
   async loadAndStage(repoRoot = this.opts.repoRoot): Promise<ConfigReloadResult> {
@@ -184,4 +267,27 @@ export class ConfigService extends Service {
     this.watcher?.close()
     this.watcher = null
   }
+}
+
+function deepMergeObjects(
+  base: Record<string, unknown>,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...base }
+  for (const [key, val] of Object.entries(patch)) {
+    const prev = out[key]
+    if (
+      val &&
+      typeof val === 'object' &&
+      !Array.isArray(val) &&
+      prev &&
+      typeof prev === 'object' &&
+      !Array.isArray(prev)
+    ) {
+      out[key] = deepMergeObjects(prev as Record<string, unknown>, val as Record<string, unknown>)
+    } else {
+      out[key] = val
+    }
+  }
+  return out
 }

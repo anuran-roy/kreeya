@@ -4,6 +4,7 @@ import { KreeyaIpcClient } from './ipc-client.js'
 export interface CommandExecutionResult {
   output: string
   shouldExit?: boolean
+  openModal?: 'settings'
   state?: SessionState
   pendingSkills?: PendingSkillSummary[]
   activeSkills?: ApprovedSkillPin[]
@@ -126,6 +127,16 @@ export async function dispatchCliInput(
     return {
       output: `Config reloaded (generation=${state.configGeneration}).`,
       state,
+    }
+  }
+
+  // Delegate all other host slash commands (/theme, /model, /settings, /trust, /login, /cost, /diff, /undo, /compact, etc.)
+  // to kreeyad's host-only CommandRegistry over the dedicated `slash` RPC op
+  if (input.startsWith('/')) {
+    const res = await client.slash(sessionId, input)
+    return {
+      output: res.output ?? '',
+      openModal: res.openModal === 'settings' ? 'settings' : undefined,
     }
   }
 
