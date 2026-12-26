@@ -1,0 +1,139 @@
+import { ApprovedSkillPin, PendingSkillSummary, SessionState } from '@kreeya/protocol'
+import { KreeyaIpcClient } from './ipc-client.js'
+
+export interface CommandExecutionResult {
+  output: string
+  shouldExit?: boolean
+  state?: SessionState
+  pendingSkills?: PendingSkillSummary[]
+  activeSkills?: ApprovedSkillPin[]
+}
+
+export const HELP_TEXT = [
+  'kreeya commands:',
+  '  <prompt>                     Send a turn to the active session',
+  '  !<command>                   Run a shell command through ExecPolicy + nono sandbox',
+  '  /status                      Show session, config generation, and breaker status',
+  '  /skills [refresh]            List active and pending skills (turn-boundary scan)',
+  '  /approve <skill-id>          Approve a pending skill with SHA-256 pin verification',
+  '  /cycle <verify> -- <task>    Run the opt-in coder/reviewer workflow cycle',
+  '  /reload                      Reload ~/.kreeya/config.json via ControlBus',
+  '  /help                        Show this help message',
+  '  /quit                        Exit kreeya TUI',
+].join('\n')
+
+export async function dispatchCliInput(
+  client: KreeyaIpcClient,
+  sessionId: string,
+  rawInput: string,
+  cachedPending: PendingSkillSummary[] = [],
+): Promise<CommandExecutionResult> {
+  const input = rawInput.trim()
+  if (!input) {
+    return { output: '' }
+  }
+
+  if (input === '/quit' || input === '/exit') {
+    return { output: 'Goodbye.', shouldExit: true }
+  }
+
+  if (input === '/help') {
+    return { output: HELP_TEXT }
+  }
+
+  if (input === '/status') {
+    const state = await client.getSession(sessionId)
+    const lines = [
+      `Session: ${state.sessionId} (${state.mode}, status=${state.status})`,
+      `Worktree: ${state.worktreePath}`,
+      `Config gen: ${state.configGeneration} | Turns: ${state.turnCount}`,
+      `Circuit breaker: consecutive=${state.breaker.consecutiveBlocks}, session=${state.breaker.sessionBlocks}`,
+      `Approved skills: ${state.approvedSkills.map((s) => `${s.id}@${s.sha256.slice(0, 8)}`).join(', ') || 'none'}`,
+    ]
+    return { output: lines.join('\n'), state, activeSkills: state.approvedSkills }
+  }
+
+  if (input === '/skills' || input === '/skills refresh') {
+    const refresh = input.endsWith('refresh')
+    const res = await client.listSkills(sessionId, refresh)
+    const activeLines =
+      res.active.length > 0
+        ? res.active.map((s) => `  [active]  ${s.id} (${s.source}) sha256:${s.sha256.slice(0, 12)}`)
+        : ['  (no active skills)']
+    const pendingLines =
+      res.pending.length > 0
+        ? res.pending.map(
+            (s) =>
+              `  [pending] ${s.id} (${s.source}) sha256:${s.sha256.slice(0, 12)} — ${s.description}`,
+          )
+        : ['  (no pending skills)']
+    return {
+      output: ['Active skills:', ...activeLines, 'Pending approval:', ...pendingLines].join('\n'),
+      activeSkills: res.active,
+      pendingSkills: res.pending,
+    }
+  }
+
+  if (input.startsWith('/approve ')) {
+    const skillId = input.slice('/approve '.length).trim()
+    let pending = cachedPending
+    let candidate = pending.find((p) => p.id === skillId)
+    if (!candidate) {
+      const refreshed = await client.listSkills(sessionId, true)
+      pending = refreshed.pending
+      candidate = pending.find((p) => p.id === skillId)
+    }
+    if (!candidate) {
+      return { output: `Skill "${skillId}" is not pending approval. Run /skills refresh.` }
+    }
+    const pin = await client.enableSkill(sessionId, candidate.id, candidate.sha256)
+    const state = await client.getSession(sessionId)
+    return {
+      output: `Approved skill "${pin.id}" (sha256:${pin.sha256.slice(0, 12)}, source=${pin.source}).`,
+      state,
+      activeSkills: state.approvedSkills,
+      pendingSkills: pending.filter((p) => p.id !== pin.id),
+    }
+  }
+
+  if (input.startsWith('/cycle ')) {
+    const rest = input.slice('/cycle '.length).trim()
+    const sep = rest.indexOf(' -- ')
+    if (sep === -1) {
+      return { output: 'Usage: /cycle <verifyCommand> -- <task description>' }
+    }
+    const verifyCommand = rest.slice(0, sep).trim()
+    const task = rest.slice(sep + 4).trim()
+    const outcome = await client.runCycle({
+      sessionId,
+      verifyCommand,
+      task,
+    })
+    return {
+      output: [
+        `Review cycle finished: status=${outcome.status} rounds=${outcome.rounds}`,
+        `Snapshot head: ${outcome.headSha}`,
+        outcome.lastVerdict ? `Verdict: ${outcome.lastVerdict.verdict} — ${outcome.lastVerdict.summary}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    }
+  }
+
+  if (input === '/reload') {
+    await client.reloadConfig()
+    const state = await client.getSession(sessionId)
+    return {
+      output: `Config reloaded (generation=${state.configGeneration}).`,
+      state,
+    }
+  }
+
+  const turnRes = await client.sendPrompt(sessionId, input)
+  return {
+    output: turnRes.response,
+    state: turnRes.state,
+    activeSkills: turnRes.activeSkills,
+    pendingSkills: turnRes.pendingSkills,
+  }
+}

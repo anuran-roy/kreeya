@@ -1,0 +1,268 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { Context, Service } from 'cordis'
+import { InstructionEntry } from '@kreeya/instructions'
+import { PolicyDecision } from '@kreeya/policy'
+import { KreeyaConfig } from '@kreeya/protocol'
+import { ExecResult } from '@kreeya/sandbox-nono'
+import { runHardenedGit } from '@kreeya/workspace'
+
+declare module 'cordis' {
+  interface Context {
+    tools: SessionToolsService
+  }
+}
+
+export interface ShellToolOutput {
+  decision: PolicyDecision
+  exec?: ExecResult
+}
+
+export interface GrepMatch {
+  file: string
+  line: number
+  text: string
+}
+
+function isInsideOrEqual(target: string, root: string): boolean {
+  const rel = path.relative(root, target)
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
+}
+
+export class SessionToolsService extends Service {
+  static readonly inject = ['execPolicy', 'sandbox', 'workspace'] as const
+
+  constructor(
+    ctx: Context,
+    private readonly opts: {
+      readOnly: boolean
+      getTurnConfig: () => KreeyaConfig
+      onLazyInstructions?: (entries: InstructionEntry[]) => void
+    },
+  ) {
+    super(ctx, 'tools')
+  }
+
+  get availableToolNames(): string[] {
+    const base = ['read', 'grep', 'glob', 'load_skill', 'shell', 'gitStatus', 'gitDiff', 'gitHeadSha']
+    if (this.opts.readOnly) return base
+    return [...base, 'edit', 'gitSnapshotCommit', 'gitCommit']
+  }
+
+  private async resolveWorktreePath(relOrAbs: string, forWrite = false): Promise<string> {
+    const worktreeRoot = await fs.realpath(this.ctx.workspace.paths.worktreePath)
+    const candidate = path.isAbsolute(relOrAbs)
+      ? relOrAbs
+      : path.resolve(worktreeRoot, relOrAbs)
+
+    const parentReal = await fs.realpath(path.dirname(candidate)).catch(() => null)
+    const checkTarget = forWrite
+      ? parentReal
+        ? path.join(parentReal, path.basename(candidate))
+        : candidate
+      : await fs.realpath(candidate).catch(() => candidate)
+
+    if (!isInsideOrEqual(checkTarget, worktreeRoot)) {
+      throw new Error(`Path escapes worktree boundary: ${relOrAbs}`)
+    }
+    return candidate
+  }
+
+  private async notifyLazyInstructions(absPath: string) {
+    if (!this.ctx.sessionInstructions) return
+    const newly = await this.ctx.sessionInstructions.discoverSubdirectory(absPath)
+    if (newly.length > 0) {
+      this.opts.onLazyInstructions?.(newly)
+    }
+  }
+
+  async read(filePath: string): Promise<string> {
+    const abs = await this.resolveWorktreePath(filePath, false)
+    await this.notifyLazyInstructions(abs)
+    return fs.readFile(abs, 'utf8')
+  }
+
+  async edit(filePath: string, target: string, replacement: string): Promise<void> {
+    if (this.opts.readOnly) {
+      throw new Error('Tool "edit" is stripped in readonly mode')
+    }
+    const abs = await this.resolveWorktreePath(filePath, true)
+    await this.notifyLazyInstructions(abs)
+    const existing = await fs.readFile(abs, 'utf8')
+    if (!existing.includes(target)) {
+      throw new Error(`Target text not found in ${filePath}`)
+    }
+    await fs.writeFile(abs, existing.replace(target, replacement), 'utf8')
+  }
+
+  async writeFile(filePath: string, content: string): Promise<void> {
+    if (this.opts.readOnly) {
+      throw new Error('Tool "edit" is stripped in readonly mode')
+    }
+    const abs = await this.resolveWorktreePath(filePath, true)
+    await fs.mkdir(path.dirname(abs), { recursive: true })
+    await fs.writeFile(abs, content, 'utf8')
+    await this.notifyLazyInstructions(abs)
+  }
+
+  async glob(pattern: string): Promise<string[]> {
+    const worktreeRoot = await fs.realpath(this.ctx.workspace.paths.worktreePath)
+    const regex = globToRegex(pattern)
+    const out: string[] = []
+
+    async function walk(dir: string) {
+      const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => [])
+      for (const entry of entries) {
+        if (entry.name === '.git' || entry.name === 'node_modules') continue
+        const full = path.join(dir, entry.name)
+        const rel = path.relative(worktreeRoot, full)
+        if (entry.isDirectory()) {
+          await walk(full)
+        } else if (entry.isFile() && regex.test(rel)) {
+          out.push(rel)
+        }
+      }
+    }
+
+    await walk(worktreeRoot)
+    return out.sort()
+  }
+
+  async grep(pattern: string, subPath = '.'): Promise<GrepMatch[]> {
+    const absDir = await this.resolveWorktreePath(subPath, false)
+    const worktreeRoot = await fs.realpath(this.ctx.workspace.paths.worktreePath)
+    const re = new RegExp(pattern)
+    const matches: GrepMatch[] = []
+
+    const walk = async (dir: string) => {
+      const stat = await fs.stat(dir).catch(() => null)
+      if (!stat) return
+      if (stat.isFile()) {
+        await this.notifyLazyInstructions(dir)
+        const content = await fs.readFile(dir, 'utf8').catch(() => '')
+        const lines = content.split('\n')
+        lines.forEach((text, idx) => {
+          if (re.test(text)) {
+            matches.push({ file: path.relative(worktreeRoot, dir), line: idx + 1, text })
+          }
+        })
+        return
+      }
+      const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => [])
+      for (const entry of entries) {
+        if (entry.name === '.git' || entry.name === 'node_modules') continue
+        await walk(path.join(dir, entry.name))
+      }
+    }
+
+    await walk(absDir)
+    return matches
+  }
+
+  async load_skill(skillId: string): Promise<string> {
+    if (!this.ctx.sessionSkills) {
+      throw new Error('sessionSkills service is not mounted')
+    }
+    return this.ctx.sessionSkills.readApprovedSkill(skillId)
+  }
+
+  async gitHeadSha(cwd = this.ctx.workspace.paths.worktreePath): Promise<string> {
+    const { stdout } = await runHardenedGit(cwd, ['rev-parse', 'HEAD'])
+    return stdout.trim()
+  }
+
+  async gitStatus(cwd = this.ctx.workspace.paths.worktreePath): Promise<string> {
+    const { stdout } = await runHardenedGit(cwd, ['status', '--short'])
+    return stdout
+  }
+
+  async gitDiff(
+    baseSha: string,
+    headSha: string,
+    cwd = this.ctx.workspace.paths.worktreePath,
+  ): Promise<string> {
+    const { stdout } = await runHardenedGit(cwd, ['diff', `${baseSha}..${headSha}`])
+    return stdout
+  }
+
+  async gitSnapshotCommit(worktreePath: string, refName: string): Promise<string> {
+    if (this.opts.readOnly) {
+      throw new Error('Mutating git tools are stripped in readonly mode')
+    }
+    await runHardenedGit(worktreePath, ['add', '-A'])
+    const { stdout: treeSha } = await runHardenedGit(worktreePath, ['write-tree'])
+    const { stdout: parentSha } = await runHardenedGit(worktreePath, ['rev-parse', 'HEAD'])
+    const { stdout: commitSha } = await runHardenedGit(
+      worktreePath,
+      ['commit-tree', treeSha.trim(), '-p', parentSha.trim(), '-m', `kreeya snapshot ${refName}`],
+      {
+        GIT_AUTHOR_NAME: 'kreeya',
+        GIT_AUTHOR_EMAIL: 'kreeya@local',
+        GIT_COMMITTER_NAME: 'kreeya',
+        GIT_COMMITTER_EMAIL: 'kreeya@local',
+      },
+    )
+    const sha = commitSha.trim()
+    await runHardenedGit(worktreePath, ['update-ref', refName, sha])
+    return sha
+  }
+
+  async gitCommit(message: string, cwd = this.ctx.workspace.paths.worktreePath): Promise<string> {
+    if (this.opts.readOnly) {
+      throw new Error('Mutating git tools are stripped in readonly mode')
+    }
+    await runHardenedGit(cwd, ['add', '-A'])
+    await runHardenedGit(cwd, ['commit', '-m', message], {
+      GIT_AUTHOR_NAME: 'kreeya',
+      GIT_AUTHOR_EMAIL: 'kreeya@local',
+      GIT_COMMITTER_NAME: 'kreeya',
+      GIT_COMMITTER_EMAIL: 'kreeya@local',
+    })
+    return this.gitHeadSha(cwd)
+  }
+
+  async shell(
+    req: { command: string; intentSummary: string },
+    opts?: { approvedByUser?: boolean; signal?: AbortSignal },
+  ): Promise<ShellToolOutput> {
+    const cfg = this.opts.getTurnConfig()
+    const decision = await this.ctx.execPolicy.evaluate({
+      command: req.command,
+      cwd: this.ctx.workspace.paths.worktreePath,
+      intentSummary: req.intentSummary,
+    })
+
+    if (decision.action === 'deny') {
+      return { decision }
+    }
+    if (decision.action === 'ask' && !opts?.approvedByUser) {
+      return { decision }
+    }
+
+    const exec = await this.ctx.sandbox.run({
+      sessionId: this.ctx.workspace.paths.sessionId,
+      command: req.command,
+      scratchRoot: this.ctx.workspace.paths.scratchRoot,
+      worktreeDir: this.ctx.workspace.paths.worktreePath,
+      readOnlyWorktree: this.opts.readOnly,
+      parentGitDir: this.ctx.workspace.paths.parentGitDir,
+      allowDomains: cfg.security.allowDomains,
+      memoryLimitMb: cfg.security.memoryLimitMb,
+      timeoutMs: cfg.security.timeoutMs,
+      maxOutputBytes: cfg.security.maxOutputBytes,
+      signal: opts?.signal,
+    })
+
+    return { decision, exec }
+  }
+}
+
+function globToRegex(glob: string): RegExp {
+  const escaped = glob
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*\*\//g, '(?:.+/)?')
+    .replace(/\*\*/g, '.*')
+    .replace(/\*/g, '[^/]*')
+    .replace(/\?/g, '[^/]')
+  return new RegExp(`^${escaped}$`)
+}

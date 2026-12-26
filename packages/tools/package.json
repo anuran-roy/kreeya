@@ -1,0 +1,20 @@
+{
+  "name": "@kreeya/tools",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@kreeya/instructions": "workspace:*",
+    "@kreeya/policy": "workspace:*",
+    "@kreeya/protocol": "workspace:*",
+    "@kreeya/sandbox-nono": "workspace:*",
+    "@kreeya/skills": "workspace:*",
+    "@kreeya/workspace": "workspace:*",
+    "cordis": "4.0.0-rc.16"
+  }
+}

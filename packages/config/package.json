@@ -1,0 +1,15 @@
+{
+  "name": "@kreeya/config",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@kreeya/protocol": "workspace:*",
+    "cordis": "4.0.0-rc.16"
+  }
+}
