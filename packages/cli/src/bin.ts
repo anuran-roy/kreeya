@@ -12,6 +12,9 @@ export interface CliArgs {
   prompt?: string
   theme?: string
   embeddedDaemon: boolean
+  showHelp: boolean
+  showVersion: boolean
+  noColor: boolean
 }
 
 export function parseCliArgs(argv: string[]): CliArgs {
@@ -21,10 +24,19 @@ export function parseCliArgs(argv: string[]): CliArgs {
   let prompt: string | undefined
   let theme: string | undefined
   let embeddedDaemon = false
+  let showHelp = false
+  let showVersion = false
+  let noColor = false
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
-    if (arg === '--repo' && argv[i + 1]) {
+    if (arg === '-h' || arg === '--help') {
+      showHelp = true
+    } else if (arg === '-v' || arg === '--version') {
+      showVersion = true
+    } else if (arg === '--no-color') {
+      noColor = true
+    } else if (arg === '--repo' && argv[i + 1]) {
       repoRoot = path.resolve(argv[++i])
     } else if (arg === '--socket' && argv[i + 1]) {
       socketPath = argv[++i]
@@ -39,11 +51,48 @@ export function parseCliArgs(argv: string[]): CliArgs {
     }
   }
 
-  return { repoRoot, socketPath, sessionId, prompt, theme, embeddedDaemon }
+  return {
+    repoRoot,
+    socketPath,
+    sessionId,
+    prompt,
+    theme,
+    embeddedDaemon,
+    showHelp,
+    showVersion,
+    noColor,
+  }
 }
 
 export async function runCli(argv: string[] = process.argv.slice(2)): Promise<void> {
   const args = parseCliArgs(argv)
+  if (args.showVersion) {
+    process.stdout.write('kreeya 0.1.0\n')
+    return
+  }
+  if (args.showHelp) {
+    process.stdout.write(
+      [
+        'Usage: kreeya [options]',
+        '',
+        'Options:',
+        '  -p, --prompt <text>   Run a single prompt or slash command non-interactively',
+        '  --repo <path>         Target git repository (default: current directory)',
+        '  --session <id>        Attach to an existing session ID',
+        '  --theme <name>        Override TUI theme for this window',
+        '  --socket <path>       Override kreeyad Unix socket path',
+        '  --embedded            Force an embedded in-process daemon',
+        '  --no-color            Disable color output (monochrome fallback)',
+        '  -v, --version         Print version and exit',
+        '  -h, --help            Show this help and exit',
+      ].join('\n') + '\n',
+    )
+    return
+  }
+  if (args.noColor) {
+    process.env.NO_COLOR = '1'
+  }
+
   const client = new KreeyaIpcClient(args.socketPath)
   let embedded: KreeyaDaemon | null = null
 
@@ -78,6 +127,15 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
       if (res.output) {
         process.stdout.write(`${res.output}\n`)
       }
+      return
+    }
+
+    // Never enter fullscreen TUI when stdout is not a TTY (pipes, CI, redirects)
+    if (!process.stdout.isTTY) {
+      const res = await dispatchCliInput(client, session.sessionId, '/status')
+      process.stdout.write(
+        `${res.output}\n\nNote: stdout is not a TTY. Pass --prompt "<text>" for non-interactive use.\n`,
+      )
       return
     }
 

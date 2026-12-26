@@ -17,6 +17,15 @@ import { dispatchCliInput } from './commands.js'
 import { KreeyaIpcClient } from './ipc-client.js'
 import { AutoSuggestEngine } from './tui/auto-suggest.js'
 import { HistoryEntry, PromptHistoryNavigator } from './tui/history-navigator.js'
+import {
+  ApprovalModalData,
+  formatResponsiveFooterBar,
+  formatResponsiveTopBar,
+  isBelowMinSize,
+  renderApprovalModalContent,
+  renderTooSmallScreen,
+  renderWelcomeEmptyState,
+} from './tui/layout.js'
 import { SettingsModalController, SettingsModalViewData } from './tui/settings-modal.js'
 import { KreeyaTheme, resolveEffectiveTheme } from './tui/theme.js'
 
@@ -128,17 +137,17 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     session: opts.session,
     activeSkills: initialSkills.active,
     pendingSkills: initialSkills.pending,
-    transcript: [
-      {
-        role: 'system',
-        text: `Connected to kreeyad · session ${opts.session.sessionId}. Type /help, /settings (Ctrl+,), or start typing.`,
-      },
-    ],
+    transcript: [],
   }
 
   const renderer = await createCliRenderer({
     exitOnCtrlC: true,
   })
+
+  let termWidth = process.stdout.columns ?? renderer.terminalWidth ?? 100
+  let termHeight = process.stdout.rows ?? renderer.terminalHeight ?? 30
+  let busy = false
+  let pendingApproval: ApprovalModalData | null = null
 
   // Clean full-width vertical layout (no permanent right sidebar clutter)
   const rootContainer = new BoxRenderable(renderer, {
@@ -262,12 +271,70 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   })
   settingsModalBox.add(settingsModalText)
 
+  // Focused Approval Modal overlay (zIndex 110 — above Settings Dialog)
+  const approvalModalBox = new BoxRenderable(renderer, {
+    id: 'kreeya-approval-modal',
+    position: 'absolute',
+    zIndex: 110,
+    top: '25%',
+    left: '12%',
+    width: '76%',
+    height: 13,
+    border: true,
+    borderStyle: 'double',
+    borderColor: activeTheme.colors.warning,
+    backgroundColor: activeTheme.colors.surface,
+    title: '! Action Approval Required',
+    padding: 1,
+    visible: false,
+  })
+  const approvalModalText = new TextRenderable(renderer, {
+    id: 'kreeya-approval-modal-text',
+    content: '',
+    fg: activeTheme.colors.text,
+  })
+  approvalModalBox.add(approvalModalText)
+
+  // Polite minimum-size resize gate overlay (zIndex 200)
+  const tooSmallOverlay = new BoxRenderable(renderer, {
+    id: 'kreeya-too-small',
+    position: 'absolute',
+    zIndex: 200,
+    top: 0,
+    left: 0,
+    width: '100%',
+    height: '100%',
+    backgroundColor: activeTheme.colors.bg,
+    visible: isBelowMinSize(termWidth, termHeight),
+  })
+  const tooSmallText = new TextRenderable(renderer, {
+    id: 'kreeya-too-small-text',
+    content: renderTooSmallScreen(termWidth, termHeight),
+    fg: activeTheme.colors.warning,
+  })
+  tooSmallOverlay.add(tooSmallText)
+
+  // Designed empty/welcome state shown until the first turn
+  const welcomeEntry = new TextRenderable(renderer, {
+    id: 'kreeya-welcome-state',
+    content: renderWelcomeEmptyState({
+      sessionId: appState.session.sessionId,
+      model: activeModel,
+      worktreePath: appState.session.worktreePath,
+      pendingSkillsCount: appState.pendingSkills.length,
+    }),
+    fg: activeTheme.colors.textMuted,
+  })
+  transcriptBox.add(welcomeEntry)
+
   rootContainer.add(topBar)
   rootContainer.add(transcriptBox)
   rootContainer.add(suggestBox)
   rootContainer.add(inputBox)
   rootContainer.add(footerBar)
   rootContainer.add(settingsModalBox)
+  rootContainer.add(approvalModalBox)
+  rootContainer.add(tooSmallOverlay)
   renderer.root.add(rootContainer)
 
   let settingsCtrl: SettingsModalController | null = null
@@ -286,19 +353,40 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   })
 
   const refreshChrome = () => {
-    headerText.content = formatHeaderSummary(
-      appState.session,
-      appState.activeSkills.length,
-      appState.pendingSkills.length,
-      { netBlocked: activeNetBlocked, classifierMode: activeClassifierMode },
-    )
-    footerText.content = formatFooterBar({
+    const tooSmall = isBelowMinSize(termWidth, termHeight)
+    tooSmallOverlay.visible = tooSmall
+    if (tooSmall) {
+      tooSmallText.content = renderTooSmallScreen(termWidth, termHeight)
+      return
+    }
+
+    headerText.content = formatResponsiveTopBar({
+      sessionId: appState.session.sessionId,
+      status: appState.session.status,
+      netBlocked: activeNetBlocked,
+      classifierMode: activeClassifierMode,
+      activeSkillsCount: appState.activeSkills.length,
+      pendingSkillsCount: appState.pendingSkills.length,
+      busy,
+      width: termWidth,
+    })
+    footerText.content = formatResponsiveFooterBar({
       model: activeModel,
       showTokenCounter: activeUiPrefs.showTokenCounter,
       usage: activeUsage,
+      busy,
+      width: termWidth,
     })
     if (settingsCtrl && settingsModalBox.visible) {
-      settingsModalText.content = settingsCtrl.renderContent(getModalViewData())
+      const innerWidth = Math.max(40, Math.floor(termWidth * 0.84) - 6)
+      settingsModalText.content = settingsCtrl.renderContent(getModalViewData(), innerWidth)
+    }
+    if (pendingApproval) {
+      approvalModalBox.visible = true
+      const innerWidth = Math.max(36, Math.floor(termWidth * 0.76) - 6)
+      approvalModalText.content = renderApprovalModalContent(pendingApproval, innerWidth)
+    } else {
+      approvalModalBox.visible = false
     }
   }
 
@@ -325,6 +413,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     settingsModalBox.borderColor = theme.colors.accent
     settingsModalBox.backgroundColor = theme.colors.surface
     settingsModalText.fg = theme.colors.text
+    approvalModalBox.borderColor = theme.colors.warning
+    approvalModalBox.backgroundColor = theme.colors.surface
+    approvalModalText.fg = theme.colors.text
+    tooSmallOverlay.backgroundColor = theme.colors.bg
+    tooSmallText.fg = theme.colors.warning
+    welcomeEntry.fg = theme.colors.textMuted
   }
 
   const openSettingsModal = () => {
@@ -357,16 +451,32 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     renderer.clearSelection()
     await renderer.suspend()
     await renderer.resume()
-    const cols = process.stdout.columns ?? renderer.terminalWidth
-    const rows = process.stdout.rows ?? renderer.terminalHeight
-    renderer.resize(cols, rows)
+    termWidth = process.stdout.columns ?? renderer.terminalWidth ?? 100
+    termHeight = process.stdout.rows ?? renderer.terminalHeight ?? 30
+    renderer.resize(termWidth, termHeight)
     applyTheme(activeTheme)
     refreshChrome()
     renderer.requestRender()
   }
 
+  // Debounced SIGWINCH / resize handling (~50ms)
+  let resizeTimer: NodeJS.Timeout | null = null
+  const onStdoutResize = () => {
+    if (resizeTimer) clearTimeout(resizeTimer)
+    resizeTimer = setTimeout(() => {
+      termWidth = process.stdout.columns ?? renderer.terminalWidth ?? 100
+      termHeight = process.stdout.rows ?? renderer.terminalHeight ?? 30
+      refreshChrome()
+      renderer.requestRender()
+    }, 50)
+  }
+  process.stdout.on('resize', onStdoutResize)
+
   let entrySeq = 0
   const appendTranscript = (role: 'system' | 'user' | 'assistant' | 'error', text: string) => {
+    if (welcomeEntry.visible) {
+      welcomeEntry.visible = false
+    }
     appState.transcript.push({ role, text })
     const colorMap = {
       system: activeTheme.colors.accent,
@@ -375,10 +485,10 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       error: activeTheme.colors.danger,
     } as const
     const prefixMap = {
-      system: '[system] ',
-      user: '> ',
+      system: '● ',
+      user: '❯ ',
       assistant: '',
-      error: '[error] ',
+      error: '✗ ',
     } as const
     const item = new TextRenderable(renderer, {
       id: `transcript-entry-${++entrySeq}`,
@@ -442,10 +552,15 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           refreshChrome()
         })
       } else if (ev.event === 'approval_request') {
-        appendTranscript(
-          'system',
-          `[approval:${ev.approvalId}] ${ev.tool}: ${ev.command} (${ev.reason})`,
-        )
+        pendingApproval = {
+          approvalId: ev.approvalId,
+          tool: ev.tool,
+          command: ev.command,
+          reason: ev.reason,
+        }
+        promptInput.blur()
+        refreshChrome()
+        renderer.requestRender()
       } else if (ev.event === 'control_alert') {
         appendTranscript('error', `[${ev.level}] ${ev.reason}`)
       }
@@ -454,9 +569,18 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   if (attached?.initialSync.event === 'ui_state_sync') {
     applyUiStateSync(attached.initialSync)
+    if (attached.initialSync.pendingApprovals.length > 0) {
+      const first = attached.initialSync.pendingApprovals[0]
+      pendingApproval = {
+        approvalId: first.approvalId,
+        tool: first.tool,
+        command: first.command,
+        reason: first.reason,
+      }
+      refreshChrome()
+    }
   }
 
-  let busy = false
   let resolveExit: (() => void) | null = null
   const exitPromise = new Promise<void>((resolve) => {
     resolveExit = resolve
@@ -469,6 +593,27 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   renderer.keyInput.on(
     'keypress',
     async (key: { name?: string; ctrl?: boolean; sequence?: string }) => {
+      // Approval Modal takes top keyboard priority
+      if (pendingApproval) {
+        const lower = (key.sequence ?? key.name ?? '').toLowerCase()
+        let decision: 'allow-once' | 'allow-session' | 'deny-once' | null = null
+        if (lower === 'y') decision = 'allow-once'
+        else if (lower === 's') decision = 'allow-session'
+        else if (lower === 'n' || key.name === 'escape') decision = 'deny-once'
+
+        if (decision) {
+          const current = pendingApproval
+          pendingApproval = null
+          approvalModalBox.visible = false
+          promptInput.focus()
+          await opts.client.respondApproval(current.approvalId, decision).catch(() => {})
+          appendTranscript('system', `Approval ${current.approvalId}: ${decision}`)
+          refreshChrome()
+          renderer.requestRender()
+        }
+        return
+      }
+
       // Ctrl+L: full terminal redraw
       if (key.ctrl && key.name === 'l') {
         await redrawTerminal()
@@ -709,6 +854,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
     appendTranscript('user', text)
     busy = true
+    refreshChrome()
     try {
       const res = await dispatchCliInput(
         opts.client,
@@ -726,8 +872,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       } else if (res.output) {
         appendTranscript('assistant', res.output)
       }
-      refreshChrome()
       if (res.shouldExit) {
+        process.stdout.off('resize', onStdoutResize)
+        if (resizeTimer) clearTimeout(resizeTimer)
         attached?.detach()
         renderer.destroy()
         resolveExit?.()
@@ -736,6 +883,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       appendTranscript('error', (err as Error).message)
     } finally {
       busy = false
+      refreshChrome()
     }
   })
 
