@@ -1,9 +1,13 @@
 import {
   BoxRenderable,
   createCliRenderer,
+  DiffRenderable,
   InputRenderable,
   InputRenderableEvents,
+  MarkdownRenderable,
+  Renderable,
   ScrollBoxRenderable,
+  SyntaxStyle,
   TextRenderable,
 } from '@opentui/core'
 import {
@@ -27,6 +31,12 @@ import {
   renderTooSmallScreen,
   renderWelcomeEmptyState,
 } from './tui/layout'
+import {
+  createDiffRenderable,
+  createMarkdownSyntaxStyle,
+  createStreamingMarkdownRenderable,
+  isUnifiedDiff,
+} from './tui/markdown-diff'
 import { ModelPickerController } from './tui/model-picker-modal'
 import { QuestionModalController, QuestionSubmission } from './tui/question-modal'
 import { SessionsModalController } from './tui/sessions-modal'
@@ -154,6 +164,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       opts.onExit?.(appState.session.sessionId)
     },
   })
+
+  let activeSyntaxStyle: SyntaxStyle = createMarkdownSyntaxStyle(renderer.nativeScene, activeTheme)
 
   let termWidth = process.stdout.columns ?? renderer.terminalWidth ?? 100
   let termHeight = process.stdout.rows ?? renderer.terminalHeight ?? 30
@@ -653,6 +665,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   const applyTheme = (theme: KreeyaTheme) => {
     activeTheme = theme
+    activeSyntaxStyle = createMarkdownSyntaxStyle(renderer.nativeScene, theme)
+    for (const node of transcriptNodes) {
+      if (node instanceof MarkdownRenderable || node instanceof DiffRenderable) {
+        node.syntaxStyle = activeSyntaxStyle
+      }
+    }
     rootContainer.backgroundColor = theme.colors.bg
     topBar.backgroundColor = theme.colors.surface
     headerText.fg = theme.colors.accent
@@ -930,22 +948,45 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   process.stdout.on('resize', onStdoutResize)
 
   let entrySeq = 0
-  const transcriptNodes: TextRenderable[] = []
-  const appendTranscript = (role: 'system' | 'user' | 'assistant' | 'error', text: string) => {
+  const transcriptNodes: Renderable[] = []
+  const appendTranscript = (
+    role: 'system' | 'user' | 'assistant' | 'error',
+    text: string,
+    optsRender?: { streaming?: boolean },
+  ): Renderable => {
     if (welcomeEntry.visible) {
       welcomeEntry.visible = false
     }
     appState.transcript.push({ role, text })
+
+    if (role === 'assistant') {
+      const id = `transcript-entry-${++entrySeq}`
+      const node: Renderable =
+        !optsRender?.streaming && isUnifiedDiff(text)
+          ? createDiffRenderable(renderer, id, text, activeTheme, activeSyntaxStyle)
+          : createStreamingMarkdownRenderable({
+              renderer,
+              id,
+              content: text,
+              streaming: Boolean(optsRender?.streaming),
+              theme: activeTheme,
+              syntaxStyle: activeSyntaxStyle,
+            })
+      transcriptNodes.push(node)
+      transcriptBox.add(node)
+      transcriptBox.scrollBy(10_000)
+      renderer.requestRender()
+      return node
+    }
+
     const colorMap = {
       system: activeTheme.colors.accent,
       user: activeTheme.colors.userPrompt,
-      assistant: activeTheme.colors.assistantText,
       error: activeTheme.colors.danger,
     } as const
     const prefixMap = {
       system: '● ',
       user: '❯ ',
-      assistant: '',
       error: '✗ ',
     } as const
     const item = new TextRenderable(renderer, {
@@ -1082,7 +1123,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   let streamingTurn: number | null = null
   let streamingBuffer = ''
-  let streamingNode: TextRenderable | null = null
+  let streamingNode: MarkdownRenderable | null = null
   let thinkingTurn: number | null = null
   let thinkingBuffer = ''
   let thinkingNode: TextRenderable | null = null
@@ -1118,10 +1159,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       if (streamingTurn !== ev.turn || !streamingNode) {
         streamingTurn = ev.turn
         streamingBuffer = ev.text
-        streamingNode = appendTranscript('assistant', streamingBuffer)
+        streamingNode = appendTranscript('assistant', streamingBuffer, {
+          streaming: true,
+        }) as MarkdownRenderable
       } else {
         streamingBuffer += ev.text
-        streamingNode.content = `${streamingBuffer}\n`
+        streamingNode.content = streamingBuffer
         transcriptBox.scrollBy(10_000)
         renderer.requestRender()
       }
@@ -1739,6 +1782,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         if (!streamingNode) {
           appendTranscript('assistant', res.output)
         }
+      }
+      if (streamingNode) {
+        // Finalize streaming Markdown block so trailing syntax/fences/tables flush cleanly
+        streamingNode.streaming = false
+        streamingNode.content = streamingBuffer
+        renderer.requestRender()
       }
       streamingTurn = null
       streamingBuffer = ''
