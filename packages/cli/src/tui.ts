@@ -238,7 +238,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   const suggestBox = new BoxRenderable(renderer, {
     id: 'kreeya-suggest-box',
     width: '100%',
-    maxHeight: 8,
+    flexShrink: 0,
+    maxHeight: 16,
     border: true,
     borderStyle: 'single',
     borderColor: activeTheme.colors.border,
@@ -657,14 +658,24 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     renderer.requestRender()
   }
 
+  const getSuggestMaxVisible = () => Math.max(6, Math.min(12, Math.floor(termHeight * 0.4) - 2))
+
+  const renderSuggestPopup = () => {
+    const maxVisible = getSuggestMaxVisible()
+    const popup = autoSuggest.formatPopup(maxVisible)
+    const lineCount = popup ? popup.split('\n').length : 0
+    suggestBox.height = Math.max(3, Math.min(16, lineCount + 2))
+    suggestText.content = popup
+    suggestBox.visible = autoSuggest.isOpen && !settingsModalBox.visible
+    renderer.requestRender()
+  }
+
   const refreshSuggestions = () => {
     autoSuggest.update(promptInput.value, {
       pendingSkills: appState.pendingSkills,
       history: initialHistory,
     })
-    suggestBox.visible = autoSuggest.isOpen && !settingsModalBox.visible
-    suggestText.content = autoSuggest.formatPopup()
-    renderer.requestRender()
+    renderSuggestPopup()
   }
 
   const applyTheme = (theme: KreeyaTheme) => {
@@ -1708,12 +1719,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         }
         if (key.name === 'up') {
           autoSuggest.moveSelection(-1)
-          suggestText.content = autoSuggest.formatPopup()
+          renderSuggestPopup()
           return
         }
         if (key.name === 'down') {
           autoSuggest.moveSelection(1)
-          suggestText.content = autoSuggest.formatPopup()
+          renderSuggestPopup()
           return
         }
         if (key.name === 'escape') {

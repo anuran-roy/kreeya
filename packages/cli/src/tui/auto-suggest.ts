@@ -102,9 +102,9 @@ export class AutoSuggestEngine {
     const models = ctx.models ?? BUILTIN_MODEL_CATALOG.map((m) => m.id)
 
     if (input.startsWith('/')) {
-      this.items = this.computeSlashSuggestions(input, themes, models, ctx.pendingSkills).slice(0, 6)
+      this.items = this.computeSlashSuggestions(input, themes, models, ctx.pendingSkills)
     } else if (input.length >= 2) {
-      this.items = this.computeHistorySuggestions(input, ctx.history).slice(0, 4)
+      this.items = this.computeHistorySuggestions(input, ctx.history).slice(0, 8)
     } else {
       this.items = []
     }
@@ -237,13 +237,23 @@ export class AutoSuggestEngine {
     return out
   }
 
-  formatPopup(): string {
+  formatPopup(maxVisible = 10): string {
     if (!this.isOpen) return ''
-    return this.items
-      .map((item, idx) => {
-        const marker = idx === this.selectedIdx ? '▸' : ' '
-        return `${marker} ${item.label.padEnd(24)} ${item.description}`
-      })
-      .join('\n')
+    const total = this.items.length
+    const limit = Math.max(1, maxVisible)
+    let start = 0
+    if (total > limit) {
+      start = Math.max(0, Math.min(this.selectedIdx - Math.floor(limit / 2), total - limit))
+    }
+    const end = Math.min(total, start + limit)
+    const lines = this.items.slice(start, end).map((item, offset) => {
+      const idx = start + offset
+      const marker = idx === this.selectedIdx ? '▸' : ' '
+      return `${marker} ${item.label.padEnd(24)} ${item.description}`
+    })
+    if (total > limit) {
+      lines.push(`  … ${start + 1}–${end} of ${total}  (↑↓ scroll · Tab accept · Esc dismiss)`)
+    }
+    return lines.join('\n')
   }
 }
