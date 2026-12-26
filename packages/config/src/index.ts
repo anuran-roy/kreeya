@@ -1,2 +1,2 @@
-export * from './merge.js'
-export * from './loader.js'
+export * from './merge'
+export * from './loader'

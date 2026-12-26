@@ -1,4 +1,4 @@
-import { TokenUsageSummary } from '../tui.js'
+import { TokenUsageSummary } from '../tui'
 
 export const MIN_TERMINAL_WIDTH = 60
 export const MIN_TERMINAL_HEIGHT = 14

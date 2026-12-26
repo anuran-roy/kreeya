@@ -1,9 +1,9 @@
 #!/usr/bin/env bun
 import path from 'node:path'
 import { KreeyaDaemon } from '@kreeya/daemon'
-import { dispatchCliInput } from './commands.js'
-import { KreeyaIpcClient } from './ipc-client.js'
-import { launchKreeyaTui } from './tui.js'
+import { dispatchCliInput } from './commands'
+import { KreeyaIpcClient } from './ipc-client'
+import { launchKreeyaTui } from './tui'
 
 export interface CliArgs {
   repoRoot: string

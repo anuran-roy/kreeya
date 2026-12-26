@@ -1,4 +1,4 @@
-import { ModelSpec } from './service.js'
+import { ModelSpec } from './service'
 
 export type SupportedProviderId =
   | 'openrouter'

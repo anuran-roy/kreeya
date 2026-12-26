@@ -8,8 +8,8 @@ import {
   SessionState,
   UiPreferences,
 } from '@kreeya/protocol'
-import { padEndToWidth, truncateToWidth } from './layout.js'
-import { BUILTIN_THEMES } from './theme.js'
+import { padEndToWidth, truncateToWidth } from './layout'
+import { BUILTIN_THEMES } from './theme'
 
 export type SettingsTab = 'appearance' | 'models' | 'security' | 'skills' | 'session'
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { KreeyaDaemon } from './daemon.js'
+import { KreeyaDaemon } from './daemon'
 
 async function main() {
   const daemon = new KreeyaDaemon({

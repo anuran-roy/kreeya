@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { Context, Service } from 'cordis'
 import { KreeyaConfig, KreeyaConfigSchema } from '@kreeya/protocol'
-import { classifyConfigDiff, ConfigDiffSignal, mergeMonotonic } from './merge.js'
+import { classifyConfigDiff, ConfigDiffSignal, mergeMonotonic } from './merge'
 
 declare module 'cordis' {
   interface Context {

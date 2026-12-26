@@ -1,1 +1,1 @@
-export * from './exec-policy.js'
+export * from './exec-policy'

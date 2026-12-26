@@ -4,7 +4,7 @@ import path from 'node:path'
 import { Context } from 'cordis'
 import { afterEach, describe, expect, it } from 'vitest'
 import { SessionState } from '@kreeya/protocol'
-import { rehydrateAllSessions, SessionStore } from './store.js'
+import { rehydrateAllSessions, SessionStore } from './store'
 
 describe('SessionStore', () => {
   const tmpDirs: string[] = []

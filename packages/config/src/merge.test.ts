@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { KreeyaConfigSchema } from '@kreeya/protocol'
-import { classifyConfigDiff, mergeMonotonic, stripUntrustedRepoFields } from './merge.js'
+import { classifyConfigDiff, mergeMonotonic, stripUntrustedRepoFields } from './merge'
 
 describe('mergeMonotonic & classifyConfigDiff', () => {
   const base = KreeyaConfigSchema.parse({

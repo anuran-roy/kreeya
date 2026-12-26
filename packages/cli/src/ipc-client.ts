@@ -11,7 +11,7 @@ import {
   SessionState,
   SessionTurnResponse,
 } from '@kreeya/protocol'
-import { HistoryEntry } from './tui/history-navigator.js'
+import { HistoryEntry } from './tui/history-navigator'
 
 export class KreeyaIpcClient {
   readonly socketPath: string

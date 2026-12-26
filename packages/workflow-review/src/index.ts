@@ -1,1 +1,1 @@
-export * from './review-cycle.js'
+export * from './review-cycle'

@@ -1,5 +1,5 @@
 import { ApprovedSkillPin, PendingSkillSummary, SessionState } from '@kreeya/protocol'
-import { KreeyaIpcClient } from './ipc-client.js'
+import { KreeyaIpcClient } from './ipc-client'
 
 export interface CommandExecutionResult {
   output: string

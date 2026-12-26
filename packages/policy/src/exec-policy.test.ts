@@ -5,7 +5,7 @@ import { Context } from 'cordis'
 import { afterEach, describe, expect, it } from 'vitest'
 import { startClassifierDaemon } from '@kreeya/classifier-daemon'
 import { KreeyaConfigSchema } from '@kreeya/protocol'
-import { ExecPolicyService } from './exec-policy.js'
+import { ExecPolicyService } from './exec-policy'
 
 describe('ExecPolicyService + classifier-daemon', () => {
   const cleanups: Array<() => Promise<void>> = []

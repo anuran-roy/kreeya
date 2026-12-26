@@ -1,2 +1,2 @@
-export * from './scorer.js'
-export * from './server.js'
+export * from './scorer'
+export * from './server'
