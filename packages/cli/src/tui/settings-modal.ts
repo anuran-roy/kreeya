@@ -1,5 +1,4 @@
 import { classifyConfigDiff, mergeMonotonic } from '@kreeya/config'
-import { BUILTIN_MODEL_CATALOG, SUPPORTED_PROVIDERS, SupportedProviderId } from '@kreeya/llm'
 import {
   ApprovedSkillPin,
   KreeyaConfig,
@@ -106,75 +105,14 @@ export interface SettingsModalViewData {
 export class SettingsModalController {
   activeTab: SettingsTab = 'appearance'
   scope: 'global' | 'repo' = 'global'
-  modelConfigScope: 'nearest' | 'repo' | 'global' = 'nearest'
   selectedIndex = 0
   readonly availableThemes = Object.keys(BUILTIN_THEMES)
-  readonly availableProviders: SupportedProviderId[] = SUPPORTED_PROVIDERS.map((p) => p.id)
-  selectedProvider: SupportedProviderId = 'openrouter'
-  private readonly modelsByProvider = new Map<SupportedProviderId, string[]>()
-  selectedModelIndex = 0
   previewTheme: string
   readonly originalTheme: string
 
-  constructor(currentTheme: string, currentModel?: string) {
+  constructor(currentTheme: string) {
     this.originalTheme = currentTheme
     this.previewTheme = currentTheme
-
-    for (const p of SUPPORTED_PROVIDERS) {
-      this.modelsByProvider.set(
-        p.id,
-        BUILTIN_MODEL_CATALOG.filter((m) => m.provider === p.id).map((m) => m.id),
-      )
-    }
-
-    if (currentModel) {
-      const matched = this.availableProviders.find((p) => currentModel.startsWith(`${p}/`))
-      if (matched) {
-        this.selectedProvider = matched
-        const list = this.getModelsForSelectedProvider()
-        const idx = list.indexOf(currentModel)
-        if (idx >= 0) this.selectedModelIndex = idx
-      }
-    }
-  }
-
-  getModelsForSelectedProvider(): string[] {
-    return this.modelsByProvider.get(this.selectedProvider) ?? []
-  }
-
-  getSelectedModel(): string {
-    const list = this.getModelsForSelectedProvider()
-    return list[this.selectedModelIndex] ?? list[0] ?? 'default'
-  }
-
-  setProviderModels(provider: SupportedProviderId, modelIds: string[]) {
-    if (modelIds.length === 0) return
-    this.modelsByProvider.set(provider, modelIds)
-    if (provider === this.selectedProvider && this.selectedModelIndex >= modelIds.length) {
-      this.selectedModelIndex = 0
-    }
-  }
-
-  cycleProvider(direction: 1 | -1): SupportedProviderId {
-    const idx = this.availableProviders.indexOf(this.selectedProvider)
-    const next = (idx + direction + this.availableProviders.length) % this.availableProviders.length
-    this.selectedProvider = this.availableProviders[next]
-    this.selectedModelIndex = 0
-    return this.selectedProvider
-  }
-
-  cycleModel(direction: 1 | -1): string {
-    const list = this.getModelsForSelectedProvider()
-    if (list.length === 0) return 'default'
-    this.selectedModelIndex = (this.selectedModelIndex + direction + list.length) % list.length
-    return list[this.selectedModelIndex]
-  }
-
-  cycleModelConfigScope(direction: 1 | -1): 'nearest' | 'repo' | 'global' {
-    const scopes: Array<'nearest' | 'repo' | 'global'> = ['nearest', 'repo', 'global']
-    const idx = scopes.indexOf(this.modelConfigScope)
-    this.modelConfigScope = scopes[(idx + direction + scopes.length) % scopes.length]
-    return this.modelConfigScope
   }
 
   selectTab(tab: SettingsTab) {
@@ -245,40 +183,13 @@ export class SettingsModalController {
             hint: 'Space/Enter toggle',
           },
         ]
-      case 'models': {
-        const providerMeta = SUPPORTED_PROVIDERS.find((p) => p.id === this.selectedProvider)
-        const models = this.getModelsForSelectedProvider()
-        const pickedModel = this.getSelectedModel()
+      case 'models':
         return [
           {
             id: 'openModelPicker',
-            label: 'Search & Select Model…',
+            label: 'Model',
             value: `▸ ${data.model}`,
-            hint: 'Enter to open searchable model dialog',
-          },
-          {
-            id: 'provider',
-            label: 'Provider',
-            value: `▾ ${providerMeta?.label ?? this.selectedProvider}`,
-            hint: '←/→ switch',
-          },
-          {
-            id: 'modelPicker',
-            label: `Quick Model (${this.selectedModelIndex + 1}/${Math.max(1, models.length)})`,
-            value: `▾ ${pickedModel}`,
-            hint: '←/→ pick · Enter save',
-          },
-          {
-            id: 'loadModels',
-            label: 'Load Live Models',
-            value: `[Fetch from ${providerMeta?.label ?? this.selectedProvider}]`,
-            hint: 'Enter to refresh catalog',
-          },
-          {
-            id: 'modelConfigScope',
-            label: 'Write Target',
-            value: `▾ ${this.modelConfigScope} config.json`,
-            hint: '←/→ cycle (nearest / repo / global)',
+            hint: 'Enter to open /models picker',
           },
           {
             id: 'thinkingLevel',
@@ -287,7 +198,6 @@ export class SettingsModalController {
             hint: '←/→ or Enter cycle',
           },
         ]
-      }
       case 'security':
         return [
           {
