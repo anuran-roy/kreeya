@@ -19,6 +19,7 @@ import {
   DaemonPushEvent,
   IpcRequestSchema,
   IpcResponse,
+  SavedSessionSummary,
   SessionStateSchema,
 } from '@kreeya/protocol'
 import { NonoCliSandbox } from '@kreeya/sandbox-nono'
@@ -324,7 +325,95 @@ export class KreeyaDaemon {
     return session
   }
 
-  async resumeSession(sessionId: string): Promise<{
+  private async findNearestSessionsDir(repoRoot?: string): Promise<string> {
+    if (repoRoot) {
+      let cur = path.resolve(repoRoot)
+      while (true) {
+        const candidate = path.join(cur, '.kreeya', 'sessions')
+        const exists = await fs
+          .stat(candidate)
+          .then((s) => s.isDirectory())
+          .catch(() => false)
+        if (exists) return candidate
+        const parent = path.dirname(cur)
+        if (parent === cur) break
+        cur = parent
+      }
+    }
+    return path.join(this.kreeyaHome, 'sessions')
+  }
+
+  async listSavedSessions(opts: { repoRoot?: string; limit?: number } = {}): Promise<{
+    sessionsDir: string
+    sessions: SavedSessionSummary[]
+  }> {
+    const limit = opts.limit ?? 50
+    const primaryDir = await this.findNearestSessionsDir(opts.repoRoot)
+    const defaultDir = path.join(this.kreeyaHome, 'sessions')
+    const dirsToScan = primaryDir === defaultDir ? [primaryDir] : [primaryDir, defaultDir]
+
+    const byId = new Map<string, SavedSessionSummary>()
+
+    for (const dir of dirsToScan) {
+      const persisted = await rehydrateAllSessions(dir)
+      for (const { state, events } of persisted) {
+        if (state.mode !== 'root') continue
+        if (byId.has(state.sessionId)) continue
+        let lastPrompt = ''
+        for (let i = events.length - 1; i >= 0; i--) {
+          const ev = events[i]
+          if (ev.type === 'user_message' && ev.text.trim()) {
+            lastPrompt = ev.text.trim()
+            break
+          }
+        }
+        byId.set(state.sessionId, {
+          sessionId: state.sessionId,
+          repoRoot: state.repoRoot,
+          status: state.status,
+          turnCount: state.turnCount,
+          updatedAt: state.updatedAt,
+          lastPrompt,
+          activeInDaemon: this.sessions.has(state.sessionId),
+        })
+      }
+    }
+
+    // Ensure any active in-memory root sessions are always represented with live state
+    for (const active of this.sessions.values()) {
+      const st = active.getState()
+      if (st.mode !== 'root') continue
+      const existing = byId.get(st.sessionId)
+      let lastPrompt = existing?.lastPrompt ?? ''
+      if (!lastPrompt) {
+        const events = await active.store.readEvents().catch(() => [])
+        for (let i = events.length - 1; i >= 0; i--) {
+          const ev = events[i]
+          if (ev.type === 'user_message' && ev.text.trim()) {
+            lastPrompt = ev.text.trim()
+            break
+          }
+        }
+      }
+      byId.set(st.sessionId, {
+        sessionId: st.sessionId,
+        repoRoot: st.repoRoot,
+        status: st.status,
+        turnCount: st.turnCount,
+        updatedAt: st.updatedAt,
+        lastPrompt,
+        activeInDaemon: true,
+      })
+    }
+
+    const sorted = [...byId.values()]
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+      .slice(0, limit)
+
+    return { sessionsDir: primaryDir, sessions: sorted }
+  }
+
+  async resumeSession(sessionId: string, repoRoot?: string): Promise<{
     session: ManagedSession
     transcript: Array<{ role: 'user' | 'assistant'; text: string }>
     tamperedSkills: string[]
@@ -332,9 +421,23 @@ export class KreeyaDaemon {
     let session = this.sessions.get(sessionId)
 
     if (!session) {
-      const sessionDir = path.join(this.kreeyaHome, 'sessions', sessionId)
-      const statePath = path.join(sessionDir, 'session.json')
-      const raw = await fs.readFile(statePath, 'utf8').catch(() => null)
+      const nearestDir = await this.findNearestSessionsDir(repoRoot)
+      const defaultDir = path.join(this.kreeyaHome, 'sessions')
+      const candidateHomes =
+        nearestDir === defaultDir
+          ? [this.kreeyaHome]
+          : [path.dirname(nearestDir), this.kreeyaHome]
+
+      let raw: string | null = null
+      let matchedHome = this.kreeyaHome
+      for (const home of candidateHomes) {
+        const statePath = path.join(home, 'sessions', sessionId, 'session.json')
+        raw = await fs.readFile(statePath, 'utf8').catch(() => null)
+        if (raw) {
+          matchedHome = home
+          break
+        }
+      }
       if (!raw) {
         throw new Error(`Cannot resume session "${sessionId}": no session.json found`)
       }
@@ -346,7 +449,7 @@ export class KreeyaDaemon {
 
       session = await ManagedSession.create({
         rootCtx: this.rootCtx,
-        kreeyaHome: this.kreeyaHome,
+        kreeyaHome: matchedHome,
         repoRoot: persistedState.repoRoot,
         sessionId: persistedState.sessionId,
         initialSnapshot: this.config.getSnapshot(),
@@ -407,12 +510,29 @@ export class KreeyaDaemon {
       }
     })
 
-    registry.register('sessions', async () => ({
-      kind: 'control',
-      output: [...this.sessions.values()]
-        .map((s) => `${s.sessionId} (${s.getState().status}, turns=${s.getState().turnCount})`)
-        .join('\n'),
-    }))
+    registry.register('sessions', async () => {
+      const { sessions } = await this.listSavedSessions({
+        repoRoot: session.workspace.paths.repoRoot,
+      })
+      return {
+        kind: 'control',
+        openModal: 'sessions',
+        output:
+          sessions.length > 0
+            ? sessions
+                .map((s) => `${s.sessionId} (${s.status}, turns=${s.turnCount})`)
+                .join('\n')
+            : 'No saved sessions found.',
+      }
+    })
+
+    registry.register('new', async () => {
+      const created = await this.createSession(session.workspace.paths.repoRoot)
+      return {
+        kind: 'control',
+        output: `Started new session ${created.sessionId}.`,
+      }
+    })
 
     registry.register('resume', async (args) => {
       if (!args) {
@@ -613,6 +733,14 @@ export class KreeyaDaemon {
             data: [...this.sessions.values()].map((s) => s.getState()),
           }
 
+        case 'list_saved_sessions': {
+          const result = await this.listSavedSessions({
+            repoRoot: req.repoRoot,
+            limit: req.limit,
+          })
+          return { ok: true, data: result }
+        }
+
         case 'get_session': {
           const s = this.sessions.get(req.sessionId)
           if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
@@ -620,7 +748,7 @@ export class KreeyaDaemon {
         }
 
         case 'resume_session': {
-          const resumed = await this.resumeSession(req.sessionId)
+          const resumed = await this.resumeSession(req.sessionId, req.repoRoot)
           return {
             ok: true,
             data: {

@@ -8,6 +8,7 @@ import {
   IpcResponseSchema,
   PendingSkillSummary,
   ReviewCycleIpcResult,
+  SavedSessionSummary,
   SessionState,
   SessionTurnResponse,
 } from '@kreeya/protocol'
@@ -85,16 +86,30 @@ export class KreeyaIpcClient {
     return this.request<SessionState[]>({ op: 'list_sessions' })
   }
 
+  listSavedSessions(opts: { repoRoot?: string; limit?: number } = {}): Promise<{
+    sessionsDir: string
+    sessions: SavedSessionSummary[]
+  }> {
+    return this.request({
+      op: 'list_saved_sessions',
+      repoRoot: opts.repoRoot,
+      limit: opts.limit ?? 50,
+    })
+  }
+
   getSession(sessionId: string): Promise<SessionState> {
     return this.request<SessionState>({ op: 'get_session', sessionId })
   }
 
-  resumeSession(sessionId: string): Promise<{
+  resumeSession(
+    sessionId: string,
+    repoRoot?: string,
+  ): Promise<{
     state: SessionState
     transcript: Array<{ role: 'user' | 'assistant'; text: string }>
     tamperedSkills: string[]
   }> {
-    return this.request({ op: 'resume_session', sessionId })
+    return this.request({ op: 'resume_session', sessionId, repoRoot })
   }
 
   sendPrompt(sessionId: string, prompt: string): Promise<SessionTurnResponse> {
