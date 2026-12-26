@@ -31,15 +31,18 @@ export class KreeyaIpcClient {
       const done = (err: Error | null, data?: T) => {
         if (settled) return
         settled = true
-        clearTimeout(timer)
+        if (timer) clearTimeout(timer)
         socket.destroy()
         if (err) reject(err)
         else resolve(data as T)
       }
 
-      const timer = setTimeout(() => {
-        done(new Error(`IPC request "${payload.op}" timed out after ${timeoutMs}ms`))
-      }, timeoutMs)
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              done(new Error(`IPC request "${payload.op}" timed out after ${timeoutMs}ms`))
+            }, timeoutMs)
+          : null
 
       socket.on('connect', () => {
         socket.write(`${JSON.stringify(payload)}\n`)
@@ -112,8 +115,8 @@ export class KreeyaIpcClient {
     return this.request({ op: 'resume_session', sessionId, repoRoot })
   }
 
-  sendPrompt(sessionId: string, prompt: string): Promise<SessionTurnResponse> {
-    return this.request<SessionTurnResponse>({ op: 'send_prompt', sessionId, prompt })
+  sendPrompt(sessionId: string, prompt: string, timeoutMs = 0): Promise<SessionTurnResponse> {
+    return this.request<SessionTurnResponse>({ op: 'send_prompt', sessionId, prompt }, timeoutMs)
   }
 
   runShell(
@@ -121,8 +124,12 @@ export class KreeyaIpcClient {
     command: string,
     intentSummary = 'user shell command',
     approvedByUser = false,
+    timeoutMs = 0,
   ): Promise<unknown> {
-    return this.request({ op: 'run_shell', sessionId, command, intentSummary, approvedByUser })
+    return this.request(
+      { op: 'run_shell', sessionId, command, intentSummary, approvedByUser },
+      timeoutMs,
+    )
   }
 
   listSkills(
@@ -145,25 +152,31 @@ export class KreeyaIpcClient {
     })
   }
 
-  runCycle(params: {
-    sessionId: string
-    task: string
-    verifyCommand: string
-    acceptanceCriteria?: string[]
-    maxRounds?: number
-    coderModel?: string
-    reviewerModel?: string
-  }): Promise<ReviewCycleIpcResult> {
-    return this.request<ReviewCycleIpcResult>({
-      op: 'run_cycle',
-      sessionId: params.sessionId,
-      task: params.task,
-      verifyCommand: params.verifyCommand,
-      acceptanceCriteria: params.acceptanceCriteria ?? [],
-      maxRounds: params.maxRounds,
-      coderModel: params.coderModel,
-      reviewerModel: params.reviewerModel,
-    })
+  runCycle(
+    params: {
+      sessionId: string
+      task: string
+      verifyCommand: string
+      acceptanceCriteria?: string[]
+      maxRounds?: number
+      coderModel?: string
+      reviewerModel?: string
+    },
+    timeoutMs = 0,
+  ): Promise<ReviewCycleIpcResult> {
+    return this.request<ReviewCycleIpcResult>(
+      {
+        op: 'run_cycle',
+        sessionId: params.sessionId,
+        task: params.task,
+        verifyCommand: params.verifyCommand,
+        acceptanceCriteria: params.acceptanceCriteria ?? [],
+        maxRounds: params.maxRounds,
+        coderModel: params.coderModel,
+        reviewerModel: params.reviewerModel,
+      },
+      timeoutMs,
+    )
   }
 
   reloadConfig(): Promise<unknown> {
