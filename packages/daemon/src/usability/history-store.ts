@@ -19,12 +19,12 @@ export interface StoredHistoryEntry {
 
 export function isSensitivePrompt(prompt: string): boolean {
   const trimmed = prompt.trim()
-  return trimmed.startsWith('/login ') || /sk-[a-zA-Z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}/.test(trimmed)
+  return trimmed.startsWith('/login ') || /sk-[a-zA-Z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}/.test(trimmed)
 }
 
 export class HistoryStoreService extends Service {
   private readonly historyPath: string
-  private lastPrompt: string | null = null
+  private readonly lastPromptBySession = new Map<string, string>()
 
   constructor(ctx: Context, kreeyaHome: string) {
     super(ctx, 'historyStore')
@@ -34,8 +34,8 @@ export class HistoryStoreService extends Service {
   async append(entry: Omit<StoredHistoryEntry, 'id' | 'ts'>): Promise<StoredHistoryEntry | null> {
     const prompt = entry.prompt.trim()
     if (!prompt || isSensitivePrompt(prompt)) return null
-    if (this.lastPrompt === prompt) return null
-    this.lastPrompt = prompt
+    if (this.lastPromptBySession.get(entry.sessionId) === prompt) return null
+    this.lastPromptBySession.set(entry.sessionId, prompt)
 
     const full: StoredHistoryEntry = {
       id: `hist_${crypto.randomUUID().slice(0, 8)}`,

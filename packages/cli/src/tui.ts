@@ -214,10 +214,10 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   const appendTranscript = (role: 'system' | 'user' | 'assistant' | 'error', text: string) => {
     appState.transcript.push({ role, text })
     const colorMap = {
-      system: '#81a1c1',
-      user: '#a3be8c',
-      assistant: '#eceff4',
-      error: '#bf616a',
+      system: activeTheme.colors.accent,
+      user: activeTheme.colors.userPrompt,
+      assistant: activeTheme.colors.assistantText,
+      error: activeTheme.colors.danger,
     } as const
     const prefixMap = {
       system: '[system] ',
@@ -286,13 +286,15 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     const text = (submitted ?? promptInput.value).trim()
     if (!text || busy) return
     promptInput.value = ''
-    historyNav.push({
-      id: `local_${Date.now()}`,
-      prompt: text,
-      sessionId: appState.session.sessionId,
-      repoRoot: appState.session.repoRoot,
-      ts: new Date().toISOString(),
-    })
+    if (!text.startsWith('/login ') && !/sk-[a-zA-Z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}/.test(text)) {
+      historyNav.push({
+        id: `local_${Date.now()}`,
+        prompt: text,
+        sessionId: appState.session.sessionId,
+        repoRoot: appState.session.repoRoot,
+        ts: new Date().toISOString(),
+      })
+    }
     appendTranscript('user', text)
     busy = true
     try {

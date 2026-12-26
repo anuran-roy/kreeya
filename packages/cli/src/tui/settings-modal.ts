@@ -1,5 +1,5 @@
 import { classifyConfigDiff, mergeMonotonic } from '@kreeya/config'
-import { KreeyaConfig } from '@kreeya/protocol'
+import { KreeyaConfig, KreeyaConfigSchema } from '@kreeya/protocol'
 import { BUILTIN_THEMES } from './theme.js'
 
 export type SettingsTab =
@@ -24,6 +24,22 @@ export interface PatchPreview {
   warningMessage?: string
 }
 
+function deepMergePlain(
+  base: Record<string, unknown>,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...base }
+  for (const [k, v] of Object.entries(patch)) {
+    const prev = out[k]
+    if (v && typeof v === 'object' && !Array.isArray(v) && prev && typeof prev === 'object' && !Array.isArray(prev)) {
+      out[k] = deepMergePlain(prev as Record<string, unknown>, v as Record<string, unknown>)
+    } else {
+      out[k] = v
+    }
+  }
+  return out
+}
+
 export function previewSettingsPatch(
   currentConfig: KreeyaConfig,
   scope: 'global' | 'repo',
@@ -31,7 +47,12 @@ export function previewSettingsPatch(
   isTrustedRepo: boolean,
 ): PatchPreview {
   try {
-    const merged = mergeMonotonic(currentConfig, patch, scope === 'global' ? true : isTrustedRepo)
+    const merged =
+      scope === 'global'
+        ? KreeyaConfigSchema.parse(
+            deepMergePlain(currentConfig as unknown as Record<string, unknown>, patch),
+          )
+        : mergeMonotonic(currentConfig, patch, isTrustedRepo)
     const diff = classifyConfigDiff(currentConfig, merged)
     let warningMessage: string | undefined
     if (diff.level === 'critical') {
