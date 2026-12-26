@@ -54,6 +54,12 @@ export const IpcRequestSchema = z.discriminatedUnion('op', [
     reviewerModel: z.string().optional(),
   }),
   z.object({ op: z.literal('reload_config') }),
+  z.object({ op: z.literal('auth_status') }),
+  z.object({
+    op: z.literal('auth_set'),
+    provider: z.string().min(1),
+    token: z.string().min(1),
+  }),
   z.object({
     op: z.literal('list_models'),
     provider: z

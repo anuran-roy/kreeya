@@ -146,17 +146,25 @@ export class ModelPickerController {
 
   renderBody(params: {
     activeModel: string
+    configuredProviders?: readonly string[]
     innerWidth?: number
     maxVisibleRows?: number
   }): string {
     const width = Math.max(44, params.innerWidth ?? 70)
     const maxRows = Math.max(4, params.maxVisibleRows ?? 10)
     const rule = '─'.repeat(Math.min(width, 96))
+    const configuredSet = new Set(params.configuredProviders ?? [])
 
     const pills = truncateToWidth(
-      PROVIDER_FILTERS.map((f) =>
-        f.id === this.providerFilter ? `[${f.label}]` : ` ${f.label} `,
-      ).join(' '),
+      PROVIDER_FILTERS.map((f) => {
+        const keyDot =
+          f.id !== 'all' && params.configuredProviders
+            ? configuredSet.has(f.id)
+              ? ' ✓'
+              : ' ○'
+            : ''
+        return f.id === this.providerFilter ? `[${f.label}${keyDot}]` : ` ${f.label}${keyDot} `
+      }).join(' '),
       width,
     )
 

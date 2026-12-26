@@ -589,6 +589,17 @@ export class KreeyaDaemon {
           return { ok: true, data: res }
         }
 
+        case 'auth_status': {
+          const configured = await this.authStore.listConfiguredProviders()
+          return { ok: true, data: { configuredProviders: configured } }
+        }
+
+        case 'auth_set': {
+          await this.authStore.setSecret(req.provider, req.token.trim())
+          const configured = await this.authStore.listConfiguredProviders()
+          return { ok: true, data: { provider: req.provider, configuredProviders: configured } }
+        }
+
         case 'list_models': {
           const providers: SupportedProviderId[] = req.provider
             ? [req.provider]

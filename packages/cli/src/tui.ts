@@ -15,6 +15,7 @@ import {
 } from '@kreeya/protocol'
 import { dispatchCliInput } from './commands'
 import { KreeyaIpcClient } from './ipc-client'
+import { ApiKeyModalController } from './tui/api-key-modal'
 import { AutoSuggestEngine } from './tui/auto-suggest'
 import { HistoryEntry, PromptHistoryNavigator } from './tui/history-navigator'
 import {
@@ -149,6 +150,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let termHeight = process.stdout.rows ?? renderer.terminalHeight ?? 30
   let busy = false
   let pendingApproval: ApprovalModalData | null = null
+  let configuredProviders: string[] = (await opts.client.authStatus().catch(() => ({ configuredProviders: [] })))
+    .configuredProviders
 
   // Clean full-width vertical layout (no permanent right sidebar clutter)
   const rootContainer = new BoxRenderable(renderer, {
@@ -315,6 +318,55 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   modelPickerBox.add(modelSearchBox)
   modelPickerBox.add(modelPickerText)
 
+  // Nested API Key Dialog (zIndex 130 — opens over Model Picker when provider has no key)
+  const apiKeyModalBox = new BoxRenderable(renderer, {
+    id: 'kreeya-apikey-modal',
+    position: 'absolute',
+    zIndex: 130,
+    top: '20%',
+    left: '14%',
+    width: '72%',
+    height: 16,
+    flexDirection: 'column',
+    border: true,
+    borderStyle: 'double',
+    borderColor: activeTheme.colors.warning,
+    backgroundColor: activeTheme.colors.surface,
+    title: 'API Key Required (host-only ~/.kreeya/auth.json)',
+    padding: 1,
+    gap: 1,
+    visible: false,
+  })
+  const apiKeyHeaderText = new TextRenderable(renderer, {
+    id: 'kreeya-apikey-header',
+    content: '',
+    fg: activeTheme.colors.text,
+  })
+  const apiKeyInputBox = new BoxRenderable(renderer, {
+    id: 'kreeya-apikey-input-box',
+    height: 3,
+    width: '100%',
+    border: true,
+    borderStyle: 'rounded',
+    borderColor: activeTheme.colors.borderFocused,
+    paddingLeft: 1,
+    paddingRight: 1,
+  })
+  const apiKeyInput = new InputRenderable(renderer, {
+    id: 'kreeya-apikey-input',
+    width: '100%',
+    placeholder: 'Paste API key and press Enter...',
+  })
+  apiKeyInputBox.add(apiKeyInput)
+  const apiKeyFooterText = new TextRenderable(renderer, {
+    id: 'kreeya-apikey-footer',
+    content: '',
+    fg: activeTheme.colors.textMuted,
+  })
+  apiKeyModalBox.add(apiKeyHeaderText)
+  apiKeyModalBox.add(apiKeyInputBox)
+  apiKeyModalBox.add(apiKeyFooterText)
+
   // Focused Approval Modal overlay (zIndex 110 — above Settings Dialog)
   const approvalModalBox = new BoxRenderable(renderer, {
     id: 'kreeya-approval-modal',
@@ -378,12 +430,14 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   rootContainer.add(footerBar)
   rootContainer.add(settingsModalBox)
   rootContainer.add(modelPickerBox)
+  rootContainer.add(apiKeyModalBox)
   rootContainer.add(approvalModalBox)
   rootContainer.add(tooSmallOverlay)
   renderer.root.add(rootContainer)
 
   let settingsCtrl: SettingsModalController | null = null
   let modelPickerCtrl: ModelPickerController | null = null
+  let apiKeyCtrl: ApiKeyModalController | null = null
   let modalStatusMsg = ''
 
   const getModalViewData = (): SettingsModalViewData => ({
@@ -432,9 +486,15 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
       modelPickerText.content = modelPickerCtrl.renderBody({
         activeModel,
+        configuredProviders,
         innerWidth,
         maxVisibleRows,
       })
+    }
+    if (apiKeyCtrl && apiKeyModalBox.visible) {
+      const innerWidth = Math.max(40, Math.floor(termWidth * 0.72) - 6)
+      apiKeyHeaderText.content = apiKeyCtrl.renderHeader(innerWidth)
+      apiKeyFooterText.content = apiKeyCtrl.renderFooter(innerWidth)
     }
     if (pendingApproval) {
       approvalModalBox.visible = true
@@ -472,6 +532,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     modelPickerBox.backgroundColor = theme.colors.surface
     modelSearchBox.borderColor = theme.colors.borderFocused
     modelPickerText.fg = theme.colors.text
+    apiKeyModalBox.borderColor = theme.colors.warning
+    apiKeyModalBox.backgroundColor = theme.colors.surface
+    apiKeyInputBox.borderColor = theme.colors.borderFocused
+    apiKeyHeaderText.fg = theme.colors.text
+    apiKeyFooterText.fg = theme.colors.textMuted
     approvalModalBox.borderColor = theme.colors.warning
     approvalModalBox.backgroundColor = theme.colors.surface
     approvalModalText.fg = theme.colors.text
@@ -546,26 +611,93 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     renderer.requestRender()
   }
 
+  const openApiKeyModal = (params: {
+    provider: ApiKeyModalController['provider']
+    pendingModelId: string
+    configScope: 'nearest' | 'repo' | 'global'
+  }) => {
+    apiKeyCtrl = new ApiKeyModalController(params)
+    apiKeyInput.value = ''
+    apiKeyModalBox.visible = true
+    modelSearchInput.blur()
+    promptInput.blur()
+    apiKeyInput.focus()
+    refreshChrome()
+    renderer.requestRender()
+  }
+
+  const closeApiKeyModal = () => {
+    apiKeyCtrl = null
+    apiKeyInput.value = ''
+    apiKeyModalBox.visible = false
+    apiKeyInput.blur()
+    if (modelPickerBox.visible) {
+      modelSearchInput.focus()
+    } else if (!settingsModalBox.visible) {
+      promptInput.focus()
+    }
+    refreshChrome()
+    renderer.requestRender()
+  }
+
+  const persistSelectedModel = async (
+    modelId: string,
+    scope: 'nearest' | 'repo' | 'global',
+  ) => {
+    const res = await opts.client.configPatch(
+      scope,
+      { preferences: { model: modelId } },
+      appState.session.repoRoot,
+    )
+    activeModel = modelId
+    if (settingsCtrl) {
+      settingsCtrl.modelConfigScope = scope
+      modalStatusMsg = `Saved "${modelId}" to ${res.writtenPath ?? `${scope} config.json`}`
+    } else {
+      appendTranscript(
+        'system',
+        `Model switched to "${modelId}" (saved to ${res.writtenPath ?? `${scope} config.json`}).`,
+      )
+    }
+  }
+
+  const submitApiKeyModal = async () => {
+    if (!apiKeyCtrl) return
+    const checked = apiKeyCtrl.validateKey(apiKeyInput.value)
+    if (!checked.ok) {
+      refreshChrome()
+      renderer.requestRender()
+      return
+    }
+    const { provider, pendingModelId, configScope } = apiKeyCtrl
+    const authRes = await opts.client.setAuth(provider, checked.token)
+    configuredProviders = authRes.configuredProviders
+    await persistSelectedModel(pendingModelId, configScope)
+    closeApiKeyModal()
+    if (modelPickerBox.visible) {
+      closeModelPickerModal()
+    }
+  }
+
   const commitModelPickerSelection = async () => {
     if (!modelPickerCtrl) return
     const entry = modelPickerCtrl.getSelectedEntry()
     if (!entry) return
     const scope = modelPickerCtrl.configScope
-    const res = await opts.client.configPatch(
-      scope,
-      { preferences: { model: entry.id } },
-      appState.session.repoRoot,
-    )
-    activeModel = entry.id
-    if (settingsCtrl) {
-      settingsCtrl.modelConfigScope = scope
-      modalStatusMsg = `Saved "${entry.id}" to ${res.writtenPath ?? `${scope} config.json`}`
-    } else {
-      appendTranscript(
-        'system',
-        `Model switched to "${entry.id}" (saved to ${res.writtenPath ?? `${scope} config.json`}).`,
-      )
+
+    // Refresh auth status from daemon; if provider key is missing, prompt explicitly
+    const status = await opts.client.authStatus().catch(() => ({ configuredProviders }))
+    configuredProviders = status.configuredProviders
+    if (!configuredProviders.includes(entry.provider)) {
+      openApiKeyModal({
+        provider: entry.provider,
+        pendingModelId: entry.id,
+        configScope: scope,
+      })
+      return
     }
+
+    await persistSelectedModel(entry.id, scope)
     closeModelPickerModal()
   }
 
@@ -749,9 +881,22 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     void commitModelPickerSelection()
   })
 
+  apiKeyInput.on(InputRenderableEvents.ENTER, () => {
+    if (!apiKeyCtrl || !apiKeyModalBox.visible) return
+    void submitApiKeyModal()
+  })
+
   renderer.keyInput.on(
     'keypress',
     async (key: { name?: string; ctrl?: boolean; shift?: boolean; sequence?: string }) => {
+      // Nested API Key Dialog (zIndex 130)
+      if (apiKeyModalBox.visible && apiKeyCtrl) {
+        if (key.name === 'escape') {
+          closeApiKeyModal()
+        }
+        return
+      }
+
       // Approval Modal takes top keyboard priority
       if (pendingApproval) {
         const lower = (key.sequence ?? key.name ?? '').toLowerCase()
@@ -908,13 +1053,17 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
             modalStatusMsg = `Saved theme "${settingsCtrl.previewTheme}"`
           } else if (selectedRow.id === 'modelPicker') {
             const picked = settingsCtrl.getSelectedModel()
-            const res = await opts.client.configPatch(
-              settingsCtrl.modelConfigScope,
-              { preferences: { model: picked } },
-              appState.session.repoRoot,
-            )
-            activeModel = picked
-            modalStatusMsg = `Saved "${picked}" to ${res.writtenPath ?? `${settingsCtrl.modelConfigScope} config.json`}`
+            const status = await opts.client.authStatus().catch(() => ({ configuredProviders }))
+            configuredProviders = status.configuredProviders
+            if (!configuredProviders.includes(settingsCtrl.selectedProvider)) {
+              openApiKeyModal({
+                provider: settingsCtrl.selectedProvider,
+                pendingModelId: picked,
+                configScope: settingsCtrl.modelConfigScope,
+              })
+              return
+            }
+            await persistSelectedModel(picked, settingsCtrl.modelConfigScope)
           } else if (selectedRow.id === 'loadModels') {
             modalStatusMsg = `Loading models for ${settingsCtrl.selectedProvider}...`
             refreshChrome()

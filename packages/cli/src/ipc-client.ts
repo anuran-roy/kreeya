@@ -155,6 +155,14 @@ export class KreeyaIpcClient {
     return this.request({ op: 'config_patch', scope, patch, repoRoot })
   }
 
+  authStatus(): Promise<{ configuredProviders: string[] }> {
+    return this.request({ op: 'auth_status' })
+  }
+
+  setAuth(provider: string, token: string): Promise<{ provider: string; configuredProviders: string[] }> {
+    return this.request({ op: 'auth_set', provider, token })
+  }
+
   listModels(
     provider?: 'openrouter' | 'openai' | 'anthropic' | 'google-studio' | 'google-vertex',
     refresh = false,
