@@ -188,7 +188,11 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
       cliThemeOverride: args.theme,
       initialTranscript,
       tamperedSkills,
-      onExit: () => {
+      onSessionChange: (newSessionId) => {
+        activeSessionId = newSessionId
+      },
+      onExit: (finalSessionId) => {
+        activeSessionId = finalSessionId
         printResumeOnce()
       },
     })

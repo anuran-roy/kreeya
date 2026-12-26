@@ -2,7 +2,13 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { formatResumeHint, KreeyaIpcClient, parseCliArgs } from '@kreeya/cli'
+import {
+  dispatchCliInput,
+  formatResumeHint,
+  KreeyaIpcClient,
+  parseCliArgs,
+  SessionsModalController,
+} from '@kreeya/cli'
 import { KreeyaDaemon } from '@kreeya/daemon'
 import { runHardenedGit } from '@kreeya/workspace'
 
@@ -91,5 +97,67 @@ describe('Session resume (--resume, /resume, and exit resume banner)', () => {
     const cmdRes = await client2.slash('resume-e2e-1', '/resume resume-e2e-1')
     expect(cmdRes.output).toContain('Resumed session resume-e2e-1')
     expect(created.sessionId).toBe('resume-e2e-1')
+  })
+
+  it('lists recent saved sessions from nearest .kreeya/sessions and supports /sessions modal & /new', async () => {
+    const repo = await initTempGitRepo()
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-sessions-home-'))
+    const turnHandler = async (ctx: { prompt: string }) => `Ack: ${ctx.prompt}`
+
+    const daemon = new KreeyaDaemon({ kreeyaHome: home, repoRoot: repo, turnHandler })
+    await daemon.start()
+    cleanups.push(async () => {
+      await daemon.stop()
+      await fs.rm(repo, { recursive: true, force: true })
+      await fs.rm(home, { recursive: true, force: true })
+    })
+
+    const client = new KreeyaIpcClient(daemon.socketPath)
+    await client.createSession(repo, 'sess-old')
+    await client.sendPrompt('sess-old', 'First project discussion')
+    await client.closeSession('sess-old')
+
+    // Small delay so updatedAt ordering is deterministic
+    await new Promise((r) => setTimeout(r, 15))
+
+    await client.createSession(repo, 'sess-recent')
+    await client.sendPrompt('sess-recent', 'Latest refactor task')
+
+    // dispatchCliInput handles /sessions and /new cleanly
+    const sessionsDispatch = await dispatchCliInput(client, 'sess-recent', '/sessions')
+    expect(sessionsDispatch.openModal).toBe('sessions')
+
+    const newDispatch = await dispatchCliInput(client, 'sess-recent', '/new')
+    expect(newDispatch.startNewSession).toBe(true)
+
+    // listSavedSessions returns newest first with lastPrompt previews
+    const listed = await client.listSavedSessions({ repoRoot: repo, limit: 20 })
+    expect(listed.sessionsDir).toBe(path.join(home, 'sessions'))
+    expect(listed.sessions.map((s) => s.sessionId)).toEqual(['sess-recent', 'sess-old'])
+    expect(listed.sessions[0].lastPrompt).toBe('Latest refactor task')
+    expect(listed.sessions[1].lastPrompt).toBe('First project discussion')
+    expect(listed.sessions[1].status).toBe('closed')
+
+    // SessionsModalController filters, navigates, and renders cleanly
+    const ctrl = new SessionsModalController({
+      sessions: listed.sessions,
+      currentSessionId: 'sess-recent',
+      sessionsDir: listed.sessionsDir,
+    })
+    const rendered = ctrl.renderContent(80, 10)
+    expect(rendered).toContain('[current]')
+    expect(rendered).toContain('sess-recent')
+    expect(rendered).toContain('sess-old')
+    expect(rendered).toContain('Ctrl+N New session')
+
+    ctrl.moveSelection(1, 10)
+    expect(ctrl.getSelectedEntry()?.sessionId).toBe('sess-old')
+
+    ctrl.setQuery('refactor')
+    expect(ctrl.getFilteredEntries().map((s) => s.sessionId)).toEqual(['sess-recent'])
+
+    // Daemon /new slash command also creates a fresh session
+    const newSlash = await client.slash('sess-recent', '/new')
+    expect(newSlash.output).toContain('Started new session ')
   })
 })

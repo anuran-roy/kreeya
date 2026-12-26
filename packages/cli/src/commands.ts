@@ -5,7 +5,8 @@ export interface CommandExecutionResult {
   output: string
   shouldExit?: boolean
   shouldRedraw?: boolean
-  openModal?: 'settings' | 'models'
+  openModal?: 'settings' | 'models' | 'sessions'
+  startNewSession?: boolean
   state?: SessionState
   pendingSkills?: PendingSkillSummary[]
   activeSkills?: ApprovedSkillPin[]
@@ -20,6 +21,9 @@ export const HELP_TEXT = [
   '  /tokens [on|off|toggle]      Toggle below-prompt token counter',
   '  /model [provider/id]         View or switch active model',
   '  /status                      Show session, config generation, and breaker status',
+  '  /sessions                    Open dialog of recent sessions to resume',
+  '  /new                         Start a brand-new session in the current repo',
+  '  /resume <session-id>         Resume a saved session by ID',
   '  /skills [refresh]            List active and pending skills (turn-boundary scan)',
   '  /approve <skill-id>          Approve a pending skill with SHA-256 pin verification',
   '  /cycle <verify> -- <task>    Run the opt-in coder/reviewer workflow cycle',
@@ -50,6 +54,14 @@ export async function dispatchCliInput(
 
   if (input === '/models' || input === '/model') {
     return { output: '', openModal: 'models' }
+  }
+
+  if (input === '/sessions') {
+    return { output: '', openModal: 'sessions' }
+  }
+
+  if (input === '/new') {
+    return { output: '', startNewSession: true }
   }
 
   if (input === '/help') {

@@ -28,6 +28,8 @@ const SLASH_COMMANDS: Array<{ cmd: string; description: string }> = [
   { cmd: '/skills', description: 'List active and pending skills (/skills refresh)' },
   { cmd: '/approve', description: 'Approve a pending skill with SHA-256 verification' },
   { cmd: '/status', description: 'Show session, config generation, breaker, and usage' },
+  { cmd: '/sessions', description: 'Open dialog of recent sessions in ~/.kreeya' },
+  { cmd: '/new', description: 'Start a new session in the current repository' },
   { cmd: '/resume', description: 'Resume a saved session (/resume <session-id>)' },
   { cmd: '/diff', description: 'Show uncommitted worktree diff' },
   { cmd: '/undo', description: 'Restore previous turn checkpoint' },

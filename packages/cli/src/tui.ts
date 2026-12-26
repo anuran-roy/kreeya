@@ -29,6 +29,7 @@ import {
 } from './tui/layout'
 import { ModelPickerController } from './tui/model-picker-modal'
 import { QuestionModalController, QuestionSubmission } from './tui/question-modal'
+import { SessionsModalController } from './tui/sessions-modal'
 import { SettingsModalController, SettingsModalViewData } from './tui/settings-modal'
 import { KreeyaTheme, resolveEffectiveTheme } from './tui/theme'
 
@@ -107,6 +108,7 @@ export interface LaunchTuiOptions {
   cliThemeOverride?: string
   initialTranscript?: Array<{ role: 'user' | 'assistant'; text: string }>
   tamperedSkills?: string[]
+  onSessionChange?: (sessionId: string) => void
   onExit?: (sessionId: string) => void
 }
 
@@ -341,6 +343,49 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   modelPickerBox.add(modelSearchBox)
   modelPickerBox.add(modelPickerText)
 
+  // Centered Searchable Sessions Dialog (zIndex 120)
+  const sessionsModalBox = new BoxRenderable(renderer, {
+    id: 'kreeya-sessions-modal',
+    position: 'absolute',
+    zIndex: 120,
+    top: '10%',
+    left: '8%',
+    width: '84%',
+    height: '78%',
+    flexDirection: 'column',
+    border: true,
+    borderStyle: 'double',
+    borderColor: activeTheme.colors.accent,
+    backgroundColor: activeTheme.colors.surface,
+    title: 'Recent Sessions (Enter resume · Ctrl+N new · Esc close)',
+    padding: 1,
+    gap: 1,
+    visible: false,
+  })
+  const sessionsSearchBox = new BoxRenderable(renderer, {
+    id: 'kreeya-sessions-search-box',
+    height: 3,
+    width: '100%',
+    border: true,
+    borderStyle: 'rounded',
+    borderColor: activeTheme.colors.borderFocused,
+    paddingLeft: 1,
+    paddingRight: 1,
+  })
+  const sessionsSearchInput = new InputRenderable(renderer, {
+    id: 'kreeya-sessions-search-input',
+    width: '100%',
+    placeholder: 'Filter sessions by ID, status, repo, or prompt...',
+  })
+  sessionsSearchBox.add(sessionsSearchInput)
+  const sessionsModalText = new TextRenderable(renderer, {
+    id: 'kreeya-sessions-modal-text',
+    content: '',
+    fg: activeTheme.colors.text,
+  })
+  sessionsModalBox.add(sessionsSearchBox)
+  sessionsModalBox.add(sessionsModalText)
+
   // Nested API Key Dialog (zIndex 130 — opens over Model Picker when provider has no key)
   const apiKeyModalBox = new BoxRenderable(renderer, {
     id: 'kreeya-apikey-modal',
@@ -505,6 +550,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   rootContainer.add(footerBar)
   rootContainer.add(settingsModalBox)
   rootContainer.add(modelPickerBox)
+  rootContainer.add(sessionsModalBox)
   rootContainer.add(apiKeyModalBox)
   rootContainer.add(approvalModalBox)
   rootContainer.add(questionModalBox)
@@ -513,6 +559,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   let settingsCtrl: SettingsModalController | null = null
   let modelPickerCtrl: ModelPickerController | null = null
+  let sessionsCtrl: SessionsModalController | null = null
   let apiKeyCtrl: ApiKeyModalController | null = null
   let questionCtrl: QuestionModalController | null = null
   let modalStatusMsg = ''
@@ -568,6 +615,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         maxVisibleRows,
       })
     }
+    if (sessionsCtrl && sessionsModalBox.visible) {
+      const innerWidth = Math.max(48, Math.floor(termWidth * 0.84) - 4)
+      const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
+      sessionsModalText.content = sessionsCtrl.renderContent(innerWidth, maxVisibleRows)
+    }
     if (apiKeyCtrl && apiKeyModalBox.visible) {
       const innerWidth = Math.max(40, Math.floor(termWidth * 0.72) - 6)
       apiKeyHeaderText.content = apiKeyCtrl.renderHeader(innerWidth)
@@ -618,6 +670,10 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     modelPickerBox.backgroundColor = theme.colors.surface
     modelSearchBox.borderColor = theme.colors.borderFocused
     modelPickerText.fg = theme.colors.text
+    sessionsModalBox.borderColor = theme.colors.accent
+    sessionsModalBox.backgroundColor = theme.colors.surface
+    sessionsSearchBox.borderColor = theme.colors.borderFocused
+    sessionsModalText.fg = theme.colors.text
     apiKeyModalBox.borderColor = theme.colors.warning
     apiKeyModalBox.backgroundColor = theme.colors.surface
     apiKeyInputBox.borderColor = theme.colors.borderFocused
@@ -874,6 +930,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   process.stdout.on('resize', onStdoutResize)
 
   let entrySeq = 0
+  const transcriptNodes: TextRenderable[] = []
   const appendTranscript = (role: 'system' | 'user' | 'assistant' | 'error', text: string) => {
     if (welcomeEntry.visible) {
       welcomeEntry.visible = false
@@ -896,10 +953,32 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       content: `${prefixMap[role]}${text}\n`,
       fg: colorMap[role],
     })
+    transcriptNodes.push(item)
     transcriptBox.add(item)
     transcriptBox.scrollBy(10_000)
     renderer.requestRender()
     return item
+  }
+
+  const clearTranscript = () => {
+    for (const node of transcriptNodes.splice(0)) {
+      transcriptBox.remove(node)
+    }
+    appState.transcript.length = 0
+    streamingTurn = null
+    streamingBuffer = ''
+    streamingNode = null
+    thinkingTurn = null
+    thinkingBuffer = ''
+    thinkingNode = null
+    welcomeEntry.content = renderWelcomeEmptyState({
+      sessionId: appState.session.sessionId,
+      model: activeModel,
+      worktreePath: appState.session.worktreePath,
+      pendingSkillsCount: appState.pendingSkills.length,
+    })
+    welcomeEntry.visible = true
+    renderer.requestRender()
   }
 
   const applyUiStateSync = (ev: Extract<DaemonPushEvent, { event: 'ui_state_sync' }>) => {
@@ -1008,89 +1087,209 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let thinkingBuffer = ''
   let thinkingNode: TextRenderable | null = null
 
-  const attached = await opts.client
-    .attach(opts.session.sessionId, (ev: DaemonPushEvent) => {
-      if (ev.event === 'ui_state_sync') {
-        applyUiStateSync(ev)
-      } else if (ev.event === 'stream_delta' && ev.kind === 'thinking') {
-        loaderPhase = 'reasoning'
-        if (activeUiPrefs.showThinking) {
-          if (thinkingTurn !== ev.turn || !thinkingNode) {
-            thinkingTurn = ev.turn
-            thinkingBuffer = ev.text
-            if (welcomeEntry.visible) welcomeEntry.visible = false
-            thinkingNode = new TextRenderable(renderer, {
-              id: `transcript-thinking-${++entrySeq}`,
-              content: `┄ thinking ┄\n${thinkingBuffer}\n`,
-              fg: activeTheme.colors.thinkingText,
-            })
-            transcriptBox.add(thinkingNode)
-          } else {
-            thinkingBuffer += ev.text
-            thinkingNode.content = `┄ thinking ┄\n${thinkingBuffer}\n`
-          }
-          transcriptBox.scrollBy(10_000)
-          renderer.requestRender()
-        }
-      } else if (ev.event === 'stream_delta' && ev.kind === 'text') {
-        loaderPhase = 'streaming'
-        if (streamingTurn !== ev.turn || !streamingNode) {
-          streamingTurn = ev.turn
-          streamingBuffer = ev.text
-          streamingNode = appendTranscript('assistant', streamingBuffer)
-        } else {
-          streamingBuffer += ev.text
-          streamingNode.content = `${streamingBuffer}\n`
-          transcriptBox.scrollBy(10_000)
-          renderer.requestRender()
-        }
-      } else if (ev.event === 'ui_config_updated') {
-        activeUiPrefs = UiPreferencesSchema.parse(ev.ui)
-        void resolveEffectiveTheme({
-          ui: activeUiPrefs,
-          cliThemeOverride: opts.cliThemeOverride,
-        }).then((theme) => {
-          applyTheme(theme)
-          refreshChrome()
-        })
-      } else if (ev.event === 'approval_request') {
-        pendingApproval = {
-          approvalId: ev.approvalId,
-          tool: ev.tool,
-          command: ev.command,
-          reason: ev.reason,
-        }
-        promptInput.blur()
-        refreshChrome()
-        renderer.requestRender()
-      } else if (ev.event === 'question_request') {
-        openQuestionModal({
-          questionId: ev.questionId,
-          question: ev.question,
-          options: ev.options,
-          multiSelect: ev.multiSelect,
-        })
-      } else if (ev.event === 'control_alert') {
-        appendTranscript('error', `[${ev.level}] ${ev.reason}`)
-      }
-    })
-    .catch(() => null)
+  let attached: { detach: () => void } | null = null
 
-  if (attached?.initialSync.event === 'ui_state_sync') {
-    applyUiStateSync(attached.initialSync)
-    if (attached.initialSync.pendingApprovals.length > 0) {
-      const first = attached.initialSync.pendingApprovals[0]
-      pendingApproval = {
-        approvalId: first.approvalId,
-        tool: first.tool,
-        command: first.command,
-        reason: first.reason,
+  const handleDaemonPush = (ev: DaemonPushEvent) => {
+    if (ev.event === 'ui_state_sync') {
+      applyUiStateSync(ev)
+    } else if (ev.event === 'stream_delta' && ev.kind === 'thinking') {
+      loaderPhase = 'reasoning'
+      if (activeUiPrefs.showThinking) {
+        if (thinkingTurn !== ev.turn || !thinkingNode) {
+          thinkingTurn = ev.turn
+          thinkingBuffer = ev.text
+          if (welcomeEntry.visible) welcomeEntry.visible = false
+          thinkingNode = new TextRenderable(renderer, {
+            id: `transcript-thinking-${++entrySeq}`,
+            content: `┄ thinking ┄\n${thinkingBuffer}\n`,
+            fg: activeTheme.colors.thinkingText,
+          })
+          transcriptNodes.push(thinkingNode)
+          transcriptBox.add(thinkingNode)
+        } else {
+          thinkingBuffer += ev.text
+          thinkingNode.content = `┄ thinking ┄\n${thinkingBuffer}\n`
+        }
+        transcriptBox.scrollBy(10_000)
+        renderer.requestRender()
       }
+    } else if (ev.event === 'stream_delta' && ev.kind === 'text') {
+      loaderPhase = 'streaming'
+      if (streamingTurn !== ev.turn || !streamingNode) {
+        streamingTurn = ev.turn
+        streamingBuffer = ev.text
+        streamingNode = appendTranscript('assistant', streamingBuffer)
+      } else {
+        streamingBuffer += ev.text
+        streamingNode.content = `${streamingBuffer}\n`
+        transcriptBox.scrollBy(10_000)
+        renderer.requestRender()
+      }
+    } else if (ev.event === 'ui_config_updated') {
+      activeUiPrefs = UiPreferencesSchema.parse(ev.ui)
+      void resolveEffectiveTheme({
+        ui: activeUiPrefs,
+        cliThemeOverride: opts.cliThemeOverride,
+      }).then((theme) => {
+        applyTheme(theme)
+        refreshChrome()
+      })
+    } else if (ev.event === 'approval_request') {
+      pendingApproval = {
+        approvalId: ev.approvalId,
+        tool: ev.tool,
+        command: ev.command,
+        reason: ev.reason,
+      }
+      promptInput.blur()
       refreshChrome()
-    } else if (attached.initialSync.pendingQuestions.length > 0) {
-      openQuestionModal(attached.initialSync.pendingQuestions[0])
+      renderer.requestRender()
+    } else if (ev.event === 'question_request') {
+      openQuestionModal({
+        questionId: ev.questionId,
+        question: ev.question,
+        options: ev.options,
+        multiSelect: ev.multiSelect,
+      })
+    } else if (ev.event === 'control_alert') {
+      appendTranscript('error', `[${ev.level}] ${ev.reason}`)
     }
   }
+
+  const attachToSession = async (sessionId: string) => {
+    attached?.detach()
+    attached = null
+    const conn = await opts.client.attach(sessionId, handleDaemonPush).catch(() => null)
+    attached = conn
+    if (conn?.initialSync.event === 'ui_state_sync') {
+      applyUiStateSync(conn.initialSync)
+      if (conn.initialSync.pendingApprovals.length > 0) {
+        const first = conn.initialSync.pendingApprovals[0]
+        pendingApproval = {
+          approvalId: first.approvalId,
+          tool: first.tool,
+          command: first.command,
+          reason: first.reason,
+        }
+        refreshChrome()
+      } else if (conn.initialSync.pendingQuestions.length > 0) {
+        openQuestionModal(conn.initialSync.pendingQuestions[0])
+      }
+    }
+  }
+
+  const switchToSession = async (
+    nextState: SessionState,
+    transcript?: Array<{ role: 'user' | 'assistant'; text: string }>,
+    tamperedSkills?: string[],
+    bannerText?: string,
+  ) => {
+    appState.session = nextState
+    opts.onSessionChange?.(nextState.sessionId)
+    const skills = await opts.client.listSkills(nextState.sessionId, true).catch(() => ({
+      active: nextState.approvedSkills,
+      pending: [] as PendingSkillSummary[],
+    }))
+    appState.activeSkills = skills.active
+    appState.pendingSkills = skills.pending
+    activeUsage = {
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedTokens: 0,
+      reasoningTokens: 0,
+      costUsd: 0,
+    }
+    clearTranscript()
+    await attachToSession(nextState.sessionId)
+    if (bannerText) {
+      appendTranscript('system', bannerText)
+    }
+    if (transcript && transcript.length > 0) {
+      for (const msg of transcript) {
+        appendTranscript(msg.role, msg.text)
+      }
+    }
+    if (tamperedSkills && tamperedSkills.length > 0) {
+      appendTranscript(
+        'error',
+        `Revoked tampered skills on resume: ${tamperedSkills.join(', ')} (re-inspect via /skills).`,
+      )
+    }
+    refreshChrome()
+    renderer.requestRender()
+  }
+
+  const startNewSession = async () => {
+    const created = await opts.client.createSession(appState.session.repoRoot)
+    await switchToSession(
+      created,
+      undefined,
+      undefined,
+      `Started new session ${created.sessionId}.`,
+    )
+  }
+
+  const closeSessionsModal = () => {
+    sessionsModalBox.visible = false
+    sessionsCtrl = null
+    sessionsSearchInput.blur()
+    promptInput.focus()
+    refreshChrome()
+    renderer.requestRender()
+  }
+
+  const openSessionsModal = async () => {
+    const listed = await opts.client
+      .listSavedSessions({ repoRoot: appState.session.repoRoot, limit: 50 })
+      .catch(() => ({ sessionsDir: '~/.kreeya/sessions', sessions: [] }))
+    sessionsCtrl = new SessionsModalController({
+      sessions: listed.sessions,
+      currentSessionId: appState.session.sessionId,
+      sessionsDir: listed.sessionsDir,
+    })
+    sessionsSearchInput.value = ''
+    sessionsModalBox.visible = true
+    suggestBox.visible = false
+    promptInput.blur()
+    sessionsSearchInput.focus()
+    refreshChrome()
+    renderer.requestRender()
+  }
+
+  const commitSessionPickerSelection = async () => {
+    if (!sessionsCtrl) return
+    const selected = sessionsCtrl.getSelectedEntry()
+    if (!selected) {
+      sessionsCtrl.statusMessage = 'No matching session selected.'
+      refreshChrome()
+      return
+    }
+    if (selected.sessionId === appState.session.sessionId) {
+      closeSessionsModal()
+      appendTranscript('system', `Already in session ${selected.sessionId}.`)
+      return
+    }
+    try {
+      const resumed = await opts.client.resumeSession(
+        selected.sessionId,
+        appState.session.repoRoot,
+      )
+      closeSessionsModal()
+      await switchToSession(
+        resumed.state,
+        resumed.transcript,
+        resumed.tamperedSkills,
+        `Resumed session ${resumed.state.sessionId} (${resumed.transcript.length} prior messages).`,
+      )
+    } catch (err) {
+      if (sessionsCtrl) {
+        sessionsCtrl.statusMessage = `Resume failed: ${(err as Error).message}`
+        refreshChrome()
+      }
+    }
+  }
+
+  await attachToSession(opts.session.sessionId)
 
   let resolveExit: (() => void) | null = null
   const exitPromise = new Promise<void>((resolve) => {
@@ -1110,6 +1309,17 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   modelSearchInput.on(InputRenderableEvents.ENTER, () => {
     if (!modelPickerCtrl || !modelPickerBox.visible) return
     void commitModelPickerSelection()
+  })
+
+  sessionsSearchInput.on(InputRenderableEvents.INPUT, () => {
+    if (!sessionsCtrl || !sessionsModalBox.visible) return
+    sessionsCtrl.setQuery(sessionsSearchInput.value)
+    refreshChrome()
+  })
+
+  sessionsSearchInput.on(InputRenderableEvents.ENTER, () => {
+    if (!sessionsCtrl || !sessionsModalBox.visible) return
+    void commitSessionPickerSelection()
   })
 
   apiKeyInput.on(InputRenderableEvents.ENTER, () => {
@@ -1247,6 +1457,33 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           const targetProvider =
             modelPickerCtrl.providerFilter === 'all' ? undefined : modelPickerCtrl.providerFilter
           await loadLiveModelsIntoPicker(targetProvider)
+          return
+        }
+        return
+      }
+
+      // Searchable Sessions Dialog (zIndex 120)
+      if (sessionsModalBox.visible && sessionsCtrl) {
+        const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
+        if (key.name === 'escape') {
+          closeSessionsModal()
+          return
+        }
+        if (key.name === 'up') {
+          sessionsCtrl.moveSelection(-1, maxVisibleRows)
+          refreshChrome()
+          return
+        }
+        if (key.name === 'down') {
+          sessionsCtrl.moveSelection(1, maxVisibleRows)
+          refreshChrome()
+          return
+        }
+        if (key.ctrl && key.name === 'n') {
+          closeSessionsModal()
+          await startNewSession().catch((err) => {
+            appendTranscript('error', (err as Error).message)
+          })
           return
         }
         return
@@ -1471,10 +1708,14 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       if (res.pendingSkills) appState.pendingSkills = res.pendingSkills
       if (res.shouldRedraw) {
         await redrawTerminal()
+      } else if (res.startNewSession) {
+        await startNewSession()
       } else if (res.openModal === 'settings') {
         openSettingsModal()
       } else if (res.openModal === 'models') {
         openModelPickerModal(false)
+      } else if (res.openModal === 'sessions') {
+        await openSessionsModal()
       } else if (res.output) {
         // Avoid duplicating assistant text if it was already rendered live via stream_delta
         if (!streamingNode) {

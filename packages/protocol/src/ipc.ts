@@ -11,6 +11,18 @@ export const PendingSkillSummarySchema = z.object({
 
 export type PendingSkillSummary = z.infer<typeof PendingSkillSummarySchema>
 
+export const SavedSessionSummarySchema = z.object({
+  sessionId: z.string(),
+  repoRoot: z.string(),
+  status: SessionStateSchema.shape.status,
+  turnCount: z.number().int().nonnegative(),
+  updatedAt: z.string(),
+  lastPrompt: z.string(),
+  activeInDaemon: z.boolean(),
+})
+
+export type SavedSessionSummary = z.infer<typeof SavedSessionSummarySchema>
+
 export const IpcRequestSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('ping') }),
   z.object({
@@ -19,8 +31,17 @@ export const IpcRequestSchema = z.discriminatedUnion('op', [
     sessionId: z.string().optional(),
   }),
   z.object({ op: z.literal('list_sessions') }),
+  z.object({
+    op: z.literal('list_saved_sessions'),
+    repoRoot: z.string().optional(),
+    limit: z.number().int().positive().default(50),
+  }),
   z.object({ op: z.literal('get_session'), sessionId: z.string() }),
-  z.object({ op: z.literal('resume_session'), sessionId: z.string() }),
+  z.object({
+    op: z.literal('resume_session'),
+    sessionId: z.string(),
+    repoRoot: z.string().optional(),
+  }),
   z.object({
     op: z.literal('send_prompt'),
     sessionId: z.string(),

@@ -5,7 +5,7 @@ export interface SlashCommandResult {
   kind: 'control' | 'prompt_template'
   output?: string
   expandedPrompt?: string
-  openModal?: 'settings'
+  openModal?: 'settings' | 'models' | 'sessions'
   shouldExit?: boolean
 }
 
