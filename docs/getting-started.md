@@ -15,19 +15,11 @@ which kreeya
 
 If `~/.local/bin` is not yet on your `PATH`, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile and open a new terminal.
 
-## Starting the classifier and control daemon
+## Connecting the safety classifier and control daemon
 
-`kreeya` keeps control plane state, risk triage, and shell execution in separate OS processes. In two terminals (or as background services), start `kreeya-classifier` and `kreeyad`:
+`kreeya` keeps control plane state, risk triage, and shell execution in separate OS processes. Both `kreeya` (embedded daemon mode) and `kreeyad` probe `rootServices.classifierSocket` (default `~/.kreeya/run/classifier.sock`) on startup. When no external classifier answers `{"op":"health"}` and `classifierMode` is not `"off"`, the daemon starts the built-in `HeuristicRiskScorer` on that socket and closes it on shutdown.
 
-```bash
-# Terminal 1: stateless safety classifier listening on ~/.kreeya/run/classifier.sock
-kreeya-classifier
-
-# Terminal 2: Cordis control plane listening on ~/.kreeya/run/kreeyad.sock
-kreeyad
-```
-
-By default, `kreeya-classifier` runs `HeuristicRiskScorer` with zero external model dependencies. To connect a local `llama-server` guard model, set `KREEYA_CLASSIFIER_URL` and `KREEYA_CLASSIFIER_MODEL` before starting `kreeya-classifier`:
+To run a local `llama-server` guard model instead of the built-in heuristic scorer, export `KREEYA_CLASSIFIER_URL` and `KREEYA_CLASSIFIER_MODEL` before launching `kreeya` or a standalone `kreeya-classifier`:
 
 ```bash
 KREEYA_CLASSIFIER_URL=http://127.0.0.1:8787 \
@@ -36,7 +28,19 @@ KREEYA_CLASSIFIER_API_KEY="$TOKEN" \
 kreeya-classifier
 ```
 
-If `kreeyad` is not running when you invoke `kreeya`, the CLI falls back to an embedded daemon for that invocation and cleans up `kreeyad.sock` on exit.
+When a standalone `kreeya-classifier` or any custom UDS service already listens on `classifier.sock`, `kreeyad` detects the live health check and routes triage requests to it without starting the built-in scorer.
+
+To run persistent background daemons in separate terminals:
+
+```bash
+# Terminal 1: standalone safety classifier on ~/.kreeya/run/classifier.sock
+kreeya-classifier
+
+# Terminal 2: Cordis control plane on ~/.kreeya/run/kreeyad.sock
+kreeyad
+```
+
+If `kreeyad` is not running when you invoke `kreeya`, the CLI starts an embedded daemon (including the built-in classifier) and cleans up both sockets on exit.
 
 ## Launching the OpenTUI client
 

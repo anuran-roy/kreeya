@@ -1115,18 +1115,17 @@ export class KreeyaDaemon {
       return
     }
 
-    const llamaUrl = process.env.KREEYA_CLASSIFIER_LLAMA_URL
-    const riskScorer = llamaUrl
-      ? new LlamaServerScorer(
-          llamaUrl,
-          process.env.KREEYA_CLASSIFIER_MODEL ?? 'qwen3-4b-classifier',
-        )
+    const inferenceUrl = process.env.KREEYA_CLASSIFIER_URL ?? process.env.KREEYA_CLASSIFIER_LLAMA_URL
+    const modelId = process.env.KREEYA_CLASSIFIER_MODEL ?? 'local-guard'
+    const apiKey = process.env.KREEYA_CLASSIFIER_API_KEY
+    const riskScorer = inferenceUrl
+      ? new LlamaServerScorer(modelId, inferenceUrl, apiKey)
       : new HeuristicRiskScorer()
 
     this.embeddedClassifier = await startClassifierDaemon({
       socketPath: resolvedSock,
       riskScorer,
-      skipWarmup: !llamaUrl,
+      skipWarmup: !inferenceUrl,
     })
   }
 

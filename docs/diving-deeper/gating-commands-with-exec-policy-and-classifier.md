@@ -20,9 +20,13 @@ Attackers pad malicious commands with comments to hide payloads past naive trunc
 
 The daemon enforces an internal inference timeout (`1_800ms`) shorter than `ExecPolicyService`'s UDS timeout (`2_500ms`) so slow backends return a structured fail-closed verdict before the socket aborts.
 
+### Auto-starting the built-in classifier
+
+Requiring users to launch a second daemon before running `kreeya` causes every shell call to fail closed with `ENOENT` on first run. When `KreeyaDaemon` starts with `autoStartClassifier: true` (the default in both `kreeyad` and the embedded CLI daemon), it probes `rootServices.classifierSocket` with `{"op":"health"}`. If an external classifier responds, `kreeyad` attaches to it and leaves its lifecycle untouched. If no listener exists and `classifierMode` is not `'off'`, `kreeyad` starts `startClassifierDaemon()` in-process with `HeuristicRiskScorer` (or `LlamaServerScorer` when `KREEYA_CLASSIFIER_URL` is set) and closes it on daemon shutdown.
+
 ### Rolling out with `classifierMode`
 
-`rootServices.classifierMode` accepts `'off'`, `'shadow'`, or `'enforce'`. Because it lives under `rootServices`, untrusted repository configs cannot weaken it. In `shadow` mode, `ExecPolicyService` calls `kreeya-classifier`, logs `{ command, risk, category, confidence, reason, latencyMs, modelId }` to `events.jsonl`, and still returns `ask`.
+`rootServices.classifierMode` accepts `'off'`, `'shadow'`, or `'enforce'`. Because it lives under `rootServices`, untrusted repository configs cannot weaken it. In `shadow` mode, `ExecPolicyService` calls `kreeya-classifier`, logs `{ command, risk, category, confidence, reason, latencyMs, modelId }` to `events.jsonl`, and still returns `ask`. Switch modes at runtime with `/classifier <status|off|shadow|enforce>` or in Settings (`Ctrl+,` → `3:Security`).
 
 ## API walkthrough
 
@@ -35,6 +39,10 @@ The daemon enforces an internal inference timeout (`1_800ms`) shorter than `Exec
 3. **Circuit breaker:** Returns `ask` if `consecutiveBlocks >= maxConsecutiveBlocks` (default 3) or root `sessionBlocks >= maxSessionBlocks` (default 20).
 4. **Classifier UDS call:** Queries `classifier.sock` and respects `classifierMode`.
 
-### Wiring a custom inference backend (`RiskScorer`)
+### Connecting or replacing the classifier backend (`RiskScorer`)
 
-Implement `RiskScorer` (`modelId`, `warmup()`, `score(req, signal)`, `health()`) and pass it to `startClassifierDaemon({ riskScorer })`. `LlamaServerScorer` targets any OpenAI-compatible `llama-server` `/v1/chat/completions` endpoint with strict `json_schema` output; `HeuristicRiskScorer` provides a zero-dependency local fallback.
+Three integration paths share the same JSON-over-UDS contract on `rootServices.classifierSocket`:
+
+1. **Built-in default (zero setup):** `kreeya` and `kreeyad` auto-start `HeuristicRiskScorer` when no external listener answers on `classifier.sock`.
+2. **Local OpenAI-compatible guard model (`LlamaServerScorer`):** Set `KREEYA_CLASSIFIER_URL` (for example `http://127.0.0.1:8787`), `KREEYA_CLASSIFIER_MODEL`, and optional `KREEYA_CLASSIFIER_API_KEY`. Both standalone `kreeya-classifier` and auto-started embedded classifiers pick up these variables and send strict `json_schema` scoring requests to `/v1/chat/completions`.
+3. **Custom classifier daemon:** Implement `RiskScorer` (`modelId`, `warmup()`, `score(req, signal)`, `health()`) and pass it to `startClassifierDaemon({ riskScorer })`, or run any external UDS server on `rootServices.classifierSocket` that handles `{"op":"health"}` and `ClassifierRequestSchema` payloads.

@@ -44,6 +44,14 @@ Exports `startClassifierDaemon`, `LlamaServerScorer`, `HeuristicRiskScorer`, and
 
 Starts a mode `0600` UDS server with `MAX_LINE_BYTES = 32 KiB`, bounded concurrency (`maxInFlight = 8`), internal timeout (`inferTimeoutMs = 1_800ms`), and `{ op: 'health' }` probe support. Returns `{ socketPath, server, close }`.
 
+### Environment Variables & Daemon Auto-Start
+
+- **`KREEYA_CLASSIFIER_SOCK`**: Overrides the classifier UDS path (default `~/.kreeya/run/classifier.sock`).
+- **`KREEYA_CLASSIFIER_URL`** (alias `KREEYA_CLASSIFIER_LLAMA_URL`): Base URL of an OpenAI-compatible `llama-server` endpoint. When set, both `kreeya-classifier` and `KreeyaDaemon` auto-start select `LlamaServerScorer` instead of `HeuristicRiskScorer`.
+- **`KREEYA_CLASSIFIER_MODEL`**: Model identifier passed to `LlamaServerScorer` (default `'local-guard'`).
+- **`KREEYA_CLASSIFIER_API_KEY`**: Optional Bearer token sent to `KREEYA_CLASSIFIER_URL`.
+- **`KreeyaDaemonOptions.autoStartClassifier`**: Enabled by `kreeyad` and the embedded CLI daemon. Probes `rootServices.classifierSocket` with `{"op":"health"}` and starts the built-in classifier only when no external listener responds and `classifierMode !== 'off'`.
+
 ---
 
 ## `@kreeya/sandbox-nono`
