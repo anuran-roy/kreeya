@@ -84,6 +84,13 @@ export const IpcRequestSchema = z.discriminatedUnion('op', [
     decision: z.enum(['allow-once', 'allow-session', 'deny-once']),
   }),
   z.object({
+    op: z.literal('question_respond'),
+    questionId: z.string(),
+    selectedOptions: z.array(z.string()),
+    customText: z.string().optional(),
+    cancelled: z.boolean().default(false),
+  }),
+  z.object({
     op: z.literal('history_list'),
     sessionId: z.string().optional(),
     repoRoot: z.string().optional(),
@@ -132,6 +139,13 @@ export type DaemonPushEvent =
         command: string
         reason: string
       }>
+      pendingQuestions: Array<{
+        questionId: string
+        sessionId: string
+        question: string
+        options: string[]
+        multiSelect: boolean
+      }>
     }
   | {
       event: 'ui_config_updated'
@@ -145,6 +159,14 @@ export type DaemonPushEvent =
       tool: string
       command: string
       reason: string
+    }
+  | {
+      event: 'question_request'
+      questionId: string
+      sessionId: string
+      question: string
+      options: string[]
+      multiSelect: boolean
     }
   | {
       event: 'stream_delta'

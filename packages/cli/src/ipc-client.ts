@@ -189,6 +189,26 @@ export class KreeyaIpcClient {
     return this.request({ op: 'approval_respond', approvalId, decision })
   }
 
+  respondQuestion(params: {
+    questionId: string
+    selectedOptions: string[]
+    customText?: string
+    cancelled?: boolean
+  }): Promise<{
+    questionId: string
+    selectedOptions: string[]
+    customText?: string
+    cancelled: boolean
+  }> {
+    return this.request({
+      op: 'question_respond',
+      questionId: params.questionId,
+      selectedOptions: params.selectedOptions,
+      customText: params.customText,
+      cancelled: params.cancelled ?? false,
+    })
+  }
+
   listHistory(opts: { sessionId?: string; repoRoot?: string; limit?: number } = {}): Promise<HistoryEntry[]> {
     return this.request({
       op: 'history_list',

@@ -25,6 +25,7 @@ import { AuthStoreService } from './usability/auth-store'
 import { CommandRegistry } from './usability/command-registry'
 import { HistoryStoreService } from './usability/history-store'
 import { CheckpointManager, CompactionManager, UsageLedgerService } from './usability/power-features'
+import { QuestionBrokerService } from './usability/question-broker'
 
 export interface KreeyaDaemonOptions {
   kreeyaHome?: string
@@ -45,6 +46,7 @@ export class KreeyaDaemon {
   readonly authStore: AuthStoreService
   readonly historyStore: HistoryStoreService
   readonly approvalBroker: ApprovalBrokerService
+  readonly questionBroker: QuestionBrokerService
   readonly usageLedger: UsageLedgerService
   readonly llm: LlmService
   readonly kreeyaHome: string
@@ -78,6 +80,12 @@ export class KreeyaDaemon {
       this.pushToSessionClients(approval.sessionId, {
         event: 'approval_request',
         ...approval,
+      })
+    })
+    this.questionBroker = new QuestionBrokerService(this.rootCtx, (question) => {
+      this.pushToSessionClients(question.sessionId, {
+        event: 'question_request',
+        ...question,
       })
     })
     this.llm = new LlmService(this.rootCtx, (authRef) => this.authStore.resolveSecret(authRef))
@@ -142,6 +150,7 @@ export class KreeyaDaemon {
       pendingSkillsCount: session.skills.getPendingSkills().length,
       usage: this.usageLedger.getTotals(state.rootSessionId),
       pendingApprovals: this.approvalBroker.listPending(session.sessionId),
+      pendingQuestions: this.questionBroker.listPending(session.sessionId),
     }
   }
 
@@ -661,6 +670,27 @@ export class KreeyaDaemon {
           return { ok: true, data: { approvalId: resolved.approvalId, decision: req.decision } }
         }
 
+        case 'question_respond': {
+          const resolved = this.questionBroker.respond(req.questionId, {
+            selectedOptions: req.selectedOptions,
+            customText: req.customText,
+            cancelled: req.cancelled,
+          })
+          const s = this.sessions.get(resolved.sessionId)
+          if (s) {
+            this.pushToSessionClients(s.sessionId, this.buildUiStateSync(s))
+          }
+          return {
+            ok: true,
+            data: {
+              questionId: resolved.questionId,
+              selectedOptions: req.selectedOptions,
+              customText: req.customText,
+              cancelled: req.cancelled,
+            },
+          }
+        }
+
         case 'history_list': {
           const entries = await this.historyStore.list({
             sessionId: req.sessionId,
@@ -719,6 +749,7 @@ export class KreeyaDaemon {
           const s = this.sessions.get(req.sessionId)
           if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
           this.approvalBroker.clearSession(req.sessionId)
+          this.questionBroker.clearSession(req.sessionId)
           for (const [sock, sid] of [...this.attachedClients.entries()]) {
             if (sid === req.sessionId) this.attachedClients.delete(sock)
           }
