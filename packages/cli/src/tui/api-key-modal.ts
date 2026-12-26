@@ -7,6 +7,7 @@ const PROVIDER_ENV_HINTS: Record<SupportedProviderId, { envVar: string; keyHint:
   anthropic: { envVar: 'ANTHROPIC_API_KEY', keyHint: 'sk-ant-...' },
   'google-studio': { envVar: 'GEMINI_API_KEY', keyHint: 'AIza...' },
   'google-vertex': { envVar: 'GOOGLE_VERTEX_ACCESS_TOKEN', keyHint: 'ya29.... (or gcloud auth print-access-token)' },
+  bedrock: { envVar: 'AWS_BEARER_TOKEN_BEDROCK', keyHint: 'ABSK... (Amazon Bedrock API Key; region via AWS_REGION)' },
 }
 
 export interface ApiKeyModalState {

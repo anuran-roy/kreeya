@@ -5,7 +5,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { AutoSuggestEngine, KreeyaIpcClient, ModelPickerController } from '@kreeya/cli'
 import { KreeyaDaemon } from '@kreeya/daemon'
-import { fetchProviderModels, SUPPORTED_PROVIDERS } from '@kreeya/llm'
+import { BedrockConverseAdapter, fetchProviderModels, SUPPORTED_PROVIDERS } from '@kreeya/llm'
 import { runHardenedGit } from '@kreeya/workspace'
 
 async function initTempGitRepo(): Promise<string> {
@@ -31,13 +31,14 @@ describe('Multi-provider model catalog, live loading, dropdowns, and nearest con
     }
   })
 
-  it('lists all 5 providers (OpenRouter, OpenAI, Anthropic, Gemini Studio, Vertex AI) and supports dropdowns + auto-suggest', async () => {
+  it('lists all 6 providers (OpenRouter, OpenAI, Anthropic, Gemini Studio, Vertex AI, Amazon Bedrock) and supports dropdowns + auto-suggest', async () => {
     expect(SUPPORTED_PROVIDERS.map((p) => p.id)).toEqual([
       'openrouter',
       'openai',
       'anthropic',
       'google-studio',
       'google-vertex',
+      'bedrock',
     ])
 
     const ctrl = new ModelPickerController({
@@ -112,7 +113,7 @@ describe('Multi-provider model catalog, live loading, dropdowns, and nearest con
     const client = new KreeyaIpcClient(daemon.socketPath)
     await client.createSession(repo, 'mod-1')
 
-    // List models over IPC returns all 5 providers
+    // List models over IPC returns all 6 providers
     const listRes = await client.listModels()
     expect(listRes.providers.map((p) => p.id)).toEqual([
       'openrouter',
@@ -120,6 +121,7 @@ describe('Multi-provider model catalog, live loading, dropdowns, and nearest con
       'anthropic',
       'google-studio',
       'google-vertex',
+      'bedrock',
     ])
 
     // 1. No repo .kreeya/config.json exists -> 'nearest' writes to ~/.kreeya/config.json
@@ -155,5 +157,84 @@ describe('Multi-provider model catalog, live loading, dropdowns, and nearest con
       preferences: { model: string }
     }
     expect(globalAfter.preferences.model).toBe('openrouter/anthropic/claude-sonnet-4')
+  })
+
+  it('fetches live Amazon Bedrock models and streams Converse responses with thinking and usage', async () => {
+    const mockBedrock = http.createServer((req, res) => {
+      if (req.url?.startsWith('/foundation-models')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            modelSummaries: [
+              { modelId: 'us.anthropic.claude-sonnet-4-20250514-v1:0', modelName: 'Claude Sonnet 4' },
+              { modelId: 'us.amazon.nova-pro-v1:0', modelName: 'Amazon Nova Pro' },
+            ],
+          }),
+        )
+        return
+      }
+      if (req.url?.endsWith('/converse')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            output: {
+              message: {
+                role: 'assistant',
+                content: [
+                  { reasoningContent: { reasoningText: { text: 'Planning on Bedrock...' } } },
+                  { text: 'Hello from Amazon Bedrock!' },
+                ],
+              },
+            },
+            stopReason: 'end_turn',
+            usage: { inputTokens: 19, outputTokens: 11, cacheReadInputTokens: 4 },
+          }),
+        )
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise<void>((resolve) => mockBedrock.listen(0, '127.0.0.1', () => resolve()))
+    const port = (mockBedrock.address() as { port: number }).port
+    cleanups.push(async () => {
+      await new Promise<void>((resolve) => mockBedrock.close(() => resolve()))
+    })
+
+    const live = await fetchProviderModels({
+      provider: 'bedrock',
+      apiKey: 'ABSK-test-bedrock-key',
+      baseUrl: `http://127.0.0.1:${port}`,
+    })
+    expect(live.source).toBe('live')
+    expect(live.models.map((m) => m.id)).toEqual([
+      'bedrock/us.anthropic.claude-sonnet-4-20250514-v1:0',
+      'bedrock/us.amazon.nova-pro-v1:0',
+    ])
+
+    const adapter = new BedrockConverseAdapter()
+    const events = []
+    for await (const ev of adapter.stream(
+      {
+        model: live.models[0],
+        systemPrefix: 'You are helpful.',
+        messages: [{ role: 'user', content: 'Hi' }],
+        tools: [],
+        signal: new AbortController().signal,
+      },
+      'ABSK-test-bedrock-key',
+    )) {
+      events.push(ev)
+    }
+
+    expect(events).toEqual([
+      { type: 'thinking_delta', text: 'Planning on Bedrock...' },
+      { type: 'text_delta', text: 'Hello from Amazon Bedrock!' },
+      {
+        type: 'done',
+        stopReason: 'stop',
+        usage: { inputTokens: 19, outputTokens: 11, cachedTokens: 4, reasoningTokens: 0 },
+      },
+    ])
   })
 })

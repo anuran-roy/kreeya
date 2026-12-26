@@ -15,6 +15,7 @@ const ENV_FALLBACKS: Record<string, string[]> = {
   google: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
   'google-studio': ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
   'google-vertex': ['GOOGLE_VERTEX_ACCESS_TOKEN', 'GOOGLE_CLOUD_ACCESS_TOKEN'],
+  bedrock: ['AWS_BEARER_TOKEN_BEDROCK', 'BEDROCK_API_KEY'],
 }
 
 export class AuthStoreService extends Service {
