@@ -26,6 +26,7 @@ import {
   renderTooSmallScreen,
   renderWelcomeEmptyState,
 } from './tui/layout.js'
+import { ModelPickerController } from './tui/model-picker-modal.js'
 import { SettingsModalController, SettingsModalViewData } from './tui/settings-modal.js'
 import { KreeyaTheme, resolveEffectiveTheme } from './tui/theme.js'
 
@@ -271,6 +272,49 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   })
   settingsModalBox.add(settingsModalText)
 
+  // Nested OpenCode-style searchable Model Picker dialog (zIndex 120 — nests over Settings)
+  const modelPickerBox = new BoxRenderable(renderer, {
+    id: 'kreeya-model-picker-modal',
+    position: 'absolute',
+    zIndex: 120,
+    top: '10%',
+    left: '10%',
+    width: '80%',
+    height: '78%',
+    flexDirection: 'column',
+    border: true,
+    borderStyle: 'double',
+    borderColor: activeTheme.colors.accent,
+    backgroundColor: activeTheme.colors.surface,
+    title: 'Select Model (type to search · Esc back)',
+    padding: 1,
+    gap: 1,
+    visible: false,
+  })
+  const modelSearchBox = new BoxRenderable(renderer, {
+    id: 'kreeya-model-search-box',
+    height: 3,
+    width: '100%',
+    border: true,
+    borderStyle: 'rounded',
+    borderColor: activeTheme.colors.borderFocused,
+    paddingLeft: 1,
+    paddingRight: 1,
+  })
+  const modelSearchInput = new InputRenderable(renderer, {
+    id: 'kreeya-model-search-input',
+    width: '100%',
+    placeholder: 'Search models or providers (e.g. sonnet, gemini, openrouter)...',
+  })
+  modelSearchBox.add(modelSearchInput)
+  const modelPickerText = new TextRenderable(renderer, {
+    id: 'kreeya-model-picker-text',
+    content: '',
+    fg: activeTheme.colors.text,
+  })
+  modelPickerBox.add(modelSearchBox)
+  modelPickerBox.add(modelPickerText)
+
   // Focused Approval Modal overlay (zIndex 110 — above Settings Dialog)
   const approvalModalBox = new BoxRenderable(renderer, {
     id: 'kreeya-approval-modal',
@@ -333,11 +377,13 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   rootContainer.add(inputBox)
   rootContainer.add(footerBar)
   rootContainer.add(settingsModalBox)
+  rootContainer.add(modelPickerBox)
   rootContainer.add(approvalModalBox)
   rootContainer.add(tooSmallOverlay)
   renderer.root.add(rootContainer)
 
   let settingsCtrl: SettingsModalController | null = null
+  let modelPickerCtrl: ModelPickerController | null = null
   let modalStatusMsg = ''
 
   const getModalViewData = (): SettingsModalViewData => ({
@@ -381,6 +427,15 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       const innerWidth = Math.max(40, Math.floor(termWidth * 0.84) - 6)
       settingsModalText.content = settingsCtrl.renderContent(getModalViewData(), innerWidth)
     }
+    if (modelPickerCtrl && modelPickerBox.visible) {
+      const innerWidth = Math.max(44, Math.floor(termWidth * 0.8) - 6)
+      const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
+      modelPickerText.content = modelPickerCtrl.renderBody({
+        activeModel,
+        innerWidth,
+        maxVisibleRows,
+      })
+    }
     if (pendingApproval) {
       approvalModalBox.visible = true
       const innerWidth = Math.max(36, Math.floor(termWidth * 0.76) - 6)
@@ -413,12 +468,68 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     settingsModalBox.borderColor = theme.colors.accent
     settingsModalBox.backgroundColor = theme.colors.surface
     settingsModalText.fg = theme.colors.text
+    modelPickerBox.borderColor = theme.colors.accent
+    modelPickerBox.backgroundColor = theme.colors.surface
+    modelSearchBox.borderColor = theme.colors.borderFocused
+    modelPickerText.fg = theme.colors.text
     approvalModalBox.borderColor = theme.colors.warning
     approvalModalBox.backgroundColor = theme.colors.surface
     approvalModalText.fg = theme.colors.text
     tooSmallOverlay.backgroundColor = theme.colors.bg
     tooSmallText.fg = theme.colors.warning
     welcomeEntry.fg = theme.colors.textMuted
+  }
+
+  const openModelPickerModal = (fromSettings: boolean) => {
+    modelPickerCtrl = new ModelPickerController({
+      activeModel,
+      openedFromSettings: fromSettings,
+    })
+    if (settingsCtrl) {
+      modelPickerCtrl.configScope = settingsCtrl.modelConfigScope
+    }
+    modelSearchInput.value = ''
+    suggestBox.visible = false
+    modelPickerBox.visible = true
+    promptInput.blur()
+    modelSearchInput.focus()
+    refreshChrome()
+    renderer.requestRender()
+  }
+
+  const closeModelPickerModal = () => {
+    const returnToSettings = Boolean(modelPickerCtrl?.openedFromSettings && settingsModalBox.visible)
+    modelPickerCtrl = null
+    modelPickerBox.visible = false
+    modelSearchInput.blur()
+    if (!returnToSettings) {
+      promptInput.focus()
+    }
+    refreshChrome()
+    renderer.requestRender()
+  }
+
+  const commitModelPickerSelection = async () => {
+    if (!modelPickerCtrl) return
+    const entry = modelPickerCtrl.getSelectedEntry()
+    if (!entry) return
+    const scope = modelPickerCtrl.configScope
+    const res = await opts.client.configPatch(
+      scope,
+      { preferences: { model: entry.id } },
+      appState.session.repoRoot,
+    )
+    activeModel = entry.id
+    if (settingsCtrl) {
+      settingsCtrl.modelConfigScope = scope
+      modalStatusMsg = `Saved "${entry.id}" to ${res.writtenPath ?? `${scope} config.json`}`
+    } else {
+      appendTranscript(
+        'system',
+        `Model switched to "${entry.id}" (saved to ${res.writtenPath ?? `${scope} config.json`}).`,
+      )
+    }
+    closeModelPickerModal()
   }
 
   const openSettingsModal = () => {
@@ -590,9 +701,20 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     refreshSuggestions()
   })
 
+  modelSearchInput.on(InputRenderableEvents.INPUT, () => {
+    if (!modelPickerCtrl || !modelPickerBox.visible) return
+    modelPickerCtrl.setQuery(modelSearchInput.value)
+    refreshChrome()
+  })
+
+  modelSearchInput.on(InputRenderableEvents.ENTER, () => {
+    if (!modelPickerCtrl || !modelPickerBox.visible) return
+    void commitModelPickerSelection()
+  })
+
   renderer.keyInput.on(
     'keypress',
-    async (key: { name?: string; ctrl?: boolean; sequence?: string }) => {
+    async (key: { name?: string; ctrl?: boolean; shift?: boolean; sequence?: string }) => {
       // Approval Modal takes top keyboard priority
       if (pendingApproval) {
         const lower = (key.sequence ?? key.name ?? '').toLowerCase()
@@ -611,6 +733,63 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           refreshChrome()
           renderer.requestRender()
         }
+        return
+      }
+
+      // Nested Searchable Model Picker Modal (zIndex 120)
+      if (modelPickerBox.visible && modelPickerCtrl) {
+        const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
+        if (key.name === 'escape') {
+          closeModelPickerModal()
+          return
+        }
+        if (key.name === 'up') {
+          modelPickerCtrl.moveSelection(-1, maxVisibleRows)
+          refreshChrome()
+          return
+        }
+        if (key.name === 'down') {
+          modelPickerCtrl.moveSelection(1, maxVisibleRows)
+          refreshChrome()
+          return
+        }
+        if (key.name === 'tab') {
+          modelPickerCtrl.cycleProviderFilter(key.shift ? -1 : 1)
+          refreshChrome()
+          return
+        }
+        if (key.ctrl && key.name === 't') {
+          modelPickerCtrl.cycleConfigScope(1)
+          refreshChrome()
+          return
+        }
+        if (key.ctrl && key.name === 'r') {
+          const targetProvider =
+            modelPickerCtrl.providerFilter === 'all' ? undefined : modelPickerCtrl.providerFilter
+          modelPickerCtrl.statusMessage = 'Loading live models...'
+          refreshChrome()
+          const res = await opts.client.listModels(targetProvider, true)
+          let loadedCount = 0
+          for (const cat of res.catalogs) {
+            if (cat.models.length > 0) {
+              modelPickerCtrl.replaceProviderModels(
+                cat.provider as Parameters<ModelPickerController['replaceProviderModels']>[0],
+                cat.models,
+                cat.source,
+              )
+              loadedCount += cat.models.length
+            }
+          }
+          modelPickerCtrl.statusMessage = `Loaded ${loadedCount} models`
+          refreshChrome()
+          return
+        }
+        return
+      }
+
+      // Ctrl+M: open searchable Model Picker directly
+      if (key.ctrl && key.name === 'm') {
+        openModelPickerModal(settingsModalBox.visible)
         return
       }
 
@@ -694,7 +873,10 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         }
 
         if (key.name === 'return' || key.name === 'enter' || key.name === 'space') {
-          if (selectedRow.id === 'theme') {
+          if (selectedRow.id === 'openModelPicker') {
+            openModelPickerModal(true)
+            return
+          } else if (selectedRow.id === 'theme') {
             await opts.client.configPatch(
               'global',
               { preferences: { ui: { theme: settingsCtrl.previewTheme } } },
@@ -869,6 +1051,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         await redrawTerminal()
       } else if (res.openModal === 'settings') {
         openSettingsModal()
+      } else if (res.openModal === 'models') {
+        openModelPickerModal(false)
       } else if (res.output) {
         appendTranscript('assistant', res.output)
       }

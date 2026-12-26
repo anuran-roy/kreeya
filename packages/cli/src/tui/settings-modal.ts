@@ -251,16 +251,22 @@ export class SettingsModalController {
         const pickedModel = this.getSelectedModel()
         return [
           {
+            id: 'openModelPicker',
+            label: 'Search & Select Model…',
+            value: `▸ ${data.model}`,
+            hint: 'Enter to open searchable model dialog',
+          },
+          {
             id: 'provider',
             label: 'Provider',
             value: `▾ ${providerMeta?.label ?? this.selectedProvider}`,
-            hint: '←/→ switch (OpenRouter/OpenAI/Anthropic/Gemini Studio/Vertex AI)',
+            hint: '←/→ switch',
           },
           {
             id: 'modelPicker',
-            label: `Model (${this.selectedModelIndex + 1}/${Math.max(1, models.length)})`,
+            label: `Quick Model (${this.selectedModelIndex + 1}/${Math.max(1, models.length)})`,
             value: `▾ ${pickedModel}`,
-            hint: '←/→ pick · Enter save to config.json',
+            hint: '←/→ pick · Enter save',
           },
           {
             id: 'loadModels',
@@ -273,11 +279,6 @@ export class SettingsModalController {
             label: 'Write Target',
             value: `▾ ${this.modelConfigScope} config.json`,
             hint: '←/→ cycle (nearest / repo / global)',
-          },
-          {
-            id: 'activeModel',
-            label: 'Currently Active Model',
-            value: data.model,
           },
           {
             id: 'thinkingLevel',

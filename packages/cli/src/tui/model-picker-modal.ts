@@ -1,0 +1,207 @@
+import {
+  BUILTIN_MODEL_CATALOG,
+  ModelSpec,
+  SUPPORTED_PROVIDERS,
+  SupportedProviderId,
+} from '@kreeya/llm'
+import { formatCompactCount, padEndToWidth, truncateToWidth } from './layout.js'
+
+export type ProviderFilter = 'all' | SupportedProviderId
+
+const PROVIDER_FILTERS: Array<{ id: ProviderFilter; label: string }> = [
+  { id: 'all', label: 'All' },
+  ...SUPPORTED_PROVIDERS.map((p) => ({ id: p.id as ProviderFilter, label: p.label })),
+]
+
+export interface ModelPickerEntry {
+  id: string
+  provider: SupportedProviderId
+  providerLabel: string
+  shortName: string
+  contextWindow: number
+  supportsThinking: boolean
+  source: 'builtin' | 'live'
+}
+
+function providerLabelFor(provider: string): string {
+  return SUPPORTED_PROVIDERS.find((p) => p.id === provider)?.label ?? provider
+}
+
+function toEntry(spec: Pick<ModelSpec, 'id' | 'provider' | 'contextWindow'> & { supportsThinking?: boolean }, source: 'builtin' | 'live'): ModelPickerEntry {
+  const prefix = `${spec.provider}/`
+  const shortName = spec.id.startsWith(prefix) ? spec.id.slice(prefix.length) : spec.id
+  return {
+    id: spec.id,
+    provider: spec.provider as SupportedProviderId,
+    providerLabel: providerLabelFor(spec.provider),
+    shortName,
+    contextWindow: spec.contextWindow,
+    supportsThinking: Boolean(spec.supportsThinking),
+    source,
+  }
+}
+
+export class ModelPickerController {
+  query = ''
+  providerFilter: ProviderFilter = 'all'
+  selectedIndex = 0
+  scrollOffset = 0
+  configScope: 'nearest' | 'repo' | 'global' = 'nearest'
+  statusMessage = ''
+  readonly openedFromSettings: boolean
+
+  private entries: ModelPickerEntry[]
+
+  constructor(opts: {
+    activeModel?: string
+    openedFromSettings?: boolean
+    initialModels?: ModelPickerEntry[]
+  } = {}) {
+    this.openedFromSettings = Boolean(opts.openedFromSettings)
+    this.entries =
+      opts.initialModels ??
+      BUILTIN_MODEL_CATALOG.map((m) => toEntry(m, 'builtin'))
+
+    if (opts.activeModel) {
+      const idx = this.getFilteredEntries().findIndex((e) => e.id === opts.activeModel)
+      if (idx >= 0) this.selectedIndex = idx
+    }
+  }
+
+  replaceProviderModels(
+    provider: SupportedProviderId,
+    models: Array<Pick<ModelSpec, 'id' | 'provider' | 'contextWindow'> & { supportsThinking?: boolean }>,
+    source: 'builtin' | 'live',
+  ) {
+    if (models.length === 0) return
+    const others = this.entries.filter((e) => e.provider !== provider)
+    const incoming = models.map((m) => toEntry(m, source))
+    this.entries = [...others, ...incoming]
+    this.clampSelection()
+  }
+
+  setQuery(q: string) {
+    this.query = q
+    this.selectedIndex = 0
+    this.scrollOffset = 0
+  }
+
+  cycleProviderFilter(delta: 1 | -1 = 1): ProviderFilter {
+    const idx = PROVIDER_FILTERS.findIndex((f) => f.id === this.providerFilter)
+    const next = (idx + delta + PROVIDER_FILTERS.length) % PROVIDER_FILTERS.length
+    this.providerFilter = PROVIDER_FILTERS[next].id
+    this.selectedIndex = 0
+    this.scrollOffset = 0
+    return this.providerFilter
+  }
+
+  cycleConfigScope(delta: 1 | -1 = 1): 'nearest' | 'repo' | 'global' {
+    const scopes: Array<'nearest' | 'repo' | 'global'> = ['nearest', 'repo', 'global']
+    const idx = scopes.indexOf(this.configScope)
+    this.configScope = scopes[(idx + delta + scopes.length) % scopes.length]
+    return this.configScope
+  }
+
+  getFilteredEntries(): ModelPickerEntry[] {
+    const byProvider =
+      this.providerFilter === 'all'
+        ? this.entries
+        : this.entries.filter((e) => e.provider === this.providerFilter)
+
+    const q = this.query.trim().toLowerCase()
+    if (!q) return byProvider
+
+    const tokens = q.split(/\s+/).filter(Boolean)
+    return byProvider.filter((e) => {
+      const haystack = `${e.id} ${e.providerLabel} ${e.shortName}`.toLowerCase()
+      return tokens.every((tok) => haystack.includes(tok))
+    })
+  }
+
+  private clampSelection() {
+    const len = this.getFilteredEntries().length
+    if (len === 0) {
+      this.selectedIndex = 0
+      this.scrollOffset = 0
+    } else if (this.selectedIndex >= len) {
+      this.selectedIndex = len - 1
+    }
+  }
+
+  moveSelection(delta: 1 | -1, maxVisibleRows = 10) {
+    const len = this.getFilteredEntries().length
+    if (len === 0) return
+    this.selectedIndex = (this.selectedIndex + delta + len) % len
+    if (this.selectedIndex < this.scrollOffset) {
+      this.scrollOffset = this.selectedIndex
+    } else if (this.selectedIndex >= this.scrollOffset + maxVisibleRows) {
+      this.scrollOffset = this.selectedIndex - maxVisibleRows + 1
+    }
+  }
+
+  getSelectedEntry(): ModelPickerEntry | null {
+    const filtered = this.getFilteredEntries()
+    return filtered[this.selectedIndex] ?? null
+  }
+
+  renderBody(params: {
+    activeModel: string
+    innerWidth?: number
+    maxVisibleRows?: number
+  }): string {
+    const width = Math.max(44, params.innerWidth ?? 70)
+    const maxRows = Math.max(4, params.maxVisibleRows ?? 10)
+    const rule = '─'.repeat(Math.min(width, 96))
+
+    const pills = truncateToWidth(
+      PROVIDER_FILTERS.map((f) =>
+        f.id === this.providerFilter ? `[${f.label}]` : ` ${f.label} `,
+      ).join(' '),
+      width,
+    )
+
+    const filtered = this.getFilteredEntries()
+    const visibleSlice = filtered.slice(this.scrollOffset, this.scrollOffset + maxRows)
+
+    const rows: string[] = []
+    if (filtered.length === 0) {
+      rows.push('  (no models match your search — press Backspace or Tab to change provider)')
+    } else {
+      const providerCol = 16
+      const nameCol = Math.max(20, width - providerCol - 20)
+      for (let i = 0; i < visibleSlice.length; i++) {
+        const entry = visibleSlice[i]
+        const absIdx = this.scrollOffset + i
+        const pointer = absIdx === this.selectedIndex ? '▸' : ' '
+        const activeMark = entry.id === params.activeModel ? '✓ ' : '  '
+        const ctxTag = `${formatCompactCount(entry.contextWindow)} ctx`
+        const liveTag = entry.source === 'live' ? ' · live' : ''
+        const thinkTag = entry.supportsThinking ? ' · think' : ''
+        const line = `${pointer} ${activeMark}${padEndToWidth(entry.providerLabel, providerCol)} ${padEndToWidth(entry.shortName, nameCol)} ${ctxTag}${thinkTag}${liveTag}`
+        rows.push(truncateToWidth(line, width))
+      }
+    }
+
+    const scrollHint =
+      filtered.length > maxRows
+        ? `Showing ${this.scrollOffset + 1}–${Math.min(this.scrollOffset + maxRows, filtered.length)} of ${filtered.length}`
+        : `${filtered.length} model${filtered.length === 1 ? '' : 's'}`
+
+    const lines = [
+      pills,
+      rule,
+      ...rows,
+      rule,
+      truncateToWidth(
+        `${scrollHint}  ·  Save target: ${this.configScope} config.json${this.statusMessage ? `  ·  ${this.statusMessage}` : ''}`,
+        width,
+      ),
+      truncateToWidth(
+        '↑/↓ select · Enter save · Tab provider · Ctrl+R load live · Ctrl+T scope · Esc back',
+        width,
+      ),
+    ]
+
+    return lines.join('\n')
+  }
+}
