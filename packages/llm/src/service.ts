@@ -1,0 +1,171 @@
+import { Context, Service } from 'cordis'
+
+declare module 'cordis' {
+  interface Context {
+    llm: LlmService
+  }
+}
+
+export type CanonicalContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'thinking'; text: string; opaqueSignature?: string; originProvider: string }
+  | { type: 'tool_call'; id: string; name: string; input: Record<string, unknown> }
+
+export type CanonicalMessage =
+  | { role: 'user'; content: string | Array<{ type: 'text'; text: string }> }
+  | { role: 'assistant'; content: CanonicalContentBlock[]; provider: string; model: string }
+  | { role: 'tool_result'; toolCallId: string; name: string; output: string; isError: boolean }
+
+export interface LlmUsage {
+  inputTokens: number
+  outputTokens: number
+  cachedTokens: number
+  reasoningTokens: number
+}
+
+export type LlmStreamEvent =
+  | { type: 'text_delta'; text: string }
+  | { type: 'thinking_delta'; text: string }
+  | { type: 'tool_call_delta'; id: string; name?: string; partialJson: string }
+  | { type: 'tool_call_complete'; id: string; name: string; input: Record<string, unknown> }
+  | {
+      type: 'done'
+      stopReason: 'stop' | 'tool_use' | 'max_tokens' | 'aborted'
+      usage: LlmUsage
+    }
+
+export interface ModelSpec {
+  id: string
+  provider: string
+  api: 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-genai'
+  baseUrl?: string
+  authRef?: string
+  contextWindow: number
+  maxOutputTokens: number
+  supportsThinking: boolean
+  cacheStyle: 'none' | 'anthropic-breakpoints' | 'auto-prefix'
+  pricingPerMTok: { input: number; output: number; cachedInput?: number }
+}
+
+export interface LlmRequest {
+  model: ModelSpec
+  systemPrefix: string
+  tailContext?: string
+  messages: CanonicalMessage[]
+  tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>
+  temperature?: number
+  thinkingLevel?: 'off' | 'low' | 'medium' | 'high'
+  signal: AbortSignal
+}
+
+export interface ProviderAdapter {
+  readonly id: string
+  stream(req: LlmRequest, apiKey: string | undefined): AsyncIterable<LlmStreamEvent>
+}
+
+export type LlmErrorKind = 'retryable' | 'context_overflow' | 'auth_error' | 'aborted' | 'fatal'
+
+export class LlmProviderError extends Error {
+  constructor(
+    message: string,
+    public readonly kind: LlmErrorKind,
+    public readonly statusCode?: number,
+    public readonly retryAfterMs?: number,
+  ) {
+    super(message)
+    this.name = 'LlmProviderError'
+  }
+}
+
+export function classifyLlmHttpError(
+  status: number,
+  bodyText: string,
+  retryAfterHeader?: string | null,
+): LlmProviderError {
+  if (status === 401 || status === 403) {
+    return new LlmProviderError(`Authentication failed (HTTP ${status})`, 'auth_error', status)
+  }
+  if (
+    status === 400 &&
+    /context_length|maximum context|too many tokens|prompt is too long/i.test(bodyText)
+  ) {
+    return new LlmProviderError(`Context window exceeded: ${bodyText.slice(0, 200)}`, 'context_overflow', status)
+  }
+  if (status === 429 || status >= 500) {
+    const retrySec = retryAfterHeader ? Number.parseFloat(retryAfterHeader) : Number.NaN
+    const retryAfterMs = Number.isFinite(retrySec) ? Math.max(0, retrySec * 1000) : undefined
+    return new LlmProviderError(
+      `Provider transient error (HTTP ${status}): ${bodyText.slice(0, 200)}`,
+      'retryable',
+      status,
+      retryAfterMs,
+    )
+  }
+  return new LlmProviderError(`Provider error (HTTP ${status}): ${bodyText.slice(0, 200)}`, 'fatal', status)
+}
+
+export function estimateUsageCostUsd(spec: ModelSpec, usage: LlmUsage): number {
+  const cachedRate = spec.pricingPerMTok.cachedInput ?? spec.pricingPerMTok.input
+  const uncachedInput = Math.max(0, usage.inputTokens - usage.cachedTokens)
+  return (
+    (uncachedInput / 1_000_000) * spec.pricingPerMTok.input +
+    (usage.cachedTokens / 1_000_000) * cachedRate +
+    ((usage.outputTokens + usage.reasoningTokens) / 1_000_000) * spec.pricingPerMTok.output
+  )
+}
+
+export class LlmService extends Service {
+  private readonly adapters = new Map<string, ProviderAdapter>()
+  private readonly models = new Map<string, ModelSpec>()
+  private readonly aliases = new Map<string, string>()
+
+  constructor(
+    ctx: Context,
+    private readonly resolveSecret: (authRef: string) => Promise<string | undefined>,
+  ) {
+    super(ctx, 'llm')
+  }
+
+  registerAdapter(adapter: ProviderAdapter) {
+    return this.ctx.effect(() => {
+      this.adapters.set(adapter.id, adapter)
+      return () => {
+        this.adapters.delete(adapter.id)
+      }
+    })
+  }
+
+  registerModel(spec: ModelSpec) {
+    this.models.set(spec.id, spec)
+  }
+
+  listModels(): ModelSpec[] {
+    return [...this.models.values()]
+  }
+
+  setAlias(alias: string, modelId: string) {
+    this.aliases.set(alias, modelId)
+  }
+
+  resolveModel(nameOrAlias: string): ModelSpec {
+    const resolvedId = this.aliases.get(nameOrAlias) ?? nameOrAlias
+    const spec = this.models.get(resolvedId)
+    if (!spec) throw new Error(`Unknown model or alias: ${nameOrAlias}`)
+    return spec
+  }
+
+  async *stream(req: LlmRequest): AsyncIterable<LlmStreamEvent> {
+    const adapter = this.adapters.get(req.model.provider)
+    if (!adapter) throw new Error(`No LLM adapter registered for provider: ${req.model.provider}`)
+
+    const apiKey = req.model.authRef ? await this.resolveSecret(req.model.authRef) : undefined
+    if (req.model.authRef && !apiKey) {
+      throw new LlmProviderError(
+        `Missing credential "${req.model.authRef}". Run /login ${req.model.provider}.`,
+        'auth_error',
+      )
+    }
+
+    yield* adapter.stream(req, apiKey)
+  }
+}

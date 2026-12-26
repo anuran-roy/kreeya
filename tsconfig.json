@@ -17,6 +17,7 @@
       "@kreeya/skills": ["packages/skills/src/index.ts"],
       "@kreeya/instructions": ["packages/instructions/src/index.ts"],
       "@kreeya/tools": ["packages/tools/src/index.ts"],
+      "@kreeya/llm": ["packages/llm/src/index.ts"],
       "@kreeya/classifier-daemon": ["packages/classifier-daemon/src/index.ts"],
       "@kreeya/daemon": ["packages/daemon/src/index.ts"],
       "@kreeya/cli": ["packages/cli/src/index.ts"]

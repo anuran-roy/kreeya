@@ -1,9 +1,9 @@
 import { z } from 'zod'
-import { KreeyaConfig } from '@kreeya/protocol'
+import { KreeyaConfig, ThemeTokenOverridesSchema, UiPreferences } from '@kreeya/protocol'
 
 export type ConfigDiffSignal =
   | { level: 'none' }
-  | { level: 'info'; reason: string }
+  | { level: 'info'; reason: string; uiChanged?: boolean }
   | { level: 'drain'; reason: string; graceMs: number }
   | { level: 'critical'; reason: string; killInFlight: boolean }
 
@@ -28,20 +28,34 @@ const PartialSecurityOverlaySchema = z
   })
   .optional()
 
+const PartialUiOverlaySchema = z
+  .object({
+    theme: z.string().min(1).optional(),
+    themeOverrides: ThemeTokenOverridesSchema.optional(),
+    compactMode: z.boolean().optional(),
+    showThinking: z.boolean().optional(),
+    historyScope: z.enum(['session', 'repo', 'global']).optional(),
+  })
+  .optional()
+
 const PartialConfigOverlaySchema = z.object({
   security: PartialSecurityOverlaySchema,
   preferences: z
     .object({
       model: z.string().optional(),
+      modelAliases: z.record(z.string(), z.string()).optional(),
       temperature: z.number().min(0).max(2).optional(),
+      thinkingLevel: z.enum(['off', 'low', 'medium', 'high']).optional(),
       drainGraceMs: z.number().int().positive().optional(),
       allowGlobalClaudeMdFallback: z.boolean().optional(),
+      ui: PartialUiOverlaySchema,
     })
     .optional(),
   rootServices: z
     .object({
       classifierSocket: z.string().optional(),
       classifierMode: z.enum(['off', 'shadow', 'enforce']).optional(),
+      providers: z.record(z.string(), z.unknown()).optional(),
       mcpServers: z.record(z.string(), z.unknown()).optional(),
       plugins: z.array(z.string()).optional(),
     })
@@ -63,10 +77,34 @@ function union(parent: string[], child?: string[]): string[] {
   return [...new Set([...parent, ...(child ?? [])])]
 }
 
+export function stripUntrustedUiPreferences(raw: Record<string, unknown>): Record<string, unknown> {
+  const { preferences, ...rest } = raw
+  if (preferences && typeof preferences === 'object' && !Array.isArray(preferences)) {
+    const { ui: _ignoredUi, ...safePrefs } = preferences as Record<string, unknown>
+    return { ...rest, preferences: safePrefs }
+  }
+  return raw
+}
+
 export function stripUntrustedRepoFields(raw: Record<string, unknown>): Record<string, unknown> {
-  // Untrusted repositories cannot alter rootServices, plugins, MCP, or classifier sockets
-  const { rootServices: _ignored, ...safe } = raw
-  return safe
+  // Untrusted repositories cannot alter rootServices (providers, plugins, MCP, classifier)
+  // and cannot alter preferences.ui (anti-spoofing guard for themes/approval modals)
+  const { rootServices: _ignored, ...withoutRoot } = raw
+  return stripUntrustedUiPreferences(withoutRoot)
+}
+
+export function mergeUiPreferences(
+  parent: UiPreferences,
+  child?: Partial<UiPreferences>,
+): UiPreferences {
+  return {
+    ...parent,
+    ...(child ?? {}),
+    themeOverrides: {
+      ...parent.themeOverrides,
+      ...(child?.themeOverrides ?? {}),
+    },
+  }
 }
 
 export function mergeMonotonic(
@@ -118,9 +156,25 @@ export function mergeMonotonic(
     preferences: {
       ...parent.preferences,
       ...(parsed.preferences ?? {}),
+      modelAliases: {
+        ...parent.preferences.modelAliases,
+        ...(parsed.preferences?.modelAliases ?? {}),
+      },
+      ui: mergeUiPreferences(parent.preferences.ui, parsed.preferences?.ui),
     },
     rootServices: isTrustedRepo
-      ? { ...parent.rootServices, ...(parsed.rootServices ?? {}) }
+      ? {
+          ...parent.rootServices,
+          ...(parsed.rootServices ?? {}),
+          providers: {
+            ...parent.rootServices.providers,
+            ...(parsed.rootServices?.providers ?? {}),
+          },
+          mcpServers: {
+            ...parent.rootServices.mcpServers,
+            ...(parsed.rootServices?.mcpServers ?? {}),
+          },
+        }
       : parent.rootServices,
   }
 }
@@ -166,7 +220,12 @@ export function classifyConfigDiff(prev: KreeyaConfig, next: KreeyaConfig): Conf
   }
 
   if (JSON.stringify(prev) !== JSON.stringify(next)) {
-    return { level: 'info', reason: 'preferences updated' }
+    const uiChanged = JSON.stringify(prev.preferences.ui) !== JSON.stringify(next.preferences.ui)
+    return {
+      level: 'info',
+      reason: uiChanged ? 'ui preferences updated' : 'preferences updated',
+      uiChanged,
+    }
   }
 
   return { level: 'none' }

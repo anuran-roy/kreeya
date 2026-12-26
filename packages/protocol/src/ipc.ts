@@ -54,11 +54,90 @@ export const IpcRequestSchema = z.discriminatedUnion('op', [
     reviewerModel: z.string().optional(),
   }),
   z.object({ op: z.literal('reload_config') }),
+  z.object({
+    op: z.literal('config_patch'),
+    scope: z.enum(['global', 'repo']),
+    repoRoot: z.string().optional(),
+    patch: z.record(z.string(), z.unknown()),
+  }),
+  z.object({
+    op: z.literal('slash'),
+    sessionId: z.string(),
+    raw: z.string(),
+  }),
+  z.object({
+    op: z.literal('approval_respond'),
+    approvalId: z.string(),
+    decision: z.enum(['allow-once', 'allow-session', 'deny-once']),
+  }),
+  z.object({
+    op: z.literal('history_list'),
+    sessionId: z.string().optional(),
+    repoRoot: z.string().optional(),
+    limit: z.number().int().positive().default(100),
+  }),
+  z.object({
+    op: z.literal('history_search'),
+    query: z.string(),
+    limit: z.number().int().positive().default(20),
+  }),
+  z.object({
+    op: z.literal('attach'),
+    sessionId: z.string(),
+  }),
   z.object({ op: z.literal('close_session'), sessionId: z.string() }),
   z.object({ op: z.literal('shutdown') }),
 ])
 
 export type IpcRequest = z.infer<typeof IpcRequestSchema>
+
+export type DaemonPushEvent =
+  | {
+      event: 'ui_state_sync'
+      sessionId: string
+      generation: number
+      preferences: Record<string, unknown>
+      securitySummary: {
+        netBlocked: boolean
+        classifierMode: string
+        consecutiveBlocks: number
+        sessionBlocks: number
+        timeoutMs: number
+      }
+      pendingSkillsCount: number
+      pendingApprovals: Array<{
+        approvalId: string
+        sessionId: string
+        tool: string
+        command: string
+        reason: string
+      }>
+    }
+  | {
+      event: 'ui_config_updated'
+      generation: number
+      ui: Record<string, unknown>
+    }
+  | {
+      event: 'approval_request'
+      approvalId: string
+      sessionId: string
+      tool: string
+      command: string
+      reason: string
+    }
+  | {
+      event: 'stream_delta'
+      sessionId: string
+      turn: number
+      kind: 'text' | 'thinking'
+      text: string
+    }
+  | {
+      event: 'control_alert'
+      level: 'error' | 'warning'
+      reason: string
+    }
 
 export const IpcResponseSchema = z.discriminatedUnion('ok', [
   z.object({

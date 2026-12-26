@@ -5,11 +5,17 @@ import path from 'node:path'
 import { Context } from 'cordis'
 import { ConfigReloadResult, ConfigService } from '@kreeya/config'
 import { ControlBus } from '@kreeya/control-bus'
-import { IpcRequestSchema, IpcResponse } from '@kreeya/protocol'
+import { AnthropicMessagesAdapter, LlmService, OpenAICompatibleAdapter } from '@kreeya/llm'
+import { DaemonPushEvent, IpcRequestSchema, IpcResponse } from '@kreeya/protocol'
 import { NonoCliSandbox } from '@kreeya/sandbox-nono'
 import { rehydrateAllSessions } from '@kreeya/session-store'
 import { ReviewCycleRunners, ReviewWorkflowService } from '@kreeya/workflow-review'
 import { ManagedSession, TurnHandler } from './session.js'
+import { ApprovalBrokerService } from './usability/approval-broker.js'
+import { AuthStoreService } from './usability/auth-store.js'
+import { CommandRegistry } from './usability/command-registry.js'
+import { HistoryStoreService } from './usability/history-store.js'
+import { CheckpointManager, CompactionManager, UsageLedgerService } from './usability/power-features.js'
 
 export interface KreeyaDaemonOptions {
   kreeyaHome?: string
@@ -27,10 +33,18 @@ export class KreeyaDaemon {
   readonly config: ConfigService
   readonly controlBus: ControlBus
   readonly sandbox: NonoCliSandbox
+  readonly authStore: AuthStoreService
+  readonly historyStore: HistoryStoreService
+  readonly approvalBroker: ApprovalBrokerService
+  readonly usageLedger: UsageLedgerService
+  readonly llm: LlmService
   readonly kreeyaHome: string
   readonly socketPath: string
 
   private readonly sessions = new Map<string, ManagedSession>()
+  private readonly checkpoints = new Map<string, CheckpointManager>()
+  private readonly compactions = new Map<string, CompactionManager>()
+  private readonly attachedClients = new Map<net.Socket, string>()
   private readonly turnHandler?: TurnHandler
   private server: net.Server | null = null
 
@@ -48,8 +62,70 @@ export class KreeyaDaemon {
       onReload: (res) => this.handleConfigReload(res),
     })
 
+    this.authStore = new AuthStoreService(this.rootCtx, this.kreeyaHome)
+    this.historyStore = new HistoryStoreService(this.rootCtx, this.kreeyaHome)
+    this.usageLedger = new UsageLedgerService(this.rootCtx)
+    this.approvalBroker = new ApprovalBrokerService(this.rootCtx, (approval) => {
+      this.pushToSessionClients(approval.sessionId, {
+        event: 'approval_request',
+        ...approval,
+      })
+    })
+    this.llm = new LlmService(this.rootCtx, (authRef) => this.authStore.resolveSecret(authRef))
+    this.llm.registerAdapter(new OpenAICompatibleAdapter('openai'))
+    this.llm.registerAdapter(new OpenAICompatibleAdapter('local', 'http://127.0.0.1:8787/v1'))
+    this.llm.registerAdapter(new AnthropicMessagesAdapter())
+
     if (opts.enableReviewWorkflow !== false) {
       new ReviewWorkflowService(this.rootCtx, opts.reviewRunners)
+    }
+
+    this.rootCtx.on('control/alert', (sig) => {
+      this.pushToAllClients({
+        event: 'control_alert',
+        level: sig.level,
+        reason: sig.reason,
+      })
+    })
+  }
+
+  private writePush(socket: net.Socket, payload: DaemonPushEvent) {
+    if (!socket.destroyed) {
+      socket.write(`${JSON.stringify(payload)}\n`)
+    }
+  }
+
+  private pushToAllClients(payload: DaemonPushEvent) {
+    for (const socket of this.attachedClients.keys()) {
+      this.writePush(socket, payload)
+    }
+  }
+
+  private pushToSessionClients(sessionId: string, payload: DaemonPushEvent) {
+    for (const [socket, sid] of this.attachedClients.entries()) {
+      if (sid === sessionId) {
+        this.writePush(socket, payload)
+      }
+    }
+  }
+
+  buildUiStateSync(session: ManagedSession): DaemonPushEvent {
+    const snap = this.config.getSnapshot()
+    const state = session.getState()
+    return {
+      event: 'ui_state_sync',
+      sessionId: session.sessionId,
+      generation: snap.generation,
+      preferences: snap.config.preferences as unknown as Record<string, unknown>,
+      securitySummary: {
+        netBlocked: snap.config.security.allowDomains.length === 0,
+        classifierMode: snap.config.rootServices.classifierMode,
+        consecutiveBlocks: state.breaker.consecutiveBlocks,
+        sessionBlocks: state.breaker.sessionBlocks,
+        timeoutMs: snap.config.security.timeoutMs,
+      },
+      pendingSkillsCount: session.skills.getPendingSkills().length,
+      pendingApprovals: this.approvalBroker.listPending(session.sessionId),
     }
   }
 
@@ -81,7 +157,7 @@ export class KreeyaDaemon {
         rehydratedState: state,
         turnHandler: this.turnHandler,
       })
-      this.sessions.set(session.sessionId, session)
+      this.registerSessionHelpers(session)
     }
 
     await fs.rm(this.socketPath, { force: true })
@@ -95,7 +171,7 @@ export class KreeyaDaemon {
           const line = buf.slice(0, nl)
           buf = buf.slice(nl + 1)
           chain = chain.then(async () => {
-            const response = await this.handleRawIpc(line)
+            const response = await this.handleRawIpc(line, socket)
             if (!socket.destroyed) {
               socket.write(`${JSON.stringify(response)}\n`)
             }
@@ -103,7 +179,13 @@ export class KreeyaDaemon {
           nl = buf.indexOf('\n')
         }
       })
-      socket.on('error', () => socket.destroy())
+      socket.on('close', () => {
+        this.attachedClients.delete(socket)
+      })
+      socket.on('error', () => {
+        this.attachedClients.delete(socket)
+        socket.destroy()
+      })
     })
 
     await new Promise<void>((resolve, reject) => {
@@ -117,6 +199,18 @@ export class KreeyaDaemon {
         }
       })
     })
+  }
+
+  private registerSessionHelpers(session: ManagedSession) {
+    this.sessions.set(session.sessionId, session)
+    this.checkpoints.set(
+      session.sessionId,
+      new CheckpointManager(session.sessionId, session.workspace.paths.worktreePath),
+    )
+    this.compactions.set(
+      session.sessionId,
+      new CompactionManager(session.workspace.paths.scratchRoot),
+    )
   }
 
   async handleConfigReload(result: ConfigReloadResult): Promise<void> {
@@ -140,6 +234,16 @@ export class KreeyaDaemon {
 
     const sig = result.signal
     if (sig.level === 'none') return
+
+    // Immediate UI repaint on preferences.ui changes without interrupting active turns
+    if (sig.level === 'info' && sig.uiChanged) {
+      this.pushToAllClients({
+        event: 'ui_config_updated',
+        generation: result.snapshot.generation,
+        ui: result.snapshot.config.preferences.ui as unknown as Record<string, unknown>,
+      })
+    }
+
     if (sig.level === 'info') {
       await this.controlBus.broadcast({
         level: 'info',
@@ -161,6 +265,10 @@ export class KreeyaDaemon {
         killInFlight: sig.killInFlight,
       })
     }
+
+    for (const session of this.sessions.values()) {
+      this.pushToSessionClients(session.sessionId, this.buildUiStateSync(session))
+    }
   }
 
   async reloadConfig(repoRoot?: string): Promise<ConfigReloadResult> {
@@ -178,7 +286,7 @@ export class KreeyaDaemon {
       initialSnapshot: this.config.getSnapshot(),
       turnHandler: this.turnHandler,
     })
-    this.sessions.set(session.sessionId, session)
+    this.registerSessionHelpers(session)
     return session
   }
 
@@ -186,7 +294,173 @@ export class KreeyaDaemon {
     return this.sessions.get(sessionId)
   }
 
-  private async handleRawIpc(line: string): Promise<IpcResponse> {
+  getCheckpoints(sessionId: string): CheckpointManager | undefined {
+    return this.checkpoints.get(sessionId)
+  }
+
+  getCompaction(sessionId: string): CompactionManager | undefined {
+    return this.compactions.get(sessionId)
+  }
+
+  private buildCommandRegistry(session: ManagedSession): CommandRegistry {
+    const registry = new CommandRegistry(this.kreeyaHome)
+
+    registry.register('help', async () => ({
+      kind: 'control',
+      output: `Available commands: ${registry.listNames().map((n) => `/${n}`).join(', ')}`,
+    }))
+
+    registry.register('status', async () => {
+      const s = session.getState()
+      const totals = this.usageLedger.getTotals(s.rootSessionId)
+      return {
+        kind: 'control',
+        output: [
+          `Session: ${s.sessionId} (${s.mode}, status=${s.status})`,
+          `Worktree: ${s.worktreePath}`,
+          `Config gen: ${s.configGeneration} | Turns: ${s.turnCount}`,
+          `Breaker: consecutive=${s.breaker.consecutiveBlocks}, session=${s.breaker.sessionBlocks}`,
+          `Usage: in=${totals.inputTokens} out=${totals.outputTokens} cost=$${totals.costUsd.toFixed(4)}`,
+        ].join('\n'),
+      }
+    })
+
+    registry.register('sessions', async () => ({
+      kind: 'control',
+      output: [...this.sessions.values()]
+        .map((s) => `${s.sessionId} (${s.getState().status}, turns=${s.getState().turnCount})`)
+        .join('\n'),
+    }))
+
+    registry.register('settings', async () => ({
+      kind: 'control',
+      openModal: 'settings',
+      output: 'Opening settings modal...',
+    }))
+
+    registry.register('theme', async (args) => {
+      if (!args || args === 'list') {
+        const cur = this.config.getSnapshot().config.preferences.ui.theme
+        return {
+          kind: 'control',
+          output: `Current theme: ${cur}\nBuilt-in themes: kreeya-dark, kreeya-light, high-contrast, nord, catppuccin-mocha, ansi-16`,
+        }
+      }
+      const res = await this.config.applyConfigPatch('global', { preferences: { ui: { theme: args } } })
+      await this.handleConfigReload(res)
+      return {
+        kind: 'control',
+        output: res.ok ? `Theme switched to "${args}".` : `Failed to switch theme: ${res.signal.level === 'error' ? res.signal.reason : 'unknown'}`,
+      }
+    })
+
+    registry.register('model', async (args) => {
+      const prev = this.config.getSnapshot().config.preferences.model
+      if (!args) {
+        return { kind: 'control', output: `Current model: ${prev}` }
+      }
+      const res = await this.config.applyConfigPatch('global', { preferences: { model: args } })
+      await this.handleConfigReload(res)
+      if (res.ok) {
+        await session.store.appendEvent({
+          type: 'model_switched',
+          from: prev,
+          to: args,
+          ts: new Date().toISOString(),
+        })
+      }
+      return {
+        kind: 'control',
+        output: res.ok ? `Model set to "${args}" (effective next turn).` : `Failed to set model.`,
+      }
+    })
+
+    registry.register('thinking', async (args) => {
+      const level = args as 'off' | 'low' | 'medium' | 'high'
+      if (!['off', 'low', 'medium', 'high'].includes(level)) {
+        return { kind: 'control', output: 'Usage: /thinking <off|low|medium|high>' }
+      }
+      const res = await this.config.applyConfigPatch('global', { preferences: { thinkingLevel: level } })
+      await this.handleConfigReload(res)
+      return { kind: 'control', output: `Thinking level set to "${level}".` }
+    })
+
+    registry.register('login', async (args) => {
+      const [provider, token] = args.split(/\s+/)
+      if (!provider || !token) {
+        return { kind: 'control', output: 'Usage: /login <provider> <token>' }
+      }
+      await this.authStore.setSecret(provider, token)
+      return { kind: 'control', output: `Stored credential for "${provider}" in mode 0600 auth.json.` }
+    })
+
+    registry.register('logout', async (args) => {
+      if (!args) return { kind: 'control', output: 'Usage: /logout <provider>' }
+      await this.authStore.deleteSecret(args)
+      return { kind: 'control', output: `Removed credential for "${args}".` }
+    })
+
+    registry.register('trust', async () => {
+      const hash = await this.config.trustRepo(session.workspace.paths.repoRoot)
+      await this.reloadConfig(session.workspace.paths.repoRoot)
+      return { kind: 'control', output: `Trusted repo ${session.workspace.paths.repoRoot} (${hash.slice(0, 12)}).` }
+    })
+
+    registry.register('cost', async () => {
+      const totals = this.usageLedger.getTotals(session.getState().rootSessionId)
+      return {
+        kind: 'control',
+        output: `Tokens: input=${totals.inputTokens}, output=${totals.outputTokens}, cached=${totals.cachedTokens}, reasoning=${totals.reasoningTokens} | Total: $${totals.costUsd.toFixed(4)}`,
+      }
+    })
+
+    registry.register('diff', async () => {
+      const diff = (await this.checkpoints.get(session.sessionId)?.diff()) ?? ''
+      return { kind: 'control', output: diff || '(no uncommitted changes)' }
+    })
+
+    registry.register('undo', async (args) => {
+      const n = Math.max(1, Number.parseInt(args || '1', 10) || 1)
+      const restored = await this.checkpoints.get(session.sessionId)?.undo(n)
+      return {
+        kind: 'control',
+        output: restored ? `Restored checkpoint ${restored.ref} (${restored.sha.slice(0, 8)}).` : 'No checkpoints available.',
+      }
+    })
+
+    registry.register('compact', async (args) => {
+      const events = await session.store.readEvents()
+      const msgs = events
+        .filter((e): e is Extract<typeof e, { type: 'user_message' | 'assistant_message' }> =>
+          e.type === 'user_message' || e.type === 'assistant_message',
+        )
+        .map((e) => ({ role: e.type === 'user_message' ? 'user' : 'assistant', text: e.text }))
+      const summary = this.compactions.get(session.sessionId)?.summarizeMessages(msgs, args || undefined) ?? ''
+      return { kind: 'control', output: summary }
+    })
+
+    registry.register('reload', async () => {
+      const res = await this.reloadConfig(session.workspace.paths.repoRoot)
+      return { kind: 'control', output: `Reloaded config (gen=${res.snapshot.generation}).` }
+    })
+
+    registry.register('classifier', async (args) => {
+      if (!args || args === 'status') {
+        const cfg = this.config.getSnapshot().config.rootServices
+        return { kind: 'control', output: `Classifier mode=${cfg.classifierMode}, socket=${cfg.classifierSocket}` }
+      }
+      if (!['off', 'shadow', 'enforce'].includes(args)) {
+        return { kind: 'control', output: 'Usage: /classifier <status|off|shadow|enforce>' }
+      }
+      const res = await this.config.applyConfigPatch('global', { rootServices: { classifierMode: args } })
+      await this.handleConfigReload(res)
+      return { kind: 'control', output: `Classifier mode set to "${args}".` }
+    })
+
+    return registry
+  }
+
+  private async handleRawIpc(line: string, socket?: net.Socket): Promise<IpcResponse> {
     try {
       const req = IpcRequestSchema.parse(JSON.parse(line))
       switch (req.op) {
@@ -210,11 +484,90 @@ export class KreeyaDaemon {
           return { ok: true, data: s.getState() }
         }
 
+        case 'attach': {
+          const s = this.sessions.get(req.sessionId)
+          if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
+          if (socket) {
+            this.attachedClients.set(socket, req.sessionId)
+          }
+          return { ok: true, data: this.buildUiStateSync(s) }
+        }
+
         case 'send_prompt': {
           const s = this.sessions.get(req.sessionId)
           if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
+          await this.historyStore.append({
+            prompt: req.prompt,
+            sessionId: s.sessionId,
+            repoRoot: s.workspace.paths.repoRoot,
+          })
+          const cp = await this.checkpoints.get(s.sessionId)?.createCheckpoint(s.getState().turnCount + 1)
+          if (cp) {
+            await s.store.appendEvent({
+              type: 'checkpoint_created',
+              turn: s.getState().turnCount + 1,
+              ref: cp.ref,
+              sha: cp.sha,
+              ts: new Date().toISOString(),
+            })
+          }
           const res = await s.runTurn(req.prompt)
           return { ok: true, data: res }
+        }
+
+        case 'slash': {
+          const s = this.sessions.get(req.sessionId)
+          if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
+          const registry = this.buildCommandRegistry(s)
+          const res = await registry.dispatch(req.raw)
+          if (res.kind === 'prompt_template' && res.expandedPrompt) {
+            const turnRes = await s.runTurn(res.expandedPrompt)
+            return { ok: true, data: { kind: 'prompt_template', output: turnRes.response, turn: turnRes } }
+          }
+          return { ok: true, data: res }
+        }
+
+        case 'config_patch': {
+          const res = await this.config.applyConfigPatch(req.scope, req.patch, req.repoRoot)
+          await this.handleConfigReload(res)
+          if (!res.ok) {
+            return {
+              ok: false,
+              error: res.signal.level === 'error' ? res.signal.reason : 'config_patch rejected',
+            }
+          }
+          return { ok: true, data: res }
+        }
+
+        case 'approval_respond': {
+          const resolved = this.approvalBroker.respond(req.approvalId, req.decision)
+          const s = this.sessions.get(resolved.sessionId)
+          if (s) {
+            await s.store.appendEvent({
+              type: 'approval_decision',
+              approvalId: resolved.approvalId,
+              tool: resolved.tool,
+              command: resolved.command,
+              decision: req.decision,
+              ts: new Date().toISOString(),
+            })
+            this.pushToSessionClients(s.sessionId, this.buildUiStateSync(s))
+          }
+          return { ok: true, data: { approvalId: resolved.approvalId, decision: req.decision } }
+        }
+
+        case 'history_list': {
+          const entries = await this.historyStore.list({
+            sessionId: req.sessionId,
+            repoRoot: req.repoRoot,
+            limit: req.limit,
+          })
+          return { ok: true, data: entries }
+        }
+
+        case 'history_search': {
+          const entries = await this.historyStore.search(req.query, req.limit)
+          return { ok: true, data: entries }
         }
 
         case 'run_shell': {
@@ -260,8 +613,11 @@ export class KreeyaDaemon {
         case 'close_session': {
           const s = this.sessions.get(req.sessionId)
           if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
+          this.approvalBroker.clearSession(req.sessionId)
           await s.close()
           this.sessions.delete(req.sessionId)
+          this.checkpoints.delete(req.sessionId)
+          this.compactions.delete(req.sessionId)
           return { ok: true, data: { closed: req.sessionId } }
         }
 
@@ -280,6 +636,10 @@ export class KreeyaDaemon {
   async stop(): Promise<void> {
     this.config.stopWatching()
     this.sandbox.killAllActive()
+    for (const sock of this.attachedClients.keys()) {
+      sock.destroy()
+    }
+    this.attachedClients.clear()
     if (this.server) {
       await new Promise<void>((resolve) => {
         this.server!.close(() => resolve())

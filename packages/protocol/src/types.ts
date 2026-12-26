@@ -20,20 +20,48 @@ export const SecurityPolicySchema = z.object({
 
 export type SecurityPolicy = z.infer<typeof SecurityPolicySchema>
 
+const HexColorSchema = z.string().regex(/^#[0-9a-fA-F]{6}$/, 'Must be #RRGGBB hex')
+
+export const ThemeTokenOverridesSchema = z
+  .object({
+    accent: HexColorSchema.optional(),
+    border: HexColorSchema.optional(),
+    bg: HexColorSchema.optional(),
+    text: HexColorSchema.optional(),
+    textMuted: HexColorSchema.optional(),
+    // Security-critical slots (danger, warning, approval borders) are intentionally excluded
+  })
+  .strict()
+
+export const UiPreferencesSchema = z.object({
+  theme: z.string().min(1).default('kreeya-dark'),
+  themeOverrides: ThemeTokenOverridesSchema.default({}),
+  compactMode: z.boolean().default(false),
+  showThinking: z.boolean().default(true),
+  historyScope: z.enum(['session', 'repo', 'global']).default('repo'),
+})
+
+export type ThemeTokenOverrides = z.infer<typeof ThemeTokenOverridesSchema>
+export type UiPreferences = z.infer<typeof UiPreferencesSchema>
+
 export const KreeyaConfigSchema = z.object({
   security: SecurityPolicySchema.default({}),
   preferences: z
     .object({
       model: z.string().default('default'),
+      modelAliases: z.record(z.string(), z.string()).default({}),
       temperature: z.number().min(0).max(2).default(0.2),
+      thinkingLevel: z.enum(['off', 'low', 'medium', 'high']).default('off'),
       drainGraceMs: z.number().int().positive().default(15_000),
       allowGlobalClaudeMdFallback: z.boolean().default(false),
+      ui: UiPreferencesSchema.default({}),
     })
     .default({}),
   rootServices: z
     .object({
       classifierSocket: z.string().default('~/.kreeya/run/classifier.sock'),
       classifierMode: z.enum(['off', 'shadow', 'enforce']).default('enforce'),
+      providers: z.record(z.string(), z.unknown()).default({}),
       mcpServers: z.record(z.string(), z.unknown()).default({}),
       plugins: z.array(z.string()).default([]),
     })
@@ -157,4 +185,25 @@ export type SessionEvent =
       trust: 'host-global' | 'repo-untrusted'
       ts: string
     }
+  | { type: 'model_switched'; from: string; to: string; ts: string }
+  | {
+      type: 'approval_decision'
+      approvalId: string
+      tool: string
+      command: string
+      decision: 'allow-once' | 'allow-session' | 'deny-once'
+      ts: string
+    }
+  | {
+      type: 'usage_recorded'
+      turn: number
+      model: string
+      inputTokens: number
+      outputTokens: number
+      cachedTokens: number
+      reasoningTokens: number
+      costUsd: number
+      ts: string
+    }
+  | { type: 'checkpoint_created'; turn: number; ref: string; sha: string; ts: string }
   | { type: 'turn_interrupted'; turn: number; reason: string; killedPid?: number; ts: string }

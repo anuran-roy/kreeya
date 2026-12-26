@@ -6,9 +6,11 @@ import {
   ScrollBoxRenderable,
   TextRenderable,
 } from '@opentui/core'
-import { ApprovedSkillPin, PendingSkillSummary, SessionState } from '@kreeya/protocol'
+import { ApprovedSkillPin, DaemonPushEvent, PendingSkillSummary, SessionState, UiPreferencesSchema } from '@kreeya/protocol'
 import { dispatchCliInput, HELP_TEXT } from './commands.js'
 import { KreeyaIpcClient } from './ipc-client.js'
+import { PromptHistoryNavigator } from './tui/history-navigator.js'
+import { KreeyaTheme, resolveEffectiveTheme } from './tui/theme.js'
 
 export interface TuiAppState {
   session: SessionState
@@ -67,6 +69,7 @@ export function formatSidebarContent(app: TuiAppState): string {
 export interface LaunchTuiOptions {
   client: KreeyaIpcClient
   session: SessionState
+  cliThemeOverride?: string
 }
 
 export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
@@ -74,6 +77,16 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     active: opts.session.approvedSkills,
     pending: [] as PendingSkillSummary[],
   }))
+  const initialHistory = await opts.client
+    .listHistory({ sessionId: opts.session.sessionId, repoRoot: opts.session.repoRoot })
+    .catch(() => [])
+  const historyNav = new PromptHistoryNavigator(initialHistory)
+
+  let activeUiPrefs = UiPreferencesSchema.parse({})
+  let activeTheme: KreeyaTheme = await resolveEffectiveTheme({
+    ui: activeUiPrefs,
+    cliThemeOverride: opts.cliThemeOverride,
+  })
 
   const appState: TuiAppState = {
     session: opts.session,
@@ -96,7 +109,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     width: '100%',
     height: '100%',
     flexDirection: 'column',
-    backgroundColor: '#0f111a',
+    backgroundColor: activeTheme.colors.bg,
   })
 
   // Header status bar
@@ -106,8 +119,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     width: '100%',
     border: true,
     borderStyle: 'rounded',
-    borderColor: '#4c566a',
-    backgroundColor: '#161925',
+    borderColor: activeTheme.colors.border,
+    backgroundColor: activeTheme.colors.surface,
     paddingLeft: 1,
     paddingRight: 1,
   })
@@ -118,7 +131,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       appState.activeSkills.length,
       appState.pendingSkills.length,
     ),
-    fg: '#88c0d0',
+    fg: activeTheme.colors.accent,
   })
   headerBox.add(headerText)
 
@@ -136,7 +149,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     flexGrow: 1,
     border: true,
     borderStyle: 'single',
-    borderColor: '#3b4252',
+    borderColor: activeTheme.colors.border,
     title: 'Transcript',
     padding: 1,
   })
@@ -146,14 +159,14 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     width: 34,
     border: true,
     borderStyle: 'single',
-    borderColor: '#3b4252',
+    borderColor: activeTheme.colors.border,
     title: 'Harness State',
     padding: 1,
   })
   const sidebarText = new TextRenderable(renderer, {
     id: 'kreeya-sidebar-text',
     content: formatSidebarContent(appState),
-    fg: '#d8dee9',
+    fg: activeTheme.colors.textMuted,
   })
   sidebarBox.add(sidebarText)
 
@@ -167,11 +180,23 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     width: '100%',
     border: true,
     borderStyle: 'rounded',
-    borderColor: '#81a1c1',
-    title: 'Prompt (Enter to send, Ctrl+C or /quit to exit)',
+    borderColor: activeTheme.colors.borderFocused,
+    title: 'Prompt (Enter to send · ↑/↓ history · /settings · /theme · Ctrl+C or /quit)',
     paddingLeft: 1,
     paddingRight: 1,
   })
+
+  const applyTheme = (theme: KreeyaTheme) => {
+    activeTheme = theme
+    rootContainer.backgroundColor = theme.colors.bg
+    headerBox.borderColor = theme.colors.border
+    headerBox.backgroundColor = theme.colors.surface
+    headerText.fg = theme.colors.accent
+    transcriptBox.borderColor = theme.colors.border
+    sidebarBox.borderColor = theme.colors.border
+    sidebarText.fg = theme.colors.textMuted
+    inputBox.borderColor = theme.colors.borderFocused
+  }
 
   const promptInput = new InputRenderable(renderer, {
     id: 'kreeya-prompt-input',
@@ -222,16 +247,52 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     appendTranscript(initial.role, initial.text)
   }
 
+  const attached = await opts.client
+    .attach(opts.session.sessionId, (ev: DaemonPushEvent) => {
+      if (ev.event === 'ui_config_updated') {
+        activeUiPrefs = UiPreferencesSchema.parse(ev.ui)
+        void resolveEffectiveTheme({
+          ui: activeUiPrefs,
+          cliThemeOverride: opts.cliThemeOverride,
+        }).then((theme) => applyTheme(theme))
+      } else if (ev.event === 'approval_request') {
+        appendTranscript(
+          'system',
+          `[approval:${ev.approvalId}] ${ev.tool}: ${ev.command} (${ev.reason})`,
+        )
+      } else if (ev.event === 'control_alert') {
+        appendTranscript('error', `[${ev.level}] ${ev.reason}`)
+      }
+    })
+    .catch(() => null)
+
   let busy = false
   let resolveExit: (() => void) | null = null
   const exitPromise = new Promise<void>((resolve) => {
     resolveExit = resolve
   })
 
+  renderer.keyInput.on('keypress', (key: { name?: string }) => {
+    if (key.name === 'up') {
+      const prev = historyNav.previous(promptInput.value, 0)
+      if (prev !== null) promptInput.value = prev
+    } else if (key.name === 'down') {
+      const next = historyNav.next(promptInput.value, promptInput.value.length)
+      if (next !== null) promptInput.value = next
+    }
+  })
+
   promptInput.on(InputRenderableEvents.ENTER, async (submitted: string) => {
     const text = (submitted ?? promptInput.value).trim()
     if (!text || busy) return
     promptInput.value = ''
+    historyNav.push({
+      id: `local_${Date.now()}`,
+      prompt: text,
+      sessionId: appState.session.sessionId,
+      repoRoot: appState.session.repoRoot,
+      ts: new Date().toISOString(),
+    })
     appendTranscript('user', text)
     busy = true
     try {
@@ -247,6 +308,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       if (res.output) appendTranscript('assistant', res.output)
       refreshChrome()
       if (res.shouldExit) {
+        attached?.detach()
         renderer.destroy()
         resolveExit?.()
       }

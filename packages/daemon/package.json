@@ -13,6 +13,7 @@
     "@kreeya/config": "workspace:*",
     "@kreeya/control-bus": "workspace:*",
     "@kreeya/instructions": "workspace:*",
+    "@kreeya/llm": "workspace:*",
     "@kreeya/policy": "workspace:*",
     "@kreeya/protocol": "workspace:*",
     "@kreeya/sandbox-nono": "workspace:*",

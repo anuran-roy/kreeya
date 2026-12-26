@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   ApprovedSkillPin,
+  DaemonPushEvent,
   IpcRequest,
   IpcResponseSchema,
   PendingSkillSummary,
@@ -10,6 +11,7 @@ import {
   SessionState,
   SessionTurnResponse,
 } from '@kreeya/protocol'
+import { HistoryEntry } from './tui/history-navigator.js'
 
 export class KreeyaIpcClient {
   readonly socketPath: string
@@ -143,6 +145,90 @@ export class KreeyaIpcClient {
 
   reloadConfig(): Promise<unknown> {
     return this.request({ op: 'reload_config' })
+  }
+
+  configPatch(
+    scope: 'global' | 'repo',
+    patch: Record<string, unknown>,
+    repoRoot?: string,
+  ): Promise<unknown> {
+    return this.request({ op: 'config_patch', scope, patch, repoRoot })
+  }
+
+  slash(sessionId: string, raw: string): Promise<{ kind: string; output?: string; openModal?: string }> {
+    return this.request({ op: 'slash', sessionId, raw })
+  }
+
+  respondApproval(
+    approvalId: string,
+    decision: 'allow-once' | 'allow-session' | 'deny-once',
+  ): Promise<{ approvalId: string; decision: string }> {
+    return this.request({ op: 'approval_respond', approvalId, decision })
+  }
+
+  listHistory(opts: { sessionId?: string; repoRoot?: string; limit?: number } = {}): Promise<HistoryEntry[]> {
+    return this.request({
+      op: 'history_list',
+      sessionId: opts.sessionId,
+      repoRoot: opts.repoRoot,
+      limit: opts.limit ?? 100,
+    })
+  }
+
+  searchHistory(query: string, limit = 20): Promise<HistoryEntry[]> {
+    return this.request({ op: 'history_search', query, limit })
+  }
+
+  /**
+   * Opens a persistent UDS connection attached to `sessionId` to receive
+   * live DaemonPushEvent frames (ui_state_sync, ui_config_updated, approval_request, etc.).
+   */
+  attach(
+    sessionId: string,
+    onPush: (ev: DaemonPushEvent) => void,
+  ): Promise<{ initialSync: DaemonPushEvent; detach: () => void }> {
+    return new Promise((resolve, reject) => {
+      const socket = net.createConnection(this.socketPath)
+      let buf = ''
+      let resolved = false
+
+      socket.on('connect', () => {
+        socket.write(`${JSON.stringify({ op: 'attach', sessionId })}\n`)
+      })
+
+      socket.on('data', (chunk) => {
+        buf += chunk.toString('utf8')
+        let nl = buf.indexOf('\n')
+        while (nl !== -1) {
+          const line = buf.slice(0, nl)
+          buf = buf.slice(nl + 1)
+          try {
+            const parsed = JSON.parse(line) as Record<string, unknown>
+            if (!resolved && 'ok' in parsed) {
+              resolved = true
+              if (!parsed.ok) {
+                socket.destroy()
+                reject(new Error(String(parsed.error ?? 'attach failed')))
+                return
+              }
+              resolve({
+                initialSync: parsed.data as DaemonPushEvent,
+                detach: () => socket.destroy(),
+              })
+            } else if ('event' in parsed) {
+              onPush(parsed as unknown as DaemonPushEvent)
+            }
+          } catch {
+            // Ignore malformed push frames
+          }
+          nl = buf.indexOf('\n')
+        }
+      })
+
+      socket.on('error', (err) => {
+        if (!resolved) reject(err)
+      })
+    })
   }
 
   closeSession(sessionId: string): Promise<{ closed: string }> {
