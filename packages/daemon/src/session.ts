@@ -91,7 +91,10 @@ function resolveOrSynthesizeModelSpec(sessionCtx: Context, modelId: string): Mod
   }
 }
 
-function buildLlmToolsForSession(tools: SessionToolsService): LlmRequest['tools'] {
+function buildLlmToolsForSession(
+  tools: SessionToolsService,
+  hasQuestionBroker = false,
+): LlmRequest['tools'] {
   const available = new Set(tools.availableToolNames)
   const defs: LlmRequest['tools'] = [
     {
@@ -184,6 +187,30 @@ function buildLlmToolsForSession(tools: SessionToolsService): LlmRequest['tools'
     })
   }
 
+  if (hasQuestionBroker) {
+    defs.push({
+      name: 'ask_user',
+      description:
+        'Ask the user a structured multiple-choice question in an interactive dialog (the TUI automatically adds an "Other..." free-text option). Use this whenever you need user clarification, preferences, or a decision.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          question: { type: 'string', description: 'Clear question to display to the user.' },
+          options: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '2 to 6 concise option labels (do not include "Other", it is added automatically).',
+          },
+          multiSelect: {
+            type: 'boolean',
+            description: 'Set true to allow selecting multiple options (default false).',
+          },
+        },
+        required: ['question', 'options'],
+      },
+    })
+  }
+
   return defs
 }
 
@@ -257,6 +284,7 @@ async function executeLlmToolCall(
   signal: AbortSignal,
   worktreePath: string,
   onToolDiff?: (payload: ToolDiffPayload) => void,
+  questionCtx?: { sessionId: string; sessionCtx: Context },
 ): Promise<{ output: string; isError: boolean }> {
   try {
     switch (name) {
@@ -337,6 +365,26 @@ async function executeLlmToolCall(
           .filter(Boolean)
           .join('\n')
         return { output: combined.slice(0, 32_000), isError: (res.exec?.code ?? 0) !== 0 }
+      }
+      case 'ask_user': {
+        if (!questionCtx?.sessionCtx.questionBroker) {
+          return { output: 'Question broker is not available in this session.', isError: true }
+        }
+        const question = String(input.question ?? '').trim()
+        const rawOptions = Array.isArray(input.options)
+          ? input.options.map((o) => String(o)).filter(Boolean)
+          : []
+        if (!question || rawOptions.length === 0) {
+          return { output: 'ask_user requires a non-empty question and options array.', isError: true }
+        }
+        const answer = await questionCtx.sessionCtx.questionBroker.askUser({
+          sessionId: questionCtx.sessionId,
+          question,
+          options: rawOptions,
+          multiSelect: Boolean(input.multiSelect),
+          signal,
+        })
+        return { output: JSON.stringify(answer), isError: false }
       }
       default:
         return { output: `Unknown tool: ${name}`, isError: true }
@@ -433,7 +481,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
   const tailContext =
     turnCtx.tailNotices.length > 0 ? turnCtx.tailNotices.join('\n') : undefined
 
-  const llmTools = buildLlmToolsForSession(tools)
+  const llmTools = buildLlmToolsForSession(tools, Boolean(sessionCtx.questionBroker))
   const expandedUserPrompt = await expandAtFileContext(trimmed, tools)
   const messages: CanonicalMessage[] = [
     ...turnCtx.history,
@@ -567,6 +615,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
             turnCtx.signal,
             worktreePath,
             turnCtx.onToolDiff,
+            { sessionId: turnCtx.sessionId, sessionCtx },
           )
           if (
             (tc.name === 'grep_files' || tc.name === 'glob_files' || tc.name === 'read_file') &&
