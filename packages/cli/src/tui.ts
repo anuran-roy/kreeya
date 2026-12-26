@@ -160,10 +160,16 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     transcript: [],
   }
 
+  let resolveExit: (() => void) | null = null
+  const exitPromise = new Promise<void>((resolve) => {
+    resolveExit = resolve
+  })
+
   const renderer = await createCliRenderer({
     exitOnCtrlC: false,
     onDestroy: () => {
       opts.onExit?.(appState.session.sessionId)
+      resolveExit?.()
     },
   })
 
@@ -1451,11 +1457,6 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   await attachToSession(opts.session.sessionId)
 
-  let resolveExit: (() => void) | null = null
-  const exitPromise = new Promise<void>((resolve) => {
-    resolveExit = resolve
-  })
-
   let shuttingDown = false
   const shutdownTui = () => {
     if (shuttingDown) return
@@ -1465,7 +1466,6 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     if (resizeTimer) clearTimeout(resizeTimer)
     attached?.detach()
     renderer.destroy()
-    resolveExit?.()
   }
 
   promptInput.on(InputRenderableEvents.INPUT, () => {

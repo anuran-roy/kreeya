@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import fs from 'node:fs'
 import path from 'node:path'
 import { KreeyaDaemon } from '@kreeya/daemon'
 import { dispatchCliInput } from './commands'
@@ -111,7 +112,11 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
   const printResumeOnce = () => {
     if (printedResumeHint || !activeSessionId) return
     printedResumeHint = true
-    process.stdout.write(formatResumeHint(activeSessionId))
+    try {
+      fs.writeSync(1, formatResumeHint(activeSessionId))
+    } catch {
+      process.stdout.write(formatResumeHint(activeSessionId))
+    }
   }
 
   process.once('exit', () => {
@@ -193,9 +198,11 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
         activeSessionId = finalSessionId
       },
     })
-    printResumeOnce()
   } finally {
     await cleanup()
+    // Wait briefly so OpenTUI's native terminal teardown (\x1b[?1049l) flushes first
+    await new Promise((r) => setTimeout(r, 50))
+    printResumeOnce()
   }
 }
 
