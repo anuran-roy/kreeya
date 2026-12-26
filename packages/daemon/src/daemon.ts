@@ -850,6 +850,14 @@ export class KreeyaDaemon {
           return { ok: true, data: res }
         }
 
+        case 'interrupt_turn': {
+          const s = this.sessions.get(req.sessionId)
+          if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
+          const interrupted = await s.interrupt(req.reason ?? 'user interrupted')
+          this.pushToSessionClients(s.sessionId, this.buildUiStateSync(s))
+          return { ok: true, data: { sessionId: s.sessionId, interrupted } }
+        }
+
         case 'slash': {
           const s = this.sessions.get(req.sessionId)
           if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }

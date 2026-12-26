@@ -282,4 +282,54 @@ describe('End-to-end LLM turn execution & live stream_delta + usage sync', () =>
     const written = await fs.readFile(path.join(session.worktreePath, 'christmas.html'), 'utf8')
     expect(written).toBe('<!doctype html><h1>Merry Christmas</h1>')
   })
+
+  it('interrupts an in-flight turn via interruptTurn IPC and allows the next turn to proceed', async () => {
+    const repo = await initTempGitRepo()
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-interrupt-home-'))
+    let turnSeen = 0
+    let markTurnStarted: (() => void) | null = null
+    const turnStarted = new Promise<void>((resolve) => {
+      markTurnStarted = resolve
+    })
+    const daemon = new KreeyaDaemon({
+      kreeyaHome: home,
+      repoRoot: repo,
+      turnHandler: async (ctx) => {
+        turnSeen += 1
+        if (turnSeen === 1) {
+          markTurnStarted?.()
+          return await new Promise<string>((resolve) => {
+            const onAbort = () => resolve('[interrupted]')
+            if (ctx.signal.aborted) {
+              onAbort()
+              return
+            }
+            ctx.signal.addEventListener('abort', onAbort, { once: true })
+          })
+        }
+        return `Second turn ok: ${ctx.prompt}`
+      },
+    })
+    await daemon.start()
+    cleanups.push(async () => {
+      await daemon.stop()
+      await fs.rm(repo, { recursive: true, force: true })
+      await fs.rm(home, { recursive: true, force: true })
+    })
+
+    const client = new KreeyaIpcClient(daemon.socketPath)
+    await client.createSession(repo, 'int-1')
+
+    const firstTurnPromise = client.sendPrompt('int-1', 'Long running task')
+    await turnStarted
+
+    const intRes = await client.interruptTurn('int-1', 'user pressed Esc')
+    expect(intRes.interrupted).toBe(true)
+
+    const firstRes = await firstTurnPromise
+    expect(firstRes.response).toContain('[interrupted]')
+
+    const secondRes = await client.sendPrompt('int-1', 'Follow-up prompt')
+    expect(secondRes.response).toBe('Second turn ok: Follow-up prompt')
+  })
 })

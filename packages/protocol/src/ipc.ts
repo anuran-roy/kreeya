@@ -48,6 +48,11 @@ export const IpcRequestSchema = z.discriminatedUnion('op', [
     prompt: z.string(),
   }),
   z.object({
+    op: z.literal('interrupt_turn'),
+    sessionId: z.string(),
+    reason: z.string().optional(),
+  }),
+  z.object({
     op: z.literal('run_shell'),
     sessionId: z.string(),
     command: z.string(),
