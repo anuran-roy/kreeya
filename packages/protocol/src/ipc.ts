@@ -105,6 +105,13 @@ export type DaemonPushEvent =
         timeoutMs: number
       }
       pendingSkillsCount: number
+      usage: {
+        inputTokens: number
+        outputTokens: number
+        cachedTokens: number
+        reasoningTokens: number
+        costUsd: number
+      }
       pendingApprovals: Array<{
         approvalId: string
         sessionId: string
