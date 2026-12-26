@@ -114,7 +114,7 @@ export class SessionToolsService extends Service {
     if (!existing.includes(target)) {
       throw new Error(`Target text not found in ${filePath}`)
     }
-    await fs.writeFile(abs, existing.replace(target, replacement), 'utf8')
+    await fs.writeFile(abs, existing.replace(target, () => replacement), 'utf8')
   }
 
   async writeFile(filePath: string, content: string): Promise<void> {

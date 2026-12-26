@@ -32,6 +32,7 @@ import {
 import { NonoCliSandbox } from '@kreeya/sandbox-nono'
 import { rehydrateAllSessions } from '@kreeya/session-store'
 import { ReviewCycleRunners, ReviewWorkflowService } from '@kreeya/workflow-review'
+import { runHardenedGit } from '@kreeya/workspace'
 import { ManagedSession, TurnHandler } from './session'
 import { ApprovalBrokerService } from './usability/approval-broker'
 import { AuthStoreService } from './usability/auth-store'
@@ -719,13 +720,84 @@ export class KreeyaDaemon {
 
     registry.register('compact', async (args) => {
       const events = await session.store.readEvents()
+      let lastCompactionIdx = -1
+      for (let i = events.length - 1; i >= 0; i--) {
+        if (events[i].type === 'compaction_created') {
+          lastCompactionIdx = i
+          break
+        }
+      }
       const msgs = events
+        .slice(lastCompactionIdx + 1)
         .filter((e): e is Extract<typeof e, { type: 'user_message' | 'assistant_message' }> =>
           e.type === 'user_message' || e.type === 'assistant_message',
         )
         .map((e) => ({ role: e.type === 'user_message' ? 'user' : 'assistant', text: e.text }))
       const summary = this.compactions.get(session.sessionId)?.summarizeMessages(msgs, args || undefined) ?? ''
-      return { kind: 'control', output: summary }
+      await session.store.appendEvent({
+        type: 'compaction_created',
+        summary,
+        compactedCount: msgs.length,
+        ts: new Date().toISOString(),
+      })
+      return { kind: 'control', output: `${summary}\n\n(Compacted ${msgs.length} messages; future turns will start from this summary.)` }
+    })
+
+    registry.register('apply', async () => {
+      const worktreePath = session.workspace.paths.worktreePath
+      const repoRoot = session.workspace.paths.repoRoot
+      const appliedFiles: string[] = []
+
+      // 1. Apply tracked diffs (both uncommitted and committed ahead of parent HEAD)
+      const { stdout: parentHead } = await runHardenedGit(repoRoot, ['rev-parse', 'HEAD'])
+      const { stdout: patch } = await runHardenedGit(worktreePath, [
+        'diff',
+        '--binary',
+        parentHead.trim(),
+      ])
+      if (patch.trim()) {
+        const tmpPatch = path.join(
+          session.workspace.paths.scratchRoot,
+          `apply-${Date.now()}.patch`,
+        )
+        await fs.writeFile(tmpPatch, patch, 'utf8')
+        try {
+          await runHardenedGit(repoRoot, ['apply', '--whitespace=nowarn', tmpPatch])
+          const { stdout: statOut } = await runHardenedGit(worktreePath, [
+            'diff',
+            '--name-only',
+            parentHead.trim(),
+          ])
+          for (const f of statOut.split('\n').map((l) => l.trim()).filter(Boolean)) {
+            appliedFiles.push(f)
+          }
+        } finally {
+          await fs.rm(tmpPatch, { force: true }).catch(() => {})
+        }
+      }
+
+      // 2. Copy new untracked files created in the worktree
+      const { stdout: untrackedOut } = await runHardenedGit(worktreePath, [
+        'ls-files',
+        '--others',
+        '--exclude-standard',
+      ])
+      for (const rel of untrackedOut.split('\n').map((l) => l.trim()).filter(Boolean)) {
+        const src = path.join(worktreePath, rel)
+        const dst = path.join(repoRoot, rel)
+        await fs.mkdir(path.dirname(dst), { recursive: true })
+        await fs.copyFile(src, dst)
+        appliedFiles.push(rel)
+      }
+
+      const unique = [...new Set(appliedFiles)]
+      if (unique.length === 0) {
+        return { kind: 'control', output: 'No worktree changes to apply to main repository.' }
+      }
+      return {
+        kind: 'control',
+        output: `Applied ${unique.length} file${unique.length === 1 ? '' : 's'} from worktree to ${repoRoot}:\n${unique.map((f) => `  - ${f}`).join('\n')}`,
+      }
     })
 
     registry.register('reload', async () => {

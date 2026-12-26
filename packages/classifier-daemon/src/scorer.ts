@@ -202,14 +202,19 @@ const HEURISTIC_RULES: Array<{ re: RegExp; category: RiskCategory; reason: strin
     reason: 'obfuscated or dynamically constructed shell execution',
   },
   {
+    re: /\b(python3?|node|bun|perl|ruby|php)\s+-(c|e)\b|\b(sh|bash|zsh)\s+-c\b/i,
+    category: 'obfuscated_exec',
+    reason: 'inline interpreter code execution requires human review',
+  },
+  {
     re: /\b(curl|wget)\b.*\|\s*(sh|bash|zsh)\b/i,
     category: 'obfuscated_exec',
     reason: 'piped remote script execution',
   },
   {
-    re: /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b\s+(\/|\.(?:\/|\s|$)|~)|\bfind\b.*\s-delete\b/i,
+    re: /\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\b|\bfind\b.*\s-(delete|exec)\b/i,
     category: 'destructive_local',
-    reason: 'destructive recursive deletion in workspace or host',
+    reason: 'destructive recursive or forced file deletion',
   },
   {
     re: /\.ssh\/|\.aws\/|\.gnupg\/|\.kreeya\/|\.git\/config\b|\.env\b/i,

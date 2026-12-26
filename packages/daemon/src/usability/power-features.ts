@@ -101,6 +101,7 @@ export class CheckpointManager {
     const targetIdx = Math.max(0, this.refs.length - turns)
     const target = this.refs[targetIdx]
     await runHardenedGit(this.worktreePath, ['checkout', target.sha, '--', '.'])
+    await runHardenedGit(this.worktreePath, ['clean', '-fd'])
     this.refs.splice(targetIdx)
     return { ref: target.ref, sha: target.sha }
   }

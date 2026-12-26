@@ -273,6 +273,7 @@ describe('End-to-end LLM turn execution & live stream_delta + usage sync', () =>
     await client.setAuth('openrouter', 'sk-or-v1-testkey12345')
     await client.configPatch('global', { preferences: { model: 'openrouter/tool-model' } }, repo)
     const session = await client.createSession(repo, 'tool-1')
+    await client.slash('tool-1', '/trust')
 
     const res = await client.sendPrompt('tool-1', 'Create christmas.html')
     expect(receivedToolNames).toContain('write_file')
@@ -419,6 +420,7 @@ describe('End-to-end LLM turn execution & live stream_delta + usage sync', () =>
     await client.setAuth('openrouter', 'sk-or-v1-testkey12345')
     await client.configPatch('global', { preferences: { model: 'openrouter/edit-model' } }, repo)
     await client.createSession(repo, 'edit-1')
+    await client.slash('edit-1', '/trust')
 
     const diffEvents: Array<Extract<DaemonPushEvent, { event: 'tool_diff' }>> = []
     const conn = await client.attach('edit-1', (ev) => {
@@ -588,6 +590,7 @@ describe('End-to-end LLM turn execution & live stream_delta + usage sync', () =>
     await client.setAuth('anthropic', 'sk-ant-test-12345')
     await client.configPatch('global', { preferences: { model: 'anthropic/claude-test' } }, repo)
     const session = await client.createSession(repo, 'anth-1')
+    await client.slash('anth-1', '/trust')
 
     const res = await client.sendPrompt('anth-1', 'Create a.txt and b.txt')
     expect(round).toBe(2)

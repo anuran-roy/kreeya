@@ -34,6 +34,7 @@ const SLASH_COMMANDS: Array<{ cmd: string; description: string }> = [
   { cmd: '/resume', description: 'Resume a saved session (/resume <session-id>)' },
   { cmd: '/export', description: 'Export session transcript to Markdown (/export [path])' },
   { cmd: '/diff', description: 'Show uncommitted worktree diff' },
+  { cmd: '/apply', description: 'Apply worktree changes back to the main repository' },
   { cmd: '/undo', description: 'Restore previous turn checkpoint' },
   { cmd: '/compact', description: 'Summarize session conversation context' },
   { cmd: '/cost', description: 'Show token and USD usage totals' },

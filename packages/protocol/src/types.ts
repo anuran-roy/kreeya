@@ -192,6 +192,7 @@ export type SessionEvent =
       ts: string
     }
   | { type: 'model_switched'; from: string; to: string; ts: string }
+  | { type: 'compaction_created'; summary: string; compactedCount: number; ts: string }
   | {
       type: 'approval_decision'
       approvalId: string

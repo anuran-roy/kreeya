@@ -45,6 +45,7 @@ export interface TurnContext {
   sessionId: string
   rootSessionId: string
   depth?: number
+  isRepoTrusted?: boolean
   sessionCtx: Context
   turn: number
   prompt: string
@@ -96,9 +97,10 @@ function resolveOrSynthesizeModelSpec(sessionCtx: Context, modelId: string): Mod
 
 function buildLlmToolsForSession(
   tools: SessionToolsService,
-  opts: { hasQuestionBroker?: boolean; canSpawnSubagent?: boolean } = {},
+  opts: { hasQuestionBroker?: boolean; canSpawnSubagent?: boolean; isRepoTrusted?: boolean } = {},
 ): LlmRequest['tools'] {
   const available = new Set(tools.availableToolNames)
+  const trusted = opts.isRepoTrusted !== false
   const defs: LlmRequest['tools'] = [
     {
       name: 'read_file',
@@ -156,7 +158,10 @@ function buildLlmToolsForSession(
       description: 'Run git diff in the session worktree.',
       inputSchema: { type: 'object', properties: {} },
     },
-    {
+  ]
+
+  if (trusted) {
+    defs.push({
       name: 'run_shell',
       description: 'Execute a shell command inside the nono sandbox in the session worktree.',
       inputSchema: {
@@ -167,10 +172,10 @@ function buildLlmToolsForSession(
         },
         required: ['command'],
       },
-    },
-  ]
+    })
+  }
 
-  if (available.has('writeFile')) {
+  if (trusted && available.has('writeFile')) {
     defs.push({
       name: 'write_file',
       description:
@@ -186,7 +191,7 @@ function buildLlmToolsForSession(
     })
   }
 
-  if (available.has('edit')) {
+  if (trusted && available.has('edit')) {
     defs.push({
       name: 'edit_file',
       description: 'Replace an exact target string in an existing file inside the session worktree.',
@@ -202,7 +207,7 @@ function buildLlmToolsForSession(
     })
   }
 
-  if (available.has('gitCommit')) {
+  if (trusted && available.has('gitCommit')) {
     defs.push({
       name: 'git_commit',
       description: 'Stage all changes in the session worktree and create a git commit.',
@@ -341,6 +346,7 @@ async function executeLlmToolCall(
   extraCtx?: {
     sessionId: string
     sessionCtx: Context
+    isRepoTrusted: boolean
     spawnChild?: (spec: SubagentSpec) => Promise<SubagentResult>
   },
 ): Promise<{ output: string; isError: boolean }> {
@@ -352,6 +358,12 @@ async function executeLlmToolCall(
         return { output: content.slice(0, 64_000), isError: false }
       }
       case 'write_file': {
+        if (extraCtx && !extraCtx.isRepoTrusted) {
+          return {
+            output: '[untrusted-workspace] File writes are disabled until the user runs /trust.',
+            isError: true,
+          }
+        }
         const p = String(input.path ?? '')
         const content = String(input.content ?? '')
         const before = await tools.read(p).catch(() => '')
@@ -364,6 +376,12 @@ async function executeLlmToolCall(
         return { output: `Wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${abs}`, isError: false }
       }
       case 'edit_file': {
+        if (extraCtx && !extraCtx.isRepoTrusted) {
+          return {
+            output: '[untrusted-workspace] File edits are disabled until the user runs /trust.',
+            isError: true,
+          }
+        }
         const p = String(input.path ?? '')
         const target = String(input.target ?? '')
         const replacement = String(input.replacement ?? '')
@@ -412,16 +430,46 @@ async function executeLlmToolCall(
         return { output: diff || '(no changes)', isError: false }
       }
       case 'git_commit': {
+        if (extraCtx && !extraCtx.isRepoTrusted) {
+          return {
+            output: '[untrusted-workspace] Git commits are disabled until the user runs /trust.',
+            isError: true,
+          }
+        }
         const message = String(input.message ?? '').trim()
         if (!message) return { output: 'git_commit requires a non-empty message.', isError: true }
         const sha = await tools.gitCommit(message)
         return { output: `Committed ${sha}`, isError: false }
       }
       case 'run_shell': {
+        if (extraCtx && !extraCtx.isRepoTrusted) {
+          return {
+            output:
+              '[untrusted-workspace] Shell execution is disabled until the user runs /trust in this repository.',
+            isError: true,
+          }
+        }
         const command = String(input.command ?? '')
         const intentSummary = String(input.intentSummary ?? `LLM tool shell: ${command}`)
-        const res = await tools.shell({ command, intentSummary }, { signal })
-        if (res.decision.action !== 'allow') {
+        let res = await tools.shell({ command, intentSummary }, { signal })
+        if (res.decision.action === 'ask' && extraCtx?.sessionCtx.approvalBroker) {
+          const approval = await extraCtx.sessionCtx.approvalBroker.requestApproval({
+            sessionId: extraCtx.sessionId,
+            tool: 'run_shell',
+            command,
+            reason: res.decision.reason,
+            signal,
+          })
+          if (approval.decision === 'allow-once' || approval.decision === 'allow-session') {
+            res = await tools.shell({ command, intentSummary }, { signal, approvedByUser: true })
+          } else {
+            return {
+              output: '[policy:denied-by-user] User denied shell command execution.',
+              isError: true,
+            }
+          }
+        }
+        if (!res.exec && res.decision.action !== 'allow') {
           return {
             output: `[policy:${res.decision.action}] ${res.decision.reason}`,
             isError: true,
@@ -462,7 +510,8 @@ async function executeLlmToolCall(
         }
         const task = String(input.task ?? '').trim()
         if (!task) return { output: 'spawn_subagent requires a non-empty task.', isError: true }
-        const mode = input.mode === 'isolated-write' ? 'isolated-write' : 'readonly'
+        const requestedMode = input.mode === 'isolated-write' ? 'isolated-write' : 'readonly'
+        const mode = extraCtx.isRepoTrusted ? requestedMode : 'readonly'
         const role =
           input.role === 'coder' || input.role === 'reviewer' ? input.role : undefined
         const sub = await extraCtx.spawnChild({ task, mode, role })
@@ -526,15 +575,36 @@ async function expandAtFileContext(
 
 export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> {
   const { prompt, tools, activeSkills, instructions, sessionCtx, config } = turnCtx
+  const isRepoTrusted = turnCtx.isRepoTrusted !== false
   const trimmed = prompt.trim()
 
   if (trimmed.startsWith('!')) {
+    if (!isRepoTrusted) {
+      return '[untrusted-workspace] Run /trust to enable shell execution and file edits in this repository.'
+    }
     const command = trimmed.slice(1).trim()
-    const res = await tools.shell(
+    let res = await tools.shell(
       { command, intentSummary: `User shell request: ${command}` },
       { signal: turnCtx.signal },
     )
-    if (res.decision.action !== 'allow') {
+    if (res.decision.action === 'ask' && sessionCtx.approvalBroker) {
+      const approval = await sessionCtx.approvalBroker.requestApproval({
+        sessionId: turnCtx.sessionId,
+        tool: 'run_shell',
+        command,
+        reason: res.decision.reason,
+        signal: turnCtx.signal,
+      })
+      if (approval.decision === 'allow-once' || approval.decision === 'allow-session') {
+        res = await tools.shell(
+          { command, intentSummary: `User shell request: ${command}` },
+          { signal: turnCtx.signal, approvedByUser: true },
+        )
+      } else {
+        return '[policy:denied-by-user] User denied shell command execution.'
+      }
+    }
+    if (!res.exec && res.decision.action !== 'allow') {
       return `[policy:${res.decision.action}] ${res.decision.reason}`
     }
     return [
@@ -563,7 +633,9 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
   const systemParts = [
     'You are kreeya, a local-first coding assistant running inside a confined harness.',
     `Session worktree root: ${worktreePath}`,
-    'When the user asks you to create, edit, or inspect files, you MUST call the provided tools (write_file, edit_file, read_file, glob_files, grep_files, run_shell) and keep working across tool calls until the entire task is complete—do not stop after only reading files or describing a plan. Note that write_file and edit_file are strictly confined to the session worktree root; if a requested path is outside the worktree (such as ~/Desktop), report that clearly or write inside the worktree and state the exact file path.',
+    isRepoTrusted
+      ? 'When the user asks you to create, edit, or inspect files, you MUST call the provided tools (write_file, edit_file, read_file, glob_files, grep_files, run_shell) and keep working across tool calls until the entire task is complete—do not stop after only reading files or describing a plan. Note that write_file and edit_file are strictly confined to the session worktree root; if a requested path is outside the worktree (such as ~/Desktop), report that clearly or write inside the worktree and state the exact file path.'
+      : 'WORKSPACE UNTRUSTED: File edits, commits, and shell commands are disabled until the user explicitly runs /trust. You may only inspect files using read-only tools and inform the user to run /trust if they want changes applied.',
     ...instructions.map((entry) => formatInstructionBlock(entry)),
   ]
   if (activeSkills.length > 0) {
@@ -577,6 +649,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     canSpawnSubagent:
       Boolean(turnCtx.spawnChild) &&
       (turnCtx.depth ?? 0) < config.security.maxSubagentDepth,
+    isRepoTrusted,
   })
   const expandedUserPrompt = await expandAtFileContext(trimmed, tools)
   const messages: CanonicalMessage[] = [
@@ -711,7 +784,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
             turnCtx.signal,
             worktreePath,
             turnCtx.onToolDiff,
-            { sessionId: turnCtx.sessionId, sessionCtx, spawnChild: turnCtx.spawnChild },
+            { sessionId: turnCtx.sessionId, sessionCtx, isRepoTrusted, spawnChild: turnCtx.spawnChild },
           )
           if (
             (tc.name === 'grep_files' || tc.name === 'glob_files' || tc.name === 'read_file') &&
@@ -1105,10 +1178,29 @@ export class ManagedSession {
     const snapshot = this.latestSnapshot
     this.setTurnConfig(snapshot.config)
 
-    // Reconstruct canonical conversation history from events.jsonl prior to this turn
+    // Reconstruct canonical conversation history from events.jsonl prior to this turn,
+    // starting from the latest compaction_created boundary if /compact was run.
     const priorEvents = await this.store.readEvents()
+    let lastCompactionIdx = -1
+    for (let i = priorEvents.length - 1; i >= 0; i--) {
+      if (priorEvents[i].type === 'compaction_created') {
+        lastCompactionIdx = i
+        break
+      }
+    }
+
     const history: CanonicalMessage[] = []
-    for (const ev of priorEvents) {
+    if (lastCompactionIdx >= 0) {
+      const comp = priorEvents[lastCompactionIdx]
+      if (comp.type === 'compaction_created') {
+        history.push({
+          role: 'user',
+          content: `[Previous conversation compacted (${comp.compactedCount} messages)]\n${comp.summary}`,
+        })
+      }
+    }
+    for (let i = lastCompactionIdx + 1; i < priorEvents.length; i++) {
+      const ev = priorEvents[i]
       if (ev.type === 'user_message') {
         history.push({ role: 'user', content: ev.text })
       } else if (ev.type === 'assistant_message') {
@@ -1120,6 +1212,10 @@ export class ManagedSession {
         })
       }
     }
+
+    const isRepoTrusted = this.sessionCtx.config
+      ? await this.sessionCtx.config.isTrustedRepo(this.workspace.paths.repoRoot)
+      : true
 
     this.state.turnCount += 1
     this.state.configGeneration = snapshot.generation
@@ -1164,6 +1260,7 @@ export class ManagedSession {
       sessionId: this.sessionId,
       rootSessionId: this.state.rootSessionId,
       depth: this.state.depth,
+      isRepoTrusted,
       sessionCtx: this.sessionCtx,
       turn,
       prompt,
