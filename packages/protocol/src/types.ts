@@ -53,6 +53,11 @@ export const KreeyaConfigSchema = z.object({
       modelAliases: z.record(z.string(), z.string()).default({}),
       temperature: z.number().min(0).max(2).default(0.2),
       thinkingLevel: z.enum(['off', 'low', 'medium', 'high']).default('off'),
+      maxToolCalls: z
+        .number()
+        .int()
+        .refine((n) => n === -1 || n >= 1, 'maxToolCalls must be -1 (unlimited) or >= 1')
+        .default(50),
       drainGraceMs: z.number().int().positive().default(15_000),
       allowGlobalClaudeMdFallback: z.boolean().default(false),
       ui: UiPreferencesSchema.default({}),

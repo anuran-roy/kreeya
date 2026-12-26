@@ -47,6 +47,11 @@ const PartialConfigOverlaySchema = z.object({
       modelAliases: z.record(z.string(), z.string()).optional(),
       temperature: z.number().min(0).max(2).optional(),
       thinkingLevel: z.enum(['off', 'low', 'medium', 'high']).optional(),
+      maxToolCalls: z
+        .number()
+        .int()
+        .refine((n) => n === -1 || n >= 1, 'maxToolCalls must be -1 (unlimited) or >= 1')
+        .optional(),
       drainGraceMs: z.number().int().positive().optional(),
       allowGlobalClaudeMdFallback: z.boolean().optional(),
       ui: PartialUiOverlaySchema,

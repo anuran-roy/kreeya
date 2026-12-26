@@ -439,7 +439,8 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     ...turnCtx.history,
     { role: 'user', content: expandedUserPrompt },
   ]
-  const MAX_TOOL_ROUNDS = 50
+  const configuredMaxToolCalls = config.preferences.maxToolCalls ?? 50
+  const maxToolRounds = configuredMaxToolCalls === -1 ? Number.POSITIVE_INFINITY : configuredMaxToolCalls
   const MAX_TOKEN_CONTINUATIONS = 3
   let tokenContinuations = 0
   let hitRoundLimit = false
@@ -449,7 +450,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
 
   let fullReply = ''
   try {
-    for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+    for (let round = 0; round < maxToolRounds; round++) {
       let roundText = ''
       let roundStopReason: 'stop' | 'tool_use' | 'max_tokens' | 'aborted' = 'stop'
       const roundToolCalls: Array<{ id: string; name: string; input: Record<string, unknown> }> = []
@@ -514,7 +515,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
         break
       }
 
-      if (round === MAX_TOOL_ROUNDS - 1) {
+      if (Number.isFinite(maxToolRounds) && round === maxToolRounds - 1) {
         hitRoundLimit = true
       }
 
@@ -593,7 +594,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     }
 
     if (hitRoundLimit && !turnCtx.signal.aborted) {
-      const capNotice = `\n\n[Reached ${MAX_TOOL_ROUNDS} tool rounds in one turn — send "continue" to keep going]`
+      const capNotice = `\n\n[Reached ${configuredMaxToolCalls} tool calls in one turn — send "continue" to keep going, or adjust Max Tool Calls in Settings (Ctrl+,)]`
       fullReply += capNotice
       turnCtx.onStreamDelta?.('text', capNotice)
     }

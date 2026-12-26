@@ -43,7 +43,11 @@ import {
 import { ModelPickerController } from './tui/model-picker-modal'
 import { QuestionModalController, QuestionSubmission } from './tui/question-modal'
 import { SessionsModalController } from './tui/sessions-modal'
-import { SettingsModalController, SettingsModalViewData } from './tui/settings-modal'
+import {
+  cycleMaxToolCalls,
+  SettingsModalController,
+  SettingsModalViewData,
+} from './tui/settings-modal'
 import { KreeyaTheme, resolveEffectiveTheme } from './tui/theme'
 
 export interface TokenUsageSummary {
@@ -142,6 +146,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let activeUiPrefs = UiPreferencesSchema.parse({})
   let activeModel = 'default'
   let activeThinking: 'off' | 'low' | 'medium' | 'high' = 'off'
+  let activeMaxToolCalls = 50
   let activeClassifierMode: 'off' | 'shadow' | 'enforce' = 'enforce'
   let activeNetBlocked = true
   let activeUsage: TokenUsageSummary = {
@@ -598,6 +603,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     ui: activeUiPrefs,
     model: activeModel,
     thinkingLevel: activeThinking,
+    maxToolCalls: activeMaxToolCalls,
     classifierMode: activeClassifierMode,
     netBlocked: activeNetBlocked,
     activeSkills: appState.activeSkills,
@@ -1093,6 +1099,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       prefs.thinkingLevel === 'high'
     ) {
       activeThinking = prefs.thinkingLevel
+    }
+    if (typeof prefs.maxToolCalls === 'number' && Number.isInteger(prefs.maxToolCalls)) {
+      activeMaxToolCalls = prefs.maxToolCalls
     }
     if (prefs.ui && typeof prefs.ui === 'object') {
       activeUiPrefs = UiPreferencesSchema.parse(prefs.ui)
@@ -1764,6 +1773,20 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           return
         }
 
+        if (selectedRow.id === 'maxToolCalls' && (key.name === 'left' || key.name === 'right')) {
+          const next = cycleMaxToolCalls(activeMaxToolCalls, key.name === 'right' ? 1 : -1)
+          await opts.client.configPatch(
+            'global',
+            { preferences: { maxToolCalls: next } },
+            appState.session.repoRoot,
+          )
+          activeMaxToolCalls = next
+          modalStatusMsg =
+            next === -1 ? 'Max tool calls set to unlimited (-1)' : `Max tool calls set to ${next}`
+          refreshChrome()
+          return
+        }
+
         if (key.name === 'return' || key.name === 'enter' || key.name === 'space') {
           if (selectedRow.id === 'openModelPicker') {
             openModelPickerModal(true)
@@ -1813,6 +1836,16 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
             )
             activeThinking = next
             modalStatusMsg = `Thinking level set to "${next}"`
+          } else if (selectedRow.id === 'maxToolCalls') {
+            const next = cycleMaxToolCalls(activeMaxToolCalls, 1)
+            await opts.client.configPatch(
+              'global',
+              { preferences: { maxToolCalls: next } },
+              appState.session.repoRoot,
+            )
+            activeMaxToolCalls = next
+            modalStatusMsg =
+              next === -1 ? 'Max tool calls set to unlimited (-1)' : `Max tool calls set to ${next}`
           } else if (selectedRow.id === 'classifierMode') {
             const modes = ['off', 'shadow', 'enforce'] as const
             const next = modes[(modes.indexOf(activeClassifierMode) + 1) % modes.length]

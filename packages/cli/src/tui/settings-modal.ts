@@ -95,11 +95,22 @@ export interface SettingsModalViewData {
   ui: UiPreferences
   model: string
   thinkingLevel: 'off' | 'low' | 'medium' | 'high'
+  maxToolCalls?: number
   classifierMode: 'off' | 'shadow' | 'enforce'
   netBlocked: boolean
   activeSkills: ApprovedSkillPin[]
   pendingSkills: PendingSkillSummary[]
   statusMessage?: string
+}
+
+export const MAX_TOOL_CALL_PRESETS = [10, 25, 50, 100, 200, -1] as const
+
+export function cycleMaxToolCalls(current: number, delta: 1 | -1 = 1): number {
+  const idx = MAX_TOOL_CALL_PRESETS.indexOf(current as (typeof MAX_TOOL_CALL_PRESETS)[number])
+  if (idx === -1) {
+    return delta > 0 ? 50 : -1
+  }
+  return MAX_TOOL_CALL_PRESETS[(idx + delta + MAX_TOOL_CALL_PRESETS.length) % MAX_TOOL_CALL_PRESETS.length]
 }
 
 export class SettingsModalController {
@@ -196,6 +207,15 @@ export class SettingsModalController {
             label: 'Thinking Level',
             value: data.thinkingLevel,
             hint: '←/→ or Enter cycle',
+          },
+          {
+            id: 'maxToolCalls',
+            label: 'Max Tool Calls',
+            value:
+              (data.maxToolCalls ?? 50) === -1
+                ? 'unlimited (-1)'
+                : String(data.maxToolCalls ?? 50),
+            hint: '←/→ or Enter cycle (-1 = no limit)',
           },
         ]
       case 'security':

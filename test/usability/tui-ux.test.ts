@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   AutoSuggestEngine,
+  cycleMaxToolCalls,
   dispatchCliInput,
   formatFooterBar,
   formatHeaderSummary,
@@ -11,7 +12,7 @@ import {
   SettingsModalController,
 } from '@kreeya/cli'
 import { KreeyaDaemon } from '@kreeya/daemon'
-import { DaemonPushEvent, SessionState, UiPreferencesSchema } from '@kreeya/protocol'
+import { DaemonPushEvent, KreeyaConfigSchema, SessionState, UiPreferencesSchema } from '@kreeya/protocol'
 import { runHardenedGit } from '@kreeya/workspace'
 
 async function initTempGitRepo(): Promise<string> {
@@ -142,6 +143,27 @@ describe('TUI UX: AutoSuggestEngine, Settings Dialog, /redraw, and Below-Prompt 
     )
 
     const modal = new SettingsModalController('kreeya-dark')
+    expect(cycleMaxToolCalls(200, 1)).toBe(-1)
+    expect(cycleMaxToolCalls(-1, 1)).toBe(10)
+    expect(KreeyaConfigSchema.parse({ preferences: { maxToolCalls: -1 } }).preferences.maxToolCalls).toBe(-1)
+    expect(() => KreeyaConfigSchema.parse({ preferences: { maxToolCalls: 0 } })).toThrow()
+
+    modal.selectTab('models')
+    const modelsRendered = modal.renderContent({
+      session: sampleSession,
+      ui: UiPreferencesSchema.parse({ showTokenCounter: true }),
+      model: 'anthropic/sonnet',
+      thinkingLevel: 'medium',
+      maxToolCalls: -1,
+      classifierMode: 'shadow',
+      netBlocked: true,
+      activeSkills: [],
+      pendingSkills: [],
+    })
+    expect(modelsRendered).toContain('Max Tool Calls')
+    expect(modelsRendered).toContain('unlimited (-1)')
+    modal.selectTab('appearance')
+
     const rendered = modal.renderContent({
       session: sampleSession,
       ui: UiPreferencesSchema.parse({ showTokenCounter: true }),
