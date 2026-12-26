@@ -19,13 +19,7 @@ export interface CliArgs {
 }
 
 export function formatResumeHint(sessionId: string): string {
-  return [
-    '',
-    `Session saved (${sessionId}).`,
-    'Resume this session with:',
-    `  kreeya --resume ${sessionId}`,
-    '',
-  ].join('\n')
+  return `\nResume session using kreeya --resume ${sessionId}\n`
 }
 
 export function parseCliArgs(argv: string[]): CliArgs {
@@ -120,6 +114,10 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
     process.stdout.write(formatResumeHint(activeSessionId))
   }
 
+  process.once('exit', () => {
+    printResumeOnce()
+  })
+
   if (args.embeddedDaemon || !(await client.ping())) {
     embedded = new KreeyaDaemon({
       socketPath: args.socketPath,
@@ -193,7 +191,6 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
       },
       onExit: (finalSessionId) => {
         activeSessionId = finalSessionId
-        printResumeOnce()
       },
     })
     printResumeOnce()

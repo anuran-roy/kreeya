@@ -149,7 +149,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   }
 
   const renderer = await createCliRenderer({
-    exitOnCtrlC: true,
+    exitOnCtrlC: false,
     onDestroy: () => {
       opts.onExit?.(appState.session.sessionId)
     },
@@ -1296,6 +1296,18 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     resolveExit = resolve
   })
 
+  let shuttingDown = false
+  const shutdownTui = () => {
+    if (shuttingDown) return
+    shuttingDown = true
+    stopLoader()
+    process.stdout.off('resize', onStdoutResize)
+    if (resizeTimer) clearTimeout(resizeTimer)
+    attached?.detach()
+    renderer.destroy()
+    resolveExit?.()
+  }
+
   promptInput.on(InputRenderableEvents.INPUT, () => {
     refreshSuggestions()
   })
@@ -1341,6 +1353,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   renderer.keyInput.on(
     'keypress',
     async (key: { name?: string; ctrl?: boolean; shift?: boolean; sequence?: string }) => {
+      // Ctrl+C exits cleanly after restoring the main terminal screen so the resume banner is visible
+      if (key.ctrl && key.name === 'c') {
+        shutdownTui()
+        return
+      }
+
       // Nested API Key Dialog (zIndex 130)
       if (apiKeyModalBox.visible && apiKeyCtrl) {
         if (key.name === 'escape') {
@@ -1729,12 +1747,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       thinkingBuffer = ''
       thinkingNode = null
       if (res.shouldExit) {
-        stopLoader()
-        process.stdout.off('resize', onStdoutResize)
-        if (resizeTimer) clearTimeout(resizeTimer)
-        attached?.detach()
-        renderer.destroy()
-        resolveExit?.()
+        shutdownTui()
       }
     } catch (err) {
       appendTranscript('error', (err as Error).message)
