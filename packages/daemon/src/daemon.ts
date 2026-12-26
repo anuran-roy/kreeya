@@ -3,6 +3,12 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { Context } from 'cordis'
+import {
+  ClassifierDaemonHandle,
+  HeuristicRiskScorer,
+  LlamaServerScorer,
+  startClassifierDaemon,
+} from '@kreeya/classifier-daemon'
 import { ConfigReloadResult, ConfigService } from '@kreeya/config'
 import { ControlBus } from '@kreeya/control-bus'
 import {
@@ -43,6 +49,7 @@ export interface KreeyaDaemonOptions {
   turnHandler?: TurnHandler
   watchConfig?: boolean
   nonoBin?: string
+  autoStartClassifier?: boolean
 }
 
 export class KreeyaDaemon {
@@ -65,6 +72,7 @@ export class KreeyaDaemon {
   private readonly attachedClients = new Map<net.Socket, string>()
   private readonly turnHandler?: TurnHandler
   private server: net.Server | null = null
+  private embeddedClassifier: ClassifierDaemonHandle | null = null
 
   constructor(private readonly opts: KreeyaDaemonOptions = {}) {
     this.kreeyaHome = opts.kreeyaHome ?? process.env.KREEYA_HOME ?? path.join(os.homedir(), '.kreeya')
@@ -170,6 +178,10 @@ export class KreeyaDaemon {
     await this.config.loadAndStage()
     if (this.opts.watchConfig) {
       this.config.startWatching()
+    }
+
+    if (this.opts.autoStartClassifier) {
+      await this.ensureClassifierRunning()
     }
 
     // Rehydrate non-closed root sessions on daemon startup
@@ -1061,6 +1073,63 @@ export class KreeyaDaemon {
     }
   }
 
+  private async probeClassifierHealth(socketPath: string): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      let settled = false
+      const sock = net.createConnection(socketPath)
+      const done = (ok: boolean) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        sock.destroy()
+        resolve(ok)
+      }
+      const timer = setTimeout(() => done(false), 400)
+      sock.on('connect', () => sock.write('{"op":"health"}\n'))
+      sock.on('data', (chunk) => {
+        try {
+          const parsed = JSON.parse(chunk.toString('utf8').split('\n')[0] ?? '') as { ok?: boolean }
+          done(Boolean(parsed.ok))
+        } catch {
+          done(false)
+        }
+      })
+      sock.on('error', () => done(false))
+      sock.on('end', () => done(false))
+    })
+  }
+
+  private async ensureClassifierRunning(): Promise<void> {
+    const cfg = this.config.getSnapshot().config.rootServices
+    if (cfg.classifierMode === 'off') return
+
+    const rawSock = cfg.classifierSocket
+    const resolvedSock = rawSock.startsWith('~/')
+      ? path.join(os.homedir(), rawSock.slice(2))
+      : rawSock === '~'
+        ? os.homedir()
+        : rawSock
+
+    // If the user already started a standalone kreeya-classifier (or custom classifier), use it
+    if (await this.probeClassifierHealth(resolvedSock)) {
+      return
+    }
+
+    const llamaUrl = process.env.KREEYA_CLASSIFIER_LLAMA_URL
+    const riskScorer = llamaUrl
+      ? new LlamaServerScorer(
+          llamaUrl,
+          process.env.KREEYA_CLASSIFIER_MODEL ?? 'qwen3-4b-classifier',
+        )
+      : new HeuristicRiskScorer()
+
+    this.embeddedClassifier = await startClassifierDaemon({
+      socketPath: resolvedSock,
+      riskScorer,
+      skipWarmup: !llamaUrl,
+    })
+  }
+
   async stop(): Promise<void> {
     this.config.stopWatching()
     this.sandbox.killAllActive()
@@ -1073,6 +1142,10 @@ export class KreeyaDaemon {
         this.server!.close(() => resolve())
       })
       this.server = null
+    }
+    if (this.embeddedClassifier) {
+      await this.embeddedClassifier.close().catch(() => {})
+      this.embeddedClassifier = null
     }
     await fs.rm(this.socketPath, { force: true }).catch(() => {})
   }

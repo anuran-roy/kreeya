@@ -127,6 +127,7 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
     embedded = new KreeyaDaemon({
       socketPath: args.socketPath,
       repoRoot: args.repoRoot,
+      autoStartClassifier: true,
     })
     await embedded.start()
   }

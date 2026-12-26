@@ -5,6 +5,7 @@ async function main() {
   const daemon = new KreeyaDaemon({
     watchConfig: true,
     enableReviewWorkflow: true,
+    autoStartClassifier: true,
   })
   await daemon.start()
   console.log(`kreeyad listening on ${daemon.socketPath} (pid=${process.pid})`)

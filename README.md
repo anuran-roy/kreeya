@@ -6,7 +6,7 @@
 
 Joke's on you - I never trusted Claude Code with important projects in the first place 🙃.
 
-But the DX of Claude Code ~~was~~ is good, and I mean like **G.O.O.D**. So I wondered: why not take the best parts of Claude Code, merge it with a banger TUI like OpenCode, and try to build something?
+But the DX of Claude Code ~~was~~ is good, and I mean, like **G.O.O.D**. So I wondered: why not take the best parts of Claude Code, merge it with a banger TUI like OpenCode, and try to build something?
 
 And that's how Kreeya came.
 
@@ -27,13 +27,13 @@ I have had enough of AI agents or swarms, or whatever you call it, messing up co
 
 ## What makes Kreeya different
 
-- **Sandbox as the default and ONLY choice** — Every shell command runs inside a kernel-enforced `nono` sandbox (`--block-net` by default). **No arbitrary access to external folders outside your current Kreeya workspace.**
-- **Code lives in worktrees** — Every session runs in an isolated git worktree + scratch root, with file tools strictly confined to the worktree boundary.
-- **Deterministic Rollback** — Built on Cordis (`ctx.isolate()`) with per-turn git checkpoints (`/undo`) and atomic session persistence (yes, I am looking at you, Antigravity 🙄).
-- **Safety classifier model** — A stateless `kreeya-classifier` sits between shell commands and execution (fail-closed in `enforce` mode), and you can bring your own local classifier model (unlike some mis-anthropists 😎).
+- **Sandbox as the default and ONLY choice** - Every shell command runs inside a kernel-enforced `nono` sandbox (`--block-net` by default). **No arbitrary access to external folders outside your current Kreeya workspace.**
+- **Code lives in worktrees** - Every session runs in an isolated git worktree + scratch root, with file tools strictly confined to the worktree boundary.
+- **Deterministic Rollback** - Built on Cordis (`ctx.isolate()`) with per-turn git checkpoints (`/undo`) and atomic session persistence (yes, I am looking at you, Antigravity 🙄).
+- **Safety classifier model** - A stateless `kreeya-classifier` sits between shell commands and execution (fail-closed in `enforce` mode), and you can bring your own local classifier model (unlike some mis-anthropists 😎).
 - **Explicit skill use approval** - In Kreeya, the user must approve the skills that they are willing to use in the workspace. Skills cannot auto-download other skills and run them without the user's explicit consent. That reduces your chances of getting compromised from the new generation of [skill-based supply chain attacks](https://www.stepsecurity.io/blog/fake-ai-agent-skills-topped-skills-sh-and-dropped-a-windows-infostealer).
 - **Explicit workspace trust requirement** - Yes, every workspace is assumed to be untrusted by default. And yes, you have to explicitly trust a workspace with the `/trust` command.
-- **Multi-provider, OpenCode-style TUI** — Streaming Markdown, interleaved thinking, red/green unified diffs (`Ctrl+O` to expand/collapse), `@file` workspace mentions, message queuing, `Esc` turn interruption, session resume (`--resume`, `/sessions`, `/new`, `/export`), and searchable model switching (`Ctrl+M`) across **OpenRouter, OpenAI, Anthropic, Google Gemini Studio, Google Vertex AI, and Amazon Bedrock**.
+- **Multi-provider, OpenCode-style TUI** - Streaming Markdown, interleaved thinking, red/green unified diffs (`Ctrl+O` to expand/collapse), `@file` workspace mentions, message queuing, `Esc` turn interruption, session resume (`--resume`, `/sessions`, `/new`, `/export`), and searchable model switching (`Ctrl+M`) across **OpenRouter, OpenAI, Anthropic, Google Gemini Studio, Google Vertex AI, and Amazon Bedrock**.
 
 ## Requirements
 
@@ -59,7 +59,7 @@ kreeya --prompt "/status"
 ```
 
 Inside the TUI:
-- Press **`Ctrl+M`** (or `/models`) to pick a provider/model — if an API key is missing, a prompt opens to store it host-only in `~/.kreeya/auth.json` (mode `0600`).
+- Press **`Ctrl+M`** (or `/models`) to pick a provider/model - if an API key is missing, a prompt opens to store it host-only in `~/.kreeya/auth.json` (mode `0600`).
 - Press **`Ctrl+,`** for Settings, **`Ctrl+O`** to toggle thinking & full diffs, **`@`** to reference workspace files, and **`/`** for commands (`/sessions`, `/new`, `/diff`, `/undo`, `/export`, `/help`).
 
 To uninstall runtime files and symlinks while keeping `~/.kreeya/sessions/` and your source checkout:
