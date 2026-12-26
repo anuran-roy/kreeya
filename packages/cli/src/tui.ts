@@ -26,6 +26,7 @@ import {
   ApprovalModalData,
   formatResponsiveFooterBar,
   formatResponsiveTopBar,
+  formatUsdCost,
   isBelowMinSize,
   renderApprovalModalContent,
   renderTooSmallScreen,
@@ -95,7 +96,7 @@ export function formatFooterBar(params: {
   if (params.showTokenCounter) {
     const inStr = formatCompactTokens(params.usage.inputTokens)
     const outStr = formatCompactTokens(params.usage.outputTokens)
-    left.push(`tokens: ${inStr} in / ${outStr} out ($${params.usage.costUsd.toFixed(2)})`)
+    left.push(`tokens: ${inStr} in / ${outStr} out (${formatUsdCost(params.usage.costUsd)})`)
   }
   return `${left.join('  ·  ')}  │  Tab suggest · Ctrl+, settings · Ctrl+L redraw`
 }

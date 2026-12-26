@@ -155,6 +155,13 @@ export function formatResponsiveTopBar(params: {
  * Responsive 1-line below-prompt footer bar showing active model, optional token counter,
  * and right-aligned keyboard hints.
  */
+export function formatUsdCost(costUsd: number): string {
+  if (costUsd > 0 && costUsd < 0.01) {
+    return `$${costUsd.toFixed(4)}`
+  }
+  return `$${costUsd.toFixed(2)}`
+}
+
 export function formatResponsiveFooterBar(params: {
   model: string
   showTokenCounter: boolean
@@ -166,7 +173,7 @@ export function formatResponsiveFooterBar(params: {
   if (params.showTokenCounter) {
     const inStr = formatCompactCount(params.usage.inputTokens)
     const outStr = formatCompactCount(params.usage.outputTokens)
-    leftParts.push(`tokens: ${inStr} in / ${outStr} out ($${params.usage.costUsd.toFixed(2)})`)
+    leftParts.push(`tokens: ${inStr} in / ${outStr} out (${formatUsdCost(params.usage.costUsd)})`)
   }
   if (params.busy) {
     leftParts.push('⋯ working')

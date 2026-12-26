@@ -21,6 +21,8 @@ export interface LlmUsage {
   outputTokens: number
   cachedTokens: number
   reasoningTokens: number
+  /** Exact USD cost reported directly by the provider (e.g. OpenRouter usage.cost), when available. */
+  costUsd?: number
 }
 
 export type LlmStreamEvent =
@@ -110,6 +112,9 @@ export function classifyLlmHttpError(
 }
 
 export function estimateUsageCostUsd(spec: ModelSpec, usage: LlmUsage): number {
+  if (typeof usage.costUsd === 'number' && Number.isFinite(usage.costUsd) && usage.costUsd > 0) {
+    return usage.costUsd
+  }
   const cachedRate = spec.pricingPerMTok.cachedInput ?? spec.pricingPerMTok.input
   const uncachedInput = Math.max(0, usage.inputTokens - usage.cachedTokens)
   return (
