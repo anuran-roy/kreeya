@@ -16,8 +16,12 @@ And that's how Kreeya came.
 
 - [What Kreeya is](#what-kreeya-is)
 - [What Kreeya solves](#what-kreeya-solves)
+  - [TRUST ISSUES](#trust-issues)
 - [What makes Kreeya different](#what-makes-kreeya-different)
 - [Quirks](#quirks)
+  - [No long and illegible terminal commands](#no-long-and-illegible-terminal-commands)
+  - [Worktree-based edits instead of in-place edits](#worktree-based-edits-instead-of-in-place-edits)
+  - [Limited bash capabilities while doing task](#limited-bash-capabilities-while-doing-task)
 - [Requirements](#requirements)
 - [Quick Start](#quick-start)
 - [Documentation & Development](#documentation--development)
