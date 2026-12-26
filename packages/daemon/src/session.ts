@@ -5,10 +5,18 @@ import { Context } from 'cordis'
 import { ConfigSnapshot } from '@kreeya/config'
 import { ControlSignal } from '@kreeya/control-bus'
 import {
+  formatInstructionBlock,
   formatInstructionTailUpdate,
   InstructionEntry,
   SessionInstructionsService,
 } from '@kreeya/instructions'
+import {
+  CanonicalMessage,
+  estimateUsageCostUsd,
+  LlmProviderError,
+  ModelSpec,
+  SUPPORTED_PROVIDERS,
+} from '@kreeya/llm'
 import { ExecPolicyService } from '@kreeya/policy'
 import {
   ApprovedSkillPin,
@@ -24,20 +32,54 @@ import { WorkspaceService } from '@kreeya/workspace'
 
 export interface TurnContext {
   sessionId: string
+  rootSessionId: string
+  sessionCtx: Context
   turn: number
   prompt: string
+  history: CanonicalMessage[]
   config: Readonly<KreeyaConfig>
   tools: SessionToolsService
   activeSkills: ApprovedSkillPin[]
   instructions: InstructionEntry[]
   tailNotices: string[]
   signal: AbortSignal
+  onStreamDelta?: (kind: 'text' | 'thinking', text: string) => void
 }
 
 export type TurnHandler = (ctx: TurnContext) => Promise<string>
 
+function resolveOrSynthesizeModelSpec(sessionCtx: Context, modelId: string): ModelSpec | null {
+  if (!sessionCtx.llm) return null
+  try {
+    return sessionCtx.llm.resolveModel(modelId)
+  } catch {
+    const slash = modelId.indexOf('/')
+    if (slash === -1) return null
+    const provider = modelId.slice(0, slash)
+    const meta = SUPPORTED_PROVIDERS.find((p) => p.id === provider)
+    if (!meta && provider !== 'local') return null
+    return {
+      id: modelId,
+      provider,
+      api:
+        provider === 'anthropic'
+          ? 'anthropic-messages'
+          : provider === 'google-studio' || provider === 'google-vertex'
+            ? 'google-genai'
+            : 'openai-completions',
+      baseUrl: meta?.defaultBaseUrl,
+      authRef: meta?.authRef,
+      contextWindow: 128_000,
+      maxOutputTokens: 16_384,
+      supportsThinking: /thinking|r1|sonnet-4|opus-4|gemini-2\.5|o[134]/i.test(modelId),
+      cacheStyle: provider === 'anthropic' ? 'anthropic-breakpoints' : 'auto-prefix',
+      pricingPerMTok: { input: 0, output: 0 },
+    }
+  }
+}
+
 export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> {
-  const { prompt, tools, activeSkills, instructions } = turnCtx
+  const { prompt, tools, activeSkills, instructions, sessionCtx, config } = turnCtx
   const trimmed = prompt.trim()
 
   if (trimmed.startsWith('!')) {
@@ -58,12 +100,69 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
       .join('\n')
   }
 
-  return [
-    `[kreeya turn ${turnCtx.turn} | model=${turnCtx.config.preferences.model}]`,
-    `Received: ${trimmed}`,
-    `Active skills: ${activeSkills.map((s) => s.id).join(', ') || 'none'}`,
-    `Loaded instructions: ${instructions.length}`,
-  ].join('\n')
+  const modelName = config.preferences.model
+  const spec = resolveOrSynthesizeModelSpec(sessionCtx, modelName)
+
+  if (!spec || !sessionCtx.llm) {
+    return [
+      `[kreeya turn ${turnCtx.turn} | model=${modelName}]`,
+      `Received: ${trimmed}`,
+      `No LLM model selected yet — press Ctrl+M (or type /models) to pick a provider & model.`,
+      `Active skills: ${activeSkills.map((s) => s.id).join(', ') || 'none'}`,
+      `Loaded instructions: ${instructions.length}`,
+    ].join('\n')
+  }
+
+  const systemParts = [
+    'You are kreeya, a local-first coding assistant running inside a confined harness.',
+    ...instructions.map((entry) => formatInstructionBlock(entry)),
+  ]
+  if (activeSkills.length > 0) {
+    systemParts.push(`Approved skills: ${activeSkills.map((s) => s.id).join(', ')}.`)
+  }
+  const tailContext =
+    turnCtx.tailNotices.length > 0 ? turnCtx.tailNotices.join('\n') : undefined
+
+  try {
+    let reply = ''
+    for await (const ev of sessionCtx.llm.stream({
+      model: spec,
+      systemPrefix: systemParts.join('\n\n'),
+      tailContext,
+      messages: [...turnCtx.history, { role: 'user', content: trimmed }],
+      tools: [],
+      temperature: config.preferences.temperature,
+      thinkingLevel: config.preferences.thinkingLevel,
+      signal: turnCtx.signal,
+    })) {
+      if (ev.type === 'text_delta') {
+        reply += ev.text
+        turnCtx.onStreamDelta?.('text', ev.text)
+      } else if (ev.type === 'thinking_delta') {
+        turnCtx.onStreamDelta?.('thinking', ev.text)
+      } else if (ev.type === 'done') {
+        const costUsd = estimateUsageCostUsd(spec, ev.usage)
+        sessionCtx.usageLedger?.record(turnCtx.rootSessionId, {
+          ...ev.usage,
+          costUsd,
+        })
+        await sessionCtx.sessionStore?.appendEvent({
+          type: 'usage_recorded',
+          turn: turnCtx.turn,
+          model: spec.id,
+          ...ev.usage,
+          costUsd,
+          ts: new Date().toISOString(),
+        })
+      }
+    }
+    return reply || '(empty response from model)'
+  } catch (err) {
+    if (err instanceof LlmProviderError && err.kind === 'auth_error') {
+      return `Authentication required for ${spec.provider}: ${err.message}\nPress Ctrl+M (/models) or run /login ${spec.provider} <api-key>.`
+    }
+    return `LLM request failed (${spec.id}): ${(err as Error).message}`
+  }
 }
 
 export interface ManagedSessionOptions {
@@ -398,7 +497,10 @@ export class ManagedSession {
     }
   }
 
-  async runTurn(prompt: string): Promise<SessionTurnResponse> {
+  async runTurn(
+    prompt: string,
+    opts?: { onStreamDelta?: (kind: 'text' | 'thinking', text: string) => void },
+  ): Promise<SessionTurnResponse> {
     if (this.draining) {
       throw new Error(`Session ${this.sessionId} is draining; retry after reload`)
     }
@@ -406,6 +508,22 @@ export class ManagedSession {
     // Freeze immutable turn-boundary config snapshot
     const snapshot = this.latestSnapshot
     this.setTurnConfig(snapshot.config)
+
+    // Reconstruct canonical conversation history from events.jsonl prior to this turn
+    const priorEvents = await this.store.readEvents()
+    const history: CanonicalMessage[] = []
+    for (const ev of priorEvents) {
+      if (ev.type === 'user_message') {
+        history.push({ role: 'user', content: ev.text })
+      } else if (ev.type === 'assistant_message') {
+        history.push({
+          role: 'assistant',
+          provider: 'kreeya',
+          model: this.turnConfigRef.current.preferences.model,
+          content: [{ type: 'text', text: ev.text }],
+        })
+      }
+    }
 
     this.state.turnCount += 1
     this.state.configGeneration = snapshot.generation
@@ -448,14 +566,18 @@ export class ManagedSession {
     const notices = this.tailNotices.splice(0)
     const runPromise = this.turnHandler({
       sessionId: this.sessionId,
+      rootSessionId: this.state.rootSessionId,
+      sessionCtx: this.sessionCtx,
       turn,
       prompt,
+      history,
       config: this.turnConfigRef.current,
       tools: this.tools,
       activeSkills: skillScan.active,
       instructions: this.instructions.getLoadedInstructions(),
       tailNotices: notices,
       signal: abortController.signal,
+      onStreamDelta: opts?.onStreamDelta,
     })
 
     this.activeTurnPromise = runPromise

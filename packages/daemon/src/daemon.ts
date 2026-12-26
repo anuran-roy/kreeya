@@ -582,7 +582,19 @@ export class KreeyaDaemon {
               ts: new Date().toISOString(),
             })
           }
-          const res = await s.runTurn(req.prompt)
+          const nextTurn = s.getState().turnCount + 1
+          const res = await s.runTurn(req.prompt, {
+            onStreamDelta: (kind, text) => {
+              this.pushToSessionClients(s.sessionId, {
+                event: 'stream_delta',
+                sessionId: s.sessionId,
+                turn: nextTurn,
+                kind,
+                text,
+              })
+            },
+          })
+          this.pushToSessionClients(s.sessionId, this.buildUiStateSync(s))
           return { ok: true, data: res }
         }
 

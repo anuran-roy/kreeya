@@ -1,0 +1,107 @@
+import fs from 'node:fs/promises'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { KreeyaIpcClient } from '@kreeya/cli'
+import { KreeyaDaemon } from '@kreeya/daemon'
+import { DaemonPushEvent } from '@kreeya/protocol'
+import { runHardenedGit } from '@kreeya/workspace'
+
+async function initTempGitRepo(): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-llmturn-git-'))
+  await runHardenedGit(dir, ['init'])
+  await fs.writeFile(path.join(dir, 'index.ts'), 'export const ok = true\n', 'utf8')
+  await runHardenedGit(dir, ['add', '.'])
+  await runHardenedGit(dir, ['commit', '-m', 'init'], {
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 'test@local',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 'test@local',
+  })
+  return dir
+}
+
+describe('End-to-end LLM turn execution & live stream_delta + usage sync', () => {
+  const cleanups: Array<() => Promise<void>> = []
+
+  afterEach(async () => {
+    for (const fn of cleanups.splice(0).reverse()) {
+      await fn()
+    }
+  })
+
+  it('calls LlmService from defaultTurnHandler, pushes stream_delta and updated token usage to attached TUI', async () => {
+    const mockLlm = http.createServer((req, res) => {
+      if (req.url === '/v1/chat/completions') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: { content: 'Hello from live OpenRouter model!' },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: { prompt_tokens: 42, completion_tokens: 18 },
+          }),
+        )
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise<void>((resolve) => mockLlm.listen(0, '127.0.0.1', () => resolve()))
+    const port = (mockLlm.address() as { port: number }).port
+
+    const repo = await initTempGitRepo()
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-llmturn-home-'))
+    const daemon = new KreeyaDaemon({ kreeyaHome: home, repoRoot: repo })
+    daemon.llm.registerModel({
+      id: 'openrouter/test-model',
+      provider: 'openrouter',
+      api: 'openai-completions',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      authRef: 'openrouter',
+      contextWindow: 128_000,
+      maxOutputTokens: 4096,
+      supportsThinking: false,
+      cacheStyle: 'auto-prefix',
+      pricingPerMTok: { input: 1, output: 2 },
+    })
+    await daemon.start()
+    cleanups.push(async () => {
+      await daemon.stop()
+      await new Promise<void>((resolve) => mockLlm.close(() => resolve()))
+      await fs.rm(repo, { recursive: true, force: true })
+      await fs.rm(home, { recursive: true, force: true })
+    })
+
+    const client = new KreeyaIpcClient(daemon.socketPath)
+    await client.setAuth('openrouter', 'sk-or-v1-testkey12345')
+    await client.configPatch('global', { preferences: { model: 'openrouter/test-model' } }, repo)
+    await client.createSession(repo, 'live-1')
+
+    const pushes: DaemonPushEvent[] = []
+    const conn = await client.attach('live-1', (ev) => pushes.push(ev))
+
+    const res = await client.sendPrompt('live-1', 'Say hello')
+    expect(res.response).toBe('Hello from live OpenRouter model!')
+
+    await new Promise((r) => setTimeout(r, 30))
+    expect(
+      pushes.some(
+        (e) => e.event === 'stream_delta' && e.text === 'Hello from live OpenRouter model!',
+      ),
+    ).toBe(true)
+
+    const syncEv = [...pushes].reverse().find((e) => e.event === 'ui_state_sync')
+    expect(syncEv).toBeDefined()
+    if (syncEv && syncEv.event === 'ui_state_sync') {
+      expect(syncEv.usage.inputTokens).toBe(42)
+      expect(syncEv.usage.outputTokens).toBe(18)
+    }
+
+    conn.detach()
+  })
+})
