@@ -8,6 +8,7 @@ import {
   SessionState,
   UiPreferences,
 } from '@kreeya/protocol'
+import { padEndToWidth, truncateToWidth } from './layout.js'
 import { BUILTIN_THEMES } from './theme.js'
 
 export type SettingsTab = 'appearance' | 'models' | 'security' | 'skills' | 'session'
@@ -338,28 +339,38 @@ export class SettingsModalController {
     }
   }
 
-  renderContent(data: SettingsModalViewData): string {
-    const tabBar = SETTINGS_TABS.map((t) =>
-      t.id === this.activeTab ? `[${t.label}]` : ` ${t.label} `,
-    ).join('  ')
+  renderContent(data: SettingsModalViewData, innerWidth = 72): string {
+    const safeWidth = Math.max(40, innerWidth)
+    const tabBar = truncateToWidth(
+      SETTINGS_TABS.map((t) => (t.id === this.activeTab ? `[${t.label}]` : ` ${t.label} `)).join(
+        '  ',
+      ),
+      safeWidth,
+    )
 
     const rows = this.getRows(data)
     if (this.selectedIndex >= rows.length) this.selectedIndex = 0
 
+    const labelCol = Math.min(28, Math.floor(safeWidth * 0.42))
     const rowLines = rows.map((row, idx) => {
       const marker = idx === this.selectedIndex ? '▸' : ' '
       const hint = row.hint ? `  (${row.hint})` : ''
-      return `${marker} ${row.label.padEnd(28)} ${row.value}${hint}`
+      const line = `${marker} ${padEndToWidth(row.label, labelCol)} ${row.value}${hint}`
+      return truncateToWidth(line, safeWidth)
     })
 
+    const rule = '─'.repeat(Math.min(safeWidth, 100))
     const lines = [
       tabBar,
-      '─'.repeat(68),
+      rule,
       '',
       ...rowLines,
       '',
-      data.statusMessage ? `Status: ${data.statusMessage}` : '',
-      'Keys: 1-5 / Tab switch tab · ↑/↓ select · ←/→ or Enter change · Esc close',
+      data.statusMessage ? truncateToWidth(`✓ ${data.statusMessage}`, safeWidth) : '',
+      truncateToWidth(
+        'Keys: 1-5 / Tab switch · ↑/↓ select · ←/→ or Enter change · Esc close',
+        safeWidth,
+      ),
     ].filter((l, i, arr) => !(l === '' && arr[i - 1] === ''))
 
     return lines.join('\n')
