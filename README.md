@@ -12,6 +12,16 @@ And that's how Kreeya came.
 
 > **Kreeya ensures you FIRST TRUST whatever you're working with, ONLY THEN it lets your AI models go wild.**
 
+## Table of Contents
+
+- [What Kreeya is](#what-kreeya-is)
+- [What Kreeya solves](#what-kreeya-solves)
+- [What makes Kreeya different](#what-makes-kreeya-different)
+- [Quirks](#quirks)
+- [Requirements](#requirements)
+- [Quick Start](#quick-start)
+- [Documentation & Development](#documentation--development)
+
 ## What Kreeya is
 
 An opinionated, local-first agent harness for Linux and macOS that separates plugin lifecycle (`kreeyad` on Cordis), stateless command risk triage (`kreeya-classifier`), kernel-enforced shell sandboxing (`nono`), and an interactive OpenTUI client (`kreeya`).
