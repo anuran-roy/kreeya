@@ -51,6 +51,19 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
     await embedded.start()
   }
 
+  const cleanup = async () => {
+    if (embedded) {
+      await embedded.stop()
+      embedded = null
+    }
+  }
+  process.once('SIGINT', () => {
+    void cleanup().finally(() => process.exit(0))
+  })
+  process.once('SIGTERM', () => {
+    void cleanup().finally(() => process.exit(0))
+  })
+
   try {
     const session = args.sessionId
       ? await client.getSession(args.sessionId)
@@ -66,9 +79,7 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
 
     await launchKreeyaTui({ client, session })
   } finally {
-    if (embedded) {
-      await embedded.stop()
-    }
+    await cleanup()
   }
 }
 

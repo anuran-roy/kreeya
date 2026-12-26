@@ -33,6 +33,7 @@ export const KreeyaConfigSchema = z.object({
   rootServices: z
     .object({
       classifierSocket: z.string().default('~/.kreeya/run/classifier.sock'),
+      classifierMode: z.enum(['off', 'shadow', 'enforce']).default('enforce'),
       mcpServers: z.record(z.string(), z.unknown()).default({}),
       plugins: z.array(z.string()).default([]),
     })
@@ -112,7 +113,17 @@ export type SessionEvent =
   | { type: 'assistant_message'; turn: number; text: string; ts: string }
   | { type: 'tool_call'; turn: number; tool: string; args: unknown; ts: string }
   | { type: 'tool_result'; turn: number; tool: string; ok: boolean; output: string; ts: string }
-  | { type: 'classifier_verdict'; command: string; risk: 'low' | 'high'; reason: string; ts: string }
+  | {
+      type: 'classifier_verdict'
+      command: string
+      risk: 'low' | 'high'
+      category?: string
+      confidence?: number
+      reason: string
+      latencyMs?: number
+      modelId?: string
+      ts: string
+    }
   | {
       type: 'subagent_spawn'
       childId: string

@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+KREEYA_HOME="${KREEYA_HOME:-$HOME/.kreeya}"
+
+log() {
+  printf '[kreeya-bootstrap] %s\n' "$*"
+}
+
+fail() {
+  printf '[kreeya-bootstrap] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+# 1. Verify OS (Linux or macOS only)
+OS="$(uname -s)"
+if [[ "$OS" != "Linux" && "$OS" != "Darwin" ]]; then
+  fail "kreeya supports Linux and macOS only (detected: $OS)"
+fi
+
+# 2. Check prerequisites (bun, pnpm, git, nono)
+command -v git >/dev/null 2>&1 || fail "git is required"
+command -v bun >/dev/null 2>&1 || fail "bun is required for OpenTUI (@opentui/core). Install from https://bun.sh"
+command -v pnpm >/dev/null 2>&1 || fail "pnpm is required. Install via corepack enable or https://pnpm.io"
+
+if ! command -v nono >/dev/null 2>&1; then
+  log "WARNING: 'nono' CLI not found on PATH. Sandboxed shell() calls require nono-cli >= 0.84.0."
+else
+  log "Found $(nono --version 2>/dev/null || echo 'nono')"
+fi
+
+# 3. Install workspace dependencies
+log "Installing workspace dependencies with pnpm..."
+(cd "$REPO_ROOT" && pnpm install)
+
+# 4. Initialize host-only ~/.kreeya directory layout (mode 0700)
+log "Initializing $KREEYA_HOME..."
+mkdir -p -m 0700 "$KREEYA_HOME" "$KREEYA_HOME/run" "$KREEYA_HOME/sessions" "$KREEYA_HOME/scratch" "$KREEYA_HOME/skills"
+
+if [[ ! -f "$KREEYA_HOME/config.json" ]]; then
+  cat >"$KREEYA_HOME/config.json" <<'EOF'
+{
+  "security": {
+    "allowDomains": [],
+    "hardDeny": ["rm -rf /"],
+    "askCheckpoints": ["git push"],
+    "blockedPaths": ["~/.ssh", "~/.aws", "~/.gnupg", "~/.kreeya"]
+  },
+  "preferences": {
+    "model": "default",
+    "temperature": 0.2
+  },
+  "rootServices": {
+    "classifierSocket": "~/.kreeya/run/classifier.sock",
+    "classifierMode": "shadow"
+  }
+}
+EOF
+  chmod 0600 "$KREEYA_HOME/config.json"
+  log "Created default $KREEYA_HOME/config.json (classifierMode=shadow)"
+fi
+
+# 5. Ensure launcher scripts are executable
+chmod +x "$REPO_ROOT/bin/kreeya" "$REPO_ROOT/bin/kreeyad" "$REPO_ROOT/bin/kreeya-classifier"
+
+# 6. Pick a symlink destination on PATH
+pick_bin_dir() {
+  if [[ -n "${KREEYA_BIN_DIR:-}" ]]; then
+    mkdir -p "$KREEYA_BIN_DIR"
+    printf '%s' "$KREEYA_BIN_DIR"
+    return
+  fi
+
+  local candidates=(
+    "$HOME/.local/bin"
+    "$HOME/.bun/bin"
+    "/usr/local/bin"
+  )
+  for dir in "${candidates[@]}"; do
+    if [[ ":$PATH:" == *":$dir:"* && ( -w "$dir" || ( ! -e "$dir" && -w "$(dirname "$dir")" ) ) ]]; then
+      mkdir -p "$dir"
+      printf '%s' "$dir"
+      return
+    fi
+  done
+
+  mkdir -p "$HOME/.local/bin"
+  printf '%s' "$HOME/.local/bin"
+}
+
+BIN_DIR="$(pick_bin_dir)"
+log "Symlinking binaries into $BIN_DIR..."
+ln -sf "$REPO_ROOT/bin/kreeya" "$BIN_DIR/kreeya"
+ln -sf "$REPO_ROOT/bin/kreeyad" "$BIN_DIR/kreeyad"
+ln -sf "$REPO_ROOT/bin/kreeya-classifier" "$BIN_DIR/kreeya-classifier"
+
+if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
+  log "NOTE: $BIN_DIR is not on your current PATH. Add this to your shell rc:"
+  log "  export PATH=\"$BIN_DIR:\$PATH\""
+fi
+
+log "Done! Verify with:"
+log "  which kreeya"
+log "  kreeya --prompt \"/status\""

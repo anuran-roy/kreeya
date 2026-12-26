@@ -1,10 +1,52 @@
-import { KreeyaConfig, KreeyaConfigSchema } from '@kreeya/protocol'
+import { z } from 'zod'
+import { KreeyaConfig } from '@kreeya/protocol'
 
 export type ConfigDiffSignal =
   | { level: 'none' }
   | { level: 'info'; reason: string }
   | { level: 'drain'; reason: string; graceMs: number }
   | { level: 'critical'; reason: string; killInFlight: boolean }
+
+// Deep-partial overlay schema with NO defaults, so omitted child fields inherit parent values
+const PartialSecurityOverlaySchema = z
+  .object({
+    allowDomains: z.array(z.string()).optional(),
+    allowRead: z.array(z.string()).optional(),
+    allowedPlugins: z.array(z.string()).optional(),
+    hardDeny: z.array(z.string()).optional(),
+    askCheckpoints: z.array(z.string()).optional(),
+    blockedPaths: z.array(z.string()).optional(),
+    timeoutMs: z.number().int().positive().optional(),
+    memoryLimitMb: z.number().int().positive().optional(),
+    maxOutputBytes: z.number().int().positive().optional(),
+    maxConsecutiveBlocks: z.number().int().positive().optional(),
+    maxSessionBlocks: z.number().int().positive().optional(),
+    maxSubagentDepth: z.number().int().min(0).optional(),
+    maxConcurrentSubagents: z.number().int().positive().optional(),
+    maxProjectInstructionBytes: z.number().int().positive().optional(),
+    maxReviewRounds: z.number().int().positive().optional(),
+  })
+  .optional()
+
+const PartialConfigOverlaySchema = z.object({
+  security: PartialSecurityOverlaySchema,
+  preferences: z
+    .object({
+      model: z.string().optional(),
+      temperature: z.number().min(0).max(2).optional(),
+      drainGraceMs: z.number().int().positive().optional(),
+      allowGlobalClaudeMdFallback: z.boolean().optional(),
+    })
+    .optional(),
+  rootServices: z
+    .object({
+      classifierSocket: z.string().optional(),
+      classifierMode: z.enum(['off', 'shadow', 'enforce']).optional(),
+      mcpServers: z.record(z.string(), z.unknown()).optional(),
+      plugins: z.array(z.string()).optional(),
+    })
+    .optional(),
+})
 
 function intersectStrict(parent: string[], child?: string[]): string[] {
   if (!child) return [...parent]
@@ -33,7 +75,7 @@ export function mergeMonotonic(
   isTrustedRepo: boolean,
 ): KreeyaConfig {
   const sanitized = isTrustedRepo ? rawChild : stripUntrustedRepoFields(rawChild)
-  const parsed = KreeyaConfigSchema.partial().parse(sanitized)
+  const parsed = PartialConfigOverlaySchema.parse(sanitized)
   const pSec = parent.security
   const cSec = parsed.security
 
@@ -85,15 +127,33 @@ export function mergeMonotonic(
 
 export function classifyConfigDiff(prev: KreeyaConfig, next: KreeyaConfig): ConfigDiffSignal {
   const revokedDomain = prev.security.allowDomains.some((d) => !next.security.allowDomains.includes(d))
+  const revokedRead = prev.security.allowRead.some((p) => !next.security.allowRead.includes(p))
   const addedDeny = next.security.hardDeny.some((r) => !prev.security.hardDeny.includes(r))
+  const addedCheckpoint = next.security.askCheckpoints.some(
+    (r) => !prev.security.askCheckpoints.includes(r),
+  )
   const addedBlockedPath = next.security.blockedPaths.some(
     (p) => !prev.security.blockedPaths.includes(p),
   )
   const revokedPlugin = prev.security.allowedPlugins.some(
     (p) => !next.security.allowedPlugins.includes(p),
   )
+  const tightenedBudget =
+    next.security.timeoutMs < prev.security.timeoutMs ||
+    next.security.memoryLimitMb < prev.security.memoryLimitMb ||
+    next.security.maxOutputBytes < prev.security.maxOutputBytes ||
+    next.security.maxConsecutiveBlocks < prev.security.maxConsecutiveBlocks ||
+    next.security.maxSessionBlocks < prev.security.maxSessionBlocks
 
-  if (revokedDomain || addedDeny || addedBlockedPath || revokedPlugin) {
+  if (
+    revokedDomain ||
+    revokedRead ||
+    addedDeny ||
+    addedCheckpoint ||
+    addedBlockedPath ||
+    revokedPlugin ||
+    tightenedBudget
+  ) {
     return { level: 'critical', reason: 'security policy tightened', killInFlight: true }
   }
 

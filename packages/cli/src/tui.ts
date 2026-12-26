@@ -217,13 +217,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     sidebarText.content = formatSidebarContent(appState)
   }
 
-  for (const initial of appState.transcript) {
-    const item = new TextRenderable(renderer, {
-      id: `transcript-entry-${++entrySeq}`,
-      content: `[${initial.role}] ${initial.text}\n`,
-      fg: '#81a1c1',
-    })
-    transcriptBox.add(item)
+  const initialBanner = appState.transcript.splice(0)
+  for (const initial of initialBanner) {
+    appendTranscript(initial.role, initial.text)
   }
 
   let busy = false

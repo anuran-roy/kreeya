@@ -91,6 +91,15 @@ export class KreeyaIpcClient {
     return this.request<SessionTurnResponse>({ op: 'send_prompt', sessionId, prompt })
   }
 
+  runShell(
+    sessionId: string,
+    command: string,
+    intentSummary = 'user shell command',
+    approvedByUser = false,
+  ): Promise<unknown> {
+    return this.request({ op: 'run_shell', sessionId, command, intentSummary, approvedByUser })
+  }
+
   listSkills(
     sessionId: string,
     refresh = false,

@@ -88,7 +88,7 @@ export class ManagedSession {
 
   private state: SessionState
   private latestSnapshot: ConfigSnapshot
-  private turnConfig: Readonly<KreeyaConfig>
+  private readonly turnConfigRef: { current: Readonly<KreeyaConfig> }
   private activeTurnAbort: AbortController | null = null
   private activeTurnPromise: Promise<unknown> | null = null
   private draining = false
@@ -109,6 +109,7 @@ export class ManagedSession {
     tools: SessionToolsService
     state: SessionState
     snapshot: ConfigSnapshot
+    turnConfigRef: { current: Readonly<KreeyaConfig> }
     turnHandler: TurnHandler
     kreeyaHome: string
     unregisterBus: () => void
@@ -123,7 +124,7 @@ export class ManagedSession {
     this.tools = params.tools
     this.state = params.state
     this.latestSnapshot = params.snapshot
-    this.turnConfig = params.snapshot.config
+    this.turnConfigRef = params.turnConfigRef
     this.turnHandler = params.turnHandler
     this.kreeyaHome = params.kreeyaHome
     this.unregisterBus = params.unregisterBus
@@ -177,9 +178,31 @@ export class ManagedSession {
 
     await store.init(state)
 
-    let currentTurnConfig: Readonly<KreeyaConfig> = opts.initialSnapshot.config
+    const turnConfigRef: { current: Readonly<KreeyaConfig> } = {
+      current: opts.initialSnapshot.config,
+    }
 
-    const policy = new ExecPolicyService(sessionCtx, () => currentTurnConfig)
+    const policy = new ExecPolicyService(sessionCtx, () => turnConfigRef.current, {
+      initialBreaker: opts.rehydratedState?.breaker,
+      getSandboxEnvelope: () => ({
+        scratchRoot: workspace.paths.scratchRoot,
+        parentGitDir: workspace.paths.parentGitDir,
+        role: state.role ?? 'coordinator',
+      }),
+      onClassifierVerdict: async (command, verdict) => {
+        await store.appendEvent({
+          type: 'classifier_verdict',
+          command,
+          risk: verdict.risk,
+          category: verdict.category,
+          confidence: verdict.confidence,
+          reason: verdict.reason,
+          latencyMs: verdict.latencyMs,
+          modelId: verdict.modelId,
+          ts: new Date().toISOString(),
+        })
+      },
+    })
 
     const hostGlobalSkills = path.join(opts.kreeyaHome, 'skills')
     const hostAgentsSkills = path.join(os.homedir(), '.agents', 'skills')
@@ -254,7 +277,7 @@ export class ManagedSession {
 
     const tools = new SessionToolsService(sessionCtx, {
       readOnly: false,
-      getTurnConfig: () => currentTurnConfig,
+      getTurnConfig: () => turnConfigRef.current,
       onLazyInstructions: (entries) => {
         if (!managedRef) return
         for (const entry of entries) {
@@ -292,23 +315,17 @@ export class ManagedSession {
       tools,
       state,
       snapshot: opts.initialSnapshot,
+      turnConfigRef,
       turnHandler: opts.turnHandler ?? defaultTurnHandler,
       kreeyaHome: opts.kreeyaHome,
       unregisterBus,
     })
 
-    // Keep closure in sync when turnConfig updates at turn boundaries
-    const origSetTurn = managedRef.setTurnConfig.bind(managedRef)
-    managedRef.setTurnConfig = (cfg: Readonly<KreeyaConfig>) => {
-      currentTurnConfig = cfg
-      origSetTurn(cfg)
-    }
-
     return managedRef
   }
 
   private setTurnConfig(cfg: Readonly<KreeyaConfig>) {
-    this.turnConfig = cfg
+    this.turnConfigRef.current = cfg
   }
 
   getState(): SessionState {
@@ -326,6 +343,7 @@ export class ManagedSession {
   private async handleControlSignal(signal: ControlSignal) {
     if (signal.level === 'info') {
       this.state.configGeneration = signal.generation
+      this.state.configHash = this.latestSnapshot.hash
       this.state.updatedAt = new Date().toISOString()
       await this.store.writeStateAtomic(this.getState())
       return
@@ -343,7 +361,12 @@ export class ManagedSession {
         ])
       }
       this.sessionCtx.sandbox.killBySession(this.sessionId)
+      for (const childId of this.activeChildren) {
+        this.sessionCtx.sandbox.killBySession(childId)
+      }
+      this.setTurnConfig(this.latestSnapshot.config)
       this.state.configGeneration = signal.generation
+      this.state.configHash = this.latestSnapshot.hash
       this.state.status = 'idle'
       this.draining = false
       await this.store.writeStateAtomic(this.getState())
@@ -354,8 +377,12 @@ export class ManagedSession {
       this.activeTurnAbort?.abort(`critical: ${signal.reason}`)
       const pids = this.sessionCtx.sandbox.activePidsForSession(this.sessionId)
       this.sessionCtx.sandbox.killBySession(this.sessionId)
+      for (const childId of this.activeChildren) {
+        this.sessionCtx.sandbox.killBySession(childId)
+      }
       this.state.status = 'interrupted'
       this.state.configGeneration = signal.generation
+      this.state.configHash = this.latestSnapshot.hash
       this.state.updatedAt = new Date().toISOString()
       await this.store.appendEvent({
         type: 'turn_interrupted',
@@ -423,7 +450,7 @@ export class ManagedSession {
       sessionId: this.sessionId,
       turn,
       prompt,
-      config: this.turnConfig,
+      config: this.turnConfigRef.current,
       tools: this.tools,
       activeSkills: skillScan.active,
       instructions: this.instructions.getLoadedInstructions(),
@@ -440,7 +467,9 @@ export class ManagedSession {
         text: response,
         ts: new Date().toISOString(),
       })
-      this.state.status = 'idle'
+      if (!abortController.signal.aborted && this.state.status === 'running') {
+        this.state.status = 'idle'
+      }
       this.state.updatedAt = new Date().toISOString()
       await this.store.writeStateAtomic(this.getState())
 
@@ -489,32 +518,38 @@ export class ManagedSession {
     spec: ReviewCycleSpec,
     runners?: Partial<ReviewCycleRunners>,
   ): Promise<ReviewCycleOutcome> {
+    if (this.draining) {
+      throw new Error(`Session ${this.sessionId} is draining; retry after reload`)
+    }
     if (!this.sessionCtx.reviewWorkflow) {
       throw new Error('Opt-in reviewWorkflow plugin is not enabled on this daemon')
     }
     const abortController = new AbortController()
     this.activeTurnAbort = abortController
+    const cyclePromise = this.sessionCtx.reviewWorkflow.run(
+      this.sessionCtx,
+      {
+        sessionId: this.sessionId,
+        rootSessionId: this.state.rootSessionId,
+        depth: this.state.depth,
+      },
+      this.latestSnapshot.config,
+      spec,
+      abortController.signal,
+      this.policy.createRootBreakerBridge(),
+      this.activeChildren,
+      {
+        kreeyaHome: this.kreeyaHome,
+        repoRoot: this.workspace.paths.repoRoot,
+        ...runners,
+      },
+    )
+    this.activeTurnPromise = cyclePromise
     try {
-      return await this.sessionCtx.reviewWorkflow.run(
-        this.sessionCtx,
-        {
-          sessionId: this.sessionId,
-          rootSessionId: this.state.rootSessionId,
-          depth: this.state.depth,
-        },
-        this.latestSnapshot.config,
-        spec,
-        abortController.signal,
-        this.policy.createRootBreakerBridge(),
-        this.activeChildren,
-        {
-          kreeyaHome: this.kreeyaHome,
-          repoRoot: this.workspace.paths.repoRoot,
-          ...runners,
-        },
-      )
+      return await cyclePromise
     } finally {
       this.activeTurnAbort = null
+      this.activeTurnPromise = null
     }
   }
 
