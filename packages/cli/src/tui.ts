@@ -964,6 +964,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   let entrySeq = 0
   const transcriptNodes: Renderable[] = []
+  const thinkingNodes: TextRenderable[] = []
+  const queuedMessages: string[] = []
   const appendTranscript = (
     role: 'system' | 'user' | 'assistant' | 'error',
     text: string,
@@ -1020,6 +1022,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     for (const node of transcriptNodes.splice(0)) {
       transcriptBox.remove(node)
     }
+    thinkingNodes.length = 0
+    queuedMessages.length = 0
     appState.transcript.length = 0
     streamingTurn = null
     streamingBuffer = ''
@@ -1109,7 +1113,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         : loaderPhase === 'reasoning'
           ? 'Kreeya is reasoning'
           : 'Kreeya is thinking'
-    loaderText.content = `${icon} ${label}… (${elapsedSec}s)`
+    const queueNote = queuedMessages.length > 0 ? `  ·  ${queuedMessages.length} queued` : ''
+    loaderText.content = `${icon} ${label}… (${elapsedSec}s)${queueNote}  ·  Esc interrupt · Ctrl+O thinking:${activeUiPrefs.showThinking ? 'on' : 'off'}`
     renderer.requestRender()
   }
 
@@ -1150,26 +1155,27 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       applyUiStateSync(ev)
     } else if (ev.event === 'stream_delta' && ev.kind === 'thinking') {
       loaderPhase = 'reasoning'
-      if (activeUiPrefs.showThinking) {
-        if (thinkingTurn !== ev.turn || !thinkingNode) {
-          thinkingTurn = ev.turn
-          thinkingBuffer = ev.text
-          if (welcomeEntry.visible) welcomeEntry.visible = false
-          thinkingNode = new TextRenderable(renderer, {
-            id: `transcript-thinking-${++entrySeq}`,
-            width: '100%',
-            flexShrink: 0,
-            content: `┄ thinking ┄\n${thinkingBuffer}\n`,
-            fg: activeTheme.colors.thinkingText,
-          })
-          transcriptNodes.push(thinkingNode)
-          transcriptBox.add(thinkingNode)
-        } else {
-          thinkingBuffer += ev.text
-          thinkingNode.content = `┄ thinking ┄\n${thinkingBuffer}\n`
-        }
-        renderer.requestRender()
+      if (thinkingTurn !== ev.turn || !thinkingNode) {
+        thinkingTurn = ev.turn
+        thinkingBuffer = ev.text
+        if (welcomeEntry.visible) welcomeEntry.visible = false
+        thinkingNode = new TextRenderable(renderer, {
+          id: `transcript-thinking-${++entrySeq}`,
+          width: '100%',
+          flexShrink: 0,
+          content: `┄ thinking ┄\n${thinkingBuffer}\n`,
+          fg: activeTheme.colors.thinkingText,
+          visible: activeUiPrefs.showThinking,
+        })
+        transcriptNodes.push(thinkingNode)
+        thinkingNodes.push(thinkingNode)
+        transcriptBox.add(thinkingNode)
+      } else {
+        thinkingBuffer += ev.text
+        thinkingNode.content = `┄ thinking ┄\n${thinkingBuffer}\n`
+        thinkingNode.visible = activeUiPrefs.showThinking
       }
+      renderer.requestRender()
     } else if (ev.event === 'stream_delta' && ev.kind === 'text') {
       loaderPhase = 'streaming'
       if (streamingTurn !== ev.turn || !streamingNode) {
@@ -1734,6 +1740,38 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         }
       }
 
+      // Ctrl+O: toggle showing thinking blocks live (and retroactively)
+      if (key.ctrl && key.name === 'o') {
+        const nextShowThinking = !activeUiPrefs.showThinking
+        activeUiPrefs = { ...activeUiPrefs, showThinking: nextShowThinking }
+        for (const node of thinkingNodes) {
+          node.visible = nextShowThinking
+        }
+        if (busy) {
+          renderLoaderFrame()
+        } else {
+          appendTranscript('system', `Thinking display: ${nextShowThinking ? 'ON' : 'OFF'} (Ctrl+O)`)
+        }
+        void opts.client
+          .configPatch(
+            'global',
+            { preferences: { ui: { showThinking: nextShowThinking } } },
+            appState.session.repoRoot,
+          )
+          .catch(() => {})
+        renderer.requestRender()
+        return
+      }
+
+      // Esc while busy: interrupt active turn cleanly
+      if (key.name === 'escape' && busy) {
+        appendTranscript('system', 'Interrupting active turn…')
+        void opts.client
+          .interruptTurn(appState.session.sessionId, 'user pressed Esc')
+          .catch(() => {})
+        return
+      }
+
       // PageUp / PageDown / Ctrl+U / Ctrl+D scroll the transcript cleanly
       const pageStep = Math.max(4, Math.floor((termHeight - 8) / 2))
       if (key.name === 'pageup' || (key.ctrl && key.name === 'u')) {
@@ -1757,30 +1795,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     },
   )
 
-  promptInput.on(InputRenderableEvents.ENTER, async (submitted: string) => {
-    const text = (submitted ?? promptInput.value).trim()
-    if (!text || busy) return
-    promptInput.value = ''
-    autoSuggest.reset()
-    suggestBox.visible = false
-
-    if (!text.startsWith('/login ') && !/sk-[a-zA-Z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}/.test(text)) {
-      const entry: HistoryEntry = {
-        id: `local_${Date.now()}`,
-        prompt: text,
-        sessionId: appState.session.sessionId,
-        repoRoot: appState.session.repoRoot,
-        ts: new Date().toISOString(),
-      }
-      historyNav.push(entry)
-      initialHistory.push(entry)
-    }
-
-    if (text === '/redraw') {
-      await redrawTerminal()
-      return
-    }
-
+  const executePrompt = async (text: string) => {
     appendTranscript('user', text)
     busy = true
     startLoader()
@@ -1832,7 +1847,50 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       busy = false
       stopLoader()
       refreshChrome()
+      if (!shuttingDown && queuedMessages.length > 0) {
+        const next = queuedMessages.shift()!
+        void executePrompt(next)
+      }
     }
+  }
+
+  promptInput.on(InputRenderableEvents.ENTER, async (submitted: string) => {
+    const text = (submitted ?? promptInput.value).trim()
+    if (!text) return
+    promptInput.value = ''
+    autoSuggest.reset()
+    suggestBox.visible = false
+
+    if (!text.startsWith('/login ') && !/sk-[a-zA-Z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}/.test(text)) {
+      const entry: HistoryEntry = {
+        id: `local_${Date.now()}`,
+        prompt: text,
+        sessionId: appState.session.sessionId,
+        repoRoot: appState.session.repoRoot,
+        ts: new Date().toISOString(),
+      }
+      historyNav.push(entry)
+      initialHistory.push(entry)
+    }
+
+    if (text === '/redraw') {
+      await redrawTerminal()
+      return
+    }
+    if (text === '/quit' || text === '/exit') {
+      shutdownTui()
+      return
+    }
+
+    if (busy) {
+      queuedMessages.push(text)
+      const preview = text.length > 64 ? `${text.slice(0, 61)}…` : text
+      appendTranscript('system', `Queued (#${queuedMessages.length}): ${preview}`)
+      renderLoaderFrame()
+      return
+    }
+
+    await executePrompt(text)
   })
 
   promptInput.focus()

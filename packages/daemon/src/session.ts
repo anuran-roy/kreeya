@@ -307,8 +307,8 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
   const messages: CanonicalMessage[] = [...turnCtx.history, { role: 'user', content: trimmed }]
   const MAX_TOOL_ROUNDS = 12
 
+  let fullReply = ''
   try {
-    let fullReply = ''
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
       let roundText = ''
       const roundToolCalls: Array<{ id: string; name: string; input: Record<string, unknown> }> = []
@@ -392,8 +392,11 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
       }
     }
 
-    return fullReply || '(empty response from model)'
+    return fullReply || (turnCtx.signal.aborted ? '[interrupted]' : '(empty response from model)')
   } catch (err) {
+    if (turnCtx.signal.aborted) {
+      return fullReply ? `${fullReply}\n\n[interrupted]` : '[interrupted]'
+    }
     if (err instanceof LlmProviderError && err.kind === 'auth_error') {
       return `Authentication required for ${spec.provider}: ${err.message}\nPress Ctrl+M (/models) or run /login ${spec.provider} <api-key>.`
     }
@@ -827,7 +830,7 @@ export class ManagedSession {
         text: response,
         ts: new Date().toISOString(),
       })
-      if (!abortController.signal.aborted && this.state.status === 'running') {
+      if (this.state.status === 'running') {
         this.state.status = 'idle'
       }
       this.state.updatedAt = new Date().toISOString()
@@ -846,6 +849,29 @@ export class ManagedSession {
       this.activeTurnAbort = null
       this.activeTurnPromise = null
     }
+  }
+
+  async interrupt(reason = 'user interrupted'): Promise<boolean> {
+    if (!this.activeTurnAbort) {
+      return false
+    }
+    this.activeTurnAbort.abort(reason)
+    const pids = this.sessionCtx.sandbox.activePidsForSession(this.sessionId)
+    this.sessionCtx.sandbox.killBySession(this.sessionId)
+    for (const childId of this.activeChildren) {
+      this.sessionCtx.sandbox.killBySession(childId)
+    }
+    await this.store.appendEvent({
+      type: 'turn_interrupted',
+      turn: this.state.turnCount,
+      reason,
+      killedPid: pids[0],
+      ts: new Date().toISOString(),
+    })
+    this.state.status = 'idle'
+    this.state.updatedAt = new Date().toISOString()
+    await this.store.writeStateAtomic(this.getState())
+    return true
   }
 
   async runShell(

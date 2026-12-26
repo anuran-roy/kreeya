@@ -119,6 +119,13 @@ export class KreeyaIpcClient {
     return this.request<SessionTurnResponse>({ op: 'send_prompt', sessionId, prompt }, timeoutMs)
   }
 
+  interruptTurn(
+    sessionId: string,
+    reason = 'user interrupted',
+  ): Promise<{ sessionId: string; interrupted: boolean }> {
+    return this.request({ op: 'interrupt_turn', sessionId, reason }, 5000)
+  }
+
   runShell(
     sessionId: string,
     command: string,
