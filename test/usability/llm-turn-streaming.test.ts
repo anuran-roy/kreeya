@@ -173,4 +173,113 @@ describe('End-to-end LLM turn execution & live stream_delta + usage sync', () =>
 
     conn.detach()
   })
+
+  it('executes LLM tool_call (write_file) in defaultTurnHandler and creates the file on disk', async () => {
+    let callCount = 0
+    const receivedToolNames: string[] = []
+    const mockToolLlm = http.createServer((req, res) => {
+      if (req.url === '/v1/chat/completions') {
+        let body = ''
+        req.on('data', (chunk) => {
+          body += chunk.toString('utf8')
+        })
+        req.on('end', () => {
+          callCount += 1
+          const parsed = JSON.parse(body) as {
+            tools?: Array<{ function: { name: string } }>
+            messages: Array<{ role: string; content?: string }>
+          }
+          if (callCount === 1) {
+            for (const t of parsed.tools ?? []) receivedToolNames.push(t.function.name)
+            res.writeHead(200, { 'content-type': 'text/event-stream' })
+            res.write(
+              `data: ${JSON.stringify({
+                choices: [
+                  {
+                    delta: {
+                      tool_calls: [
+                        {
+                          index: 0,
+                          id: 'call_write_1',
+                          function: {
+                            name: 'write_file',
+                            arguments: JSON.stringify({
+                              path: 'christmas.html',
+                              content: '<!doctype html><h1>Merry Christmas</h1>',
+                            }),
+                          },
+                        },
+                      ],
+                    },
+                    finish_reason: 'tool_calls',
+                  },
+                ],
+                usage: { prompt_tokens: 30, completion_tokens: 15 },
+              })}\n\n`,
+            )
+            res.write('data: [DONE]\n\n')
+            res.end()
+            return
+          }
+
+          const toolMsg = parsed.messages.find((m) => m.role === 'tool')
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: { content: `Created christmas.html (${toolMsg?.content ?? 'ok'})` },
+                  finish_reason: 'stop',
+                },
+              ],
+              usage: { prompt_tokens: 40, completion_tokens: 12 },
+            })}\n\n`,
+          )
+          res.write('data: [DONE]\n\n')
+          res.end()
+        })
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise<void>((resolve) => mockToolLlm.listen(0, '127.0.0.1', () => resolve()))
+    const port = (mockToolLlm.address() as { port: number }).port
+
+    const repo = await initTempGitRepo()
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-llmtool-home-'))
+    const daemon = new KreeyaDaemon({ kreeyaHome: home, repoRoot: repo })
+    daemon.llm.registerModel({
+      id: 'openrouter/tool-model',
+      provider: 'openrouter',
+      api: 'openai-completions',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      authRef: 'openrouter',
+      contextWindow: 128_000,
+      maxOutputTokens: 4096,
+      supportsThinking: false,
+      cacheStyle: 'auto-prefix',
+      pricingPerMTok: { input: 1, output: 2 },
+    })
+    await daemon.start()
+    cleanups.push(async () => {
+      await daemon.stop()
+      await new Promise<void>((resolve) => mockToolLlm.close(() => resolve()))
+      await fs.rm(repo, { recursive: true, force: true })
+      await fs.rm(home, { recursive: true, force: true })
+    })
+
+    const client = new KreeyaIpcClient(daemon.socketPath)
+    await client.setAuth('openrouter', 'sk-or-v1-testkey12345')
+    await client.configPatch('global', { preferences: { model: 'openrouter/tool-model' } }, repo)
+    const session = await client.createSession(repo, 'tool-1')
+
+    const res = await client.sendPrompt('tool-1', 'Create christmas.html')
+    expect(receivedToolNames).toContain('write_file')
+    expect(callCount).toBe(2)
+    expect(res.response).toContain('Created christmas.html')
+
+    const written = await fs.readFile(path.join(session.worktreePath, 'christmas.html'), 'utf8')
+    expect(written).toBe('<!doctype html><h1>Merry Christmas</h1>')
+  })
 })

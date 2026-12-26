@@ -534,6 +534,54 @@ export class KreeyaDaemon {
       }
     })
 
+    registry.register('export', async (args) => {
+      const state = session.getState()
+      const events = await session.store.readEvents()
+      const messages = events.filter(
+        (e): e is Extract<typeof e, { type: 'user_message' | 'assistant_message' }> =>
+          e.type === 'user_message' || e.type === 'assistant_message',
+      )
+
+      let targetPath: string
+      const rawArg = args.trim()
+      if (rawArg) {
+        const expanded = rawArg.startsWith('~/')
+          ? path.join(os.homedir(), rawArg.slice(2))
+          : rawArg === '~'
+            ? os.homedir()
+            : rawArg
+        targetPath = path.isAbsolute(expanded)
+          ? expanded
+          : path.resolve(session.workspace.paths.repoRoot, expanded)
+      } else {
+        targetPath = path.join(this.kreeyaHome, 'exports', `${state.sessionId}.md`)
+      }
+
+      const mdLines: string[] = [
+        `# Kreeya Session ${state.sessionId}`,
+        '',
+        `- **Repository:** \`${state.repoRoot}\``,
+        `- **Turns:** ${state.turnCount}`,
+        `- **Exported:** ${new Date().toISOString()}`,
+        '',
+        '---',
+        '',
+      ]
+      for (const msg of messages) {
+        mdLines.push(msg.type === 'user_message' ? '## User' : '## Assistant')
+        mdLines.push('')
+        mdLines.push(msg.text)
+        mdLines.push('')
+      }
+
+      await fs.mkdir(path.dirname(targetPath), { recursive: true })
+      await fs.writeFile(targetPath, mdLines.join('\n'), 'utf8')
+      return {
+        kind: 'control',
+        output: `Exported ${messages.length} messages to ${targetPath}`,
+      }
+    })
+
     registry.register('resume', async (args) => {
       if (!args) {
         return { kind: 'control', output: 'Usage: /resume <session-id>' }

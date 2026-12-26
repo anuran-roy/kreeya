@@ -166,6 +166,7 @@ export function createDiffRenderable(
       diff: diffText,
       view: 'unified',
       width: '100%',
+      flexShrink: 0,
       fg: palette.contextFg,
       syntaxStyle,
       showLineNumbers: true,
@@ -183,6 +184,7 @@ export function createDiffRenderable(
   return new TextRenderable(renderer, {
     id,
     width: '100%',
+    flexShrink: 0,
     content: buildColoredDiffStyledText(diffText, theme),
   })
 }
@@ -213,6 +215,7 @@ export function createStreamingMarkdownRenderable(opts: {
   return new MarkdownRenderable(opts.renderer, {
     id: opts.id,
     width: '100%',
+    flexShrink: 0,
     content: opts.content,
     syntaxStyle: opts.syntaxStyle,
     fg: opts.theme.colors.assistantText,

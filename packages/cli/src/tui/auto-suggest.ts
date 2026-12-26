@@ -31,6 +31,7 @@ const SLASH_COMMANDS: Array<{ cmd: string; description: string }> = [
   { cmd: '/sessions', description: 'Open dialog of recent sessions in ~/.kreeya' },
   { cmd: '/new', description: 'Start a new session in the current repository' },
   { cmd: '/resume', description: 'Resume a saved session (/resume <session-id>)' },
+  { cmd: '/export', description: 'Export session transcript to Markdown (/export [path])' },
   { cmd: '/diff', description: 'Show uncommitted worktree diff' },
   { cmd: '/undo', description: 'Restore previous turn checkpoint' },
   { cmd: '/compact', description: 'Summarize session conversation context' },

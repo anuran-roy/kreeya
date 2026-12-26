@@ -11,9 +11,11 @@ import {
   SessionInstructionsService,
 } from '@kreeya/instructions'
 import {
+  CanonicalContentBlock,
   CanonicalMessage,
   estimateUsageCostUsd,
   LlmProviderError,
+  LlmRequest,
   ModelSpec,
   SUPPORTED_PROVIDERS,
 } from '@kreeya/llm'
@@ -78,6 +80,181 @@ function resolveOrSynthesizeModelSpec(sessionCtx: Context, modelId: string): Mod
   }
 }
 
+function buildLlmToolsForSession(tools: SessionToolsService): LlmRequest['tools'] {
+  const available = new Set(tools.availableToolNames)
+  const defs: LlmRequest['tools'] = [
+    {
+      name: 'read_file',
+      description: 'Read a UTF-8 text file inside the session worktree.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Path relative to the worktree root.' },
+        },
+        required: ['path'],
+      },
+    },
+    {
+      name: 'glob_files',
+      description: 'List files matching a glob pattern in the session worktree.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          pattern: { type: 'string', description: 'Glob pattern, e.g. "**/*.ts" or "*.html".' },
+        },
+        required: ['pattern'],
+      },
+    },
+    {
+      name: 'grep_files',
+      description: 'Search file contents with a regex pattern inside the session worktree.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          pattern: { type: 'string', description: 'Regular expression pattern.' },
+          subPath: { type: 'string', description: 'Optional subdirectory relative to worktree.' },
+        },
+        required: ['pattern'],
+      },
+    },
+    {
+      name: 'git_status',
+      description: 'Run git status --short in the session worktree.',
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: 'git_diff',
+      description: 'Run git diff in the session worktree.',
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: 'run_shell',
+      description: 'Execute a shell command inside the nono sandbox in the session worktree.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          command: { type: 'string', description: 'Shell command to run.' },
+          intentSummary: { type: 'string', description: 'Brief explanation of why the command is needed.' },
+        },
+        required: ['command'],
+      },
+    },
+  ]
+
+  if (available.has('writeFile')) {
+    defs.push({
+      name: 'write_file',
+      description:
+        'Create or overwrite a file inside the session worktree. Parent directories are created automatically.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Path relative to the worktree root.' },
+          content: { type: 'string', description: 'Full file content to write.' },
+        },
+        required: ['path', 'content'],
+      },
+    })
+  }
+
+  if (available.has('edit')) {
+    defs.push({
+      name: 'edit_file',
+      description: 'Replace an exact target string in an existing file inside the session worktree.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Path relative to the worktree root.' },
+          target: { type: 'string', description: 'Exact existing text to replace.' },
+          replacement: { type: 'string', description: 'Replacement text.' },
+        },
+        required: ['path', 'target', 'replacement'],
+      },
+    })
+  }
+
+  return defs
+}
+
+async function executeLlmToolCall(
+  tools: SessionToolsService,
+  name: string,
+  input: Record<string, unknown>,
+  signal: AbortSignal,
+  worktreePath: string,
+): Promise<{ output: string; isError: boolean }> {
+  try {
+    switch (name) {
+      case 'read_file': {
+        const p = String(input.path ?? '')
+        const content = await tools.read(p)
+        return { output: content.slice(0, 64_000), isError: false }
+      }
+      case 'write_file': {
+        const p = String(input.path ?? '')
+        const content = String(input.content ?? '')
+        await tools.writeFile(p, content)
+        const abs = path.isAbsolute(p) ? p : path.resolve(worktreePath, p)
+        return { output: `Wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${abs}`, isError: false }
+      }
+      case 'edit_file': {
+        const p = String(input.path ?? '')
+        await tools.edit(p, String(input.target ?? ''), String(input.replacement ?? ''))
+        return { output: `Updated ${p}`, isError: false }
+      }
+      case 'glob_files': {
+        const files = await tools.glob(String(input.pattern ?? '**/*'))
+        return { output: files.join('\n') || '(no matches)', isError: false }
+      }
+      case 'grep_files': {
+        const matches = await tools.grep(
+          String(input.pattern ?? ''),
+          input.subPath ? String(input.subPath) : '.',
+        )
+        const text = matches
+          .slice(0, 100)
+          .map((m) => `${m.file}:${m.line}: ${m.text}`)
+          .join('\n')
+        return { output: text || '(no matches)', isError: false }
+      }
+      case 'git_status': {
+        const st = await tools.gitStatus()
+        return { output: st || '(clean)', isError: false }
+      }
+      case 'git_diff': {
+        const diff = await tools.gitDiff()
+        return { output: diff || '(no changes)', isError: false }
+      }
+      case 'run_shell': {
+        const command = String(input.command ?? '')
+        const intentSummary = String(input.intentSummary ?? `LLM tool shell: ${command}`)
+        const res = await tools.shell({ command, intentSummary }, { signal })
+        if (res.decision.action !== 'allow') {
+          return {
+            output: `[policy:${res.decision.action}] ${res.decision.reason}`,
+            isError: true,
+          }
+        }
+        const combined = [
+          `[exit ${res.exec?.code ?? 'null'}${res.exec?.timedOut ? ' timedOut' : ''}]`,
+          res.exec?.stdout ?? '',
+          res.exec?.stderr ? `stderr:\n${res.exec.stderr}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+        return { output: combined.slice(0, 32_000), isError: (res.exec?.code ?? 0) !== 0 }
+      }
+      default:
+        return { output: `Unknown tool: ${name}`, isError: true }
+    }
+  } catch (err) {
+    return {
+      output: `${(err as Error).message} (worktree root: ${worktreePath})`,
+      isError: true,
+    }
+  }
+}
+
 export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> {
   const { prompt, tools, activeSkills, instructions, sessionCtx, config } = turnCtx
   const trimmed = prompt.trim()
@@ -113,8 +290,11 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     ].join('\n')
   }
 
+  const worktreePath = sessionCtx.workspace?.paths.worktreePath ?? process.cwd()
   const systemParts = [
     'You are kreeya, a local-first coding assistant running inside a confined harness.',
+    `Session worktree root: ${worktreePath}`,
+    'When the user asks you to create, edit, or inspect files, you MUST call the provided tools (write_file, edit_file, read_file, glob_files, grep_files, run_shell) rather than claiming you created a file without calling a tool. Note that write_file and edit_file are strictly confined to the session worktree root; if a requested path is outside the worktree (such as ~/Desktop), report that clearly or write inside the worktree and state the exact file path.',
     ...instructions.map((entry) => formatInstructionBlock(entry)),
   ]
   if (activeSkills.length > 0) {
@@ -123,40 +303,96 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
   const tailContext =
     turnCtx.tailNotices.length > 0 ? turnCtx.tailNotices.join('\n') : undefined
 
+  const llmTools = buildLlmToolsForSession(tools)
+  const messages: CanonicalMessage[] = [...turnCtx.history, { role: 'user', content: trimmed }]
+  const MAX_TOOL_ROUNDS = 12
+
   try {
-    let reply = ''
-    for await (const ev of sessionCtx.llm.stream({
-      model: spec,
-      systemPrefix: systemParts.join('\n\n'),
-      tailContext,
-      messages: [...turnCtx.history, { role: 'user', content: trimmed }],
-      tools: [],
-      temperature: config.preferences.temperature,
-      thinkingLevel: config.preferences.thinkingLevel,
-      signal: turnCtx.signal,
-    })) {
-      if (ev.type === 'text_delta') {
-        reply += ev.text
-        turnCtx.onStreamDelta?.('text', ev.text)
-      } else if (ev.type === 'thinking_delta') {
-        turnCtx.onStreamDelta?.('thinking', ev.text)
-      } else if (ev.type === 'done') {
-        const costUsd = estimateUsageCostUsd(spec, ev.usage)
-        sessionCtx.usageLedger?.record(turnCtx.rootSessionId, {
-          ...ev.usage,
-          costUsd,
-        })
-        await sessionCtx.sessionStore?.appendEvent({
-          type: 'usage_recorded',
-          turn: turnCtx.turn,
-          model: spec.id,
-          ...ev.usage,
-          costUsd,
-          ts: new Date().toISOString(),
+    let fullReply = ''
+    for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+      let roundText = ''
+      const roundToolCalls: Array<{ id: string; name: string; input: Record<string, unknown> }> = []
+
+      for await (const ev of sessionCtx.llm.stream({
+        model: spec,
+        systemPrefix: systemParts.join('\n\n'),
+        tailContext,
+        messages,
+        tools: llmTools,
+        temperature: config.preferences.temperature,
+        thinkingLevel: config.preferences.thinkingLevel,
+        signal: turnCtx.signal,
+      })) {
+        if (ev.type === 'text_delta') {
+          roundText += ev.text
+          fullReply += ev.text
+          turnCtx.onStreamDelta?.('text', ev.text)
+        } else if (ev.type === 'thinking_delta') {
+          turnCtx.onStreamDelta?.('thinking', ev.text)
+        } else if (ev.type === 'tool_call_complete') {
+          roundToolCalls.push({ id: ev.id, name: ev.name, input: ev.input })
+        } else if (ev.type === 'done') {
+          const costUsd = estimateUsageCostUsd(spec, ev.usage)
+          sessionCtx.usageLedger?.record(turnCtx.rootSessionId, {
+            ...ev.usage,
+            costUsd,
+          })
+          await sessionCtx.sessionStore?.appendEvent({
+            type: 'usage_recorded',
+            turn: turnCtx.turn,
+            model: spec.id,
+            ...ev.usage,
+            costUsd,
+            ts: new Date().toISOString(),
+          })
+        }
+      }
+
+      if (roundToolCalls.length === 0) {
+        break
+      }
+
+      const assistantBlocks: CanonicalContentBlock[] = []
+      if (roundText) assistantBlocks.push({ type: 'text', text: roundText })
+      for (const tc of roundToolCalls) {
+        assistantBlocks.push({ type: 'tool_call', id: tc.id, name: tc.name, input: tc.input })
+      }
+      messages.push({
+        role: 'assistant',
+        content: assistantBlocks,
+        provider: spec.provider,
+        model: spec.id,
+      })
+
+      for (const tc of roundToolCalls) {
+        const targetPreview =
+          typeof tc.input.path === 'string'
+            ? tc.input.path
+            : typeof tc.input.command === 'string'
+              ? tc.input.command
+              : ''
+        const result = await executeLlmToolCall(
+          tools,
+          tc.name,
+          tc.input,
+          turnCtx.signal,
+          worktreePath,
+        )
+        const notice = `\n> tool \`${tc.name}\`${targetPreview ? ` (${targetPreview})` : ''}: ${result.isError ? `error — ${result.output}` : 'ok'}\n\n`
+        fullReply += notice
+        turnCtx.onStreamDelta?.('text', notice)
+
+        messages.push({
+          role: 'tool_result',
+          toolCallId: tc.id,
+          name: tc.name,
+          output: result.output,
+          isError: result.isError,
         })
       }
     }
-    return reply || '(empty response from model)'
+
+    return fullReply || '(empty response from model)'
   } catch (err) {
     if (err instanceof LlmProviderError && err.kind === 'auth_error') {
       return `Authentication required for ${spec.provider}: ${err.message}\nPress Ctrl+M (/models) or run /login ${spec.provider} <api-key>.`
