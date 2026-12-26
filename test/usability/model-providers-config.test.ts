@@ -3,7 +3,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { AutoSuggestEngine, KreeyaIpcClient, SettingsModalController } from '@kreeya/cli'
+import { AutoSuggestEngine, KreeyaIpcClient, ModelPickerController } from '@kreeya/cli'
 import { KreeyaDaemon } from '@kreeya/daemon'
 import { fetchProviderModels, SUPPORTED_PROVIDERS } from '@kreeya/llm'
 import { runHardenedGit } from '@kreeya/workspace'
@@ -40,14 +40,17 @@ describe('Multi-provider model catalog, live loading, dropdowns, and nearest con
       'google-vertex',
     ])
 
-    const ctrl = new SettingsModalController('kreeya-dark', 'google-studio/gemini-2.5-pro')
-    expect(ctrl.selectedProvider).toBe('google-studio')
-    expect(ctrl.getSelectedModel()).toBe('google-studio/gemini-2.5-pro')
+    const ctrl = new ModelPickerController({
+      activeModel: 'google-studio/gemini-2.5-pro',
+      openedFromSettings: true,
+    })
+    expect(ctrl.getSelectedEntry()?.id).toBe('google-studio/gemini-2.5-pro')
 
-    expect(ctrl.cycleProvider(1)).toBe('google-vertex')
-    expect(ctrl.getSelectedModel()).toContain('google-vertex/')
-    const nextModel = ctrl.cycleModel(1)
-    expect(nextModel).toContain('google-vertex/')
+    ctrl.providerFilter = 'google-studio'
+    expect(ctrl.cycleProviderFilter(1)).toBe('google-vertex')
+    expect(ctrl.getSelectedEntry()?.id).toContain('google-vertex/')
+    ctrl.moveSelection(1)
+    expect(ctrl.getSelectedEntry()?.id).toContain('google-vertex/')
 
     const suggest = new AutoSuggestEngine()
     const matches = suggest.update('/model vertex', { pendingSkills: [], history: [] })

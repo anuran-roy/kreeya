@@ -670,9 +670,6 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       activeModel,
       openedFromSettings: fromSettings,
     })
-    if (settingsCtrl) {
-      modelPickerCtrl.configScope = settingsCtrl.modelConfigScope
-    }
     modelSearchInput.value = ''
     suggestBox.visible = false
     modelPickerBox.visible = true
@@ -770,7 +767,6 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     )
     activeModel = modelId
     if (settingsCtrl) {
-      settingsCtrl.modelConfigScope = scope
       modalStatusMsg = `Saved "${modelId}" to ${res.writtenPath ?? `${scope} config.json`}`
     } else {
       appendTranscript(
@@ -821,7 +817,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   }
 
   const openSettingsModal = () => {
-    settingsCtrl = new SettingsModalController(activeUiPrefs.theme, activeModel)
+    settingsCtrl = new SettingsModalController(activeUiPrefs.theme)
     modalStatusMsg = ''
     suggestBox.visible = false
     settingsModalBox.visible = true
@@ -1298,27 +1294,6 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           return
         }
 
-        if (selectedRow.id === 'provider' && (key.name === 'left' || key.name === 'right')) {
-          const p = settingsCtrl.cycleProvider(key.name === 'right' ? 1 : -1)
-          modalStatusMsg = `Provider: ${p} (${settingsCtrl.getModelsForSelectedProvider().length} models)`
-          refreshChrome()
-          return
-        }
-
-        if (selectedRow.id === 'modelPicker' && (key.name === 'left' || key.name === 'right')) {
-          const m = settingsCtrl.cycleModel(key.name === 'right' ? 1 : -1)
-          modalStatusMsg = `Selected "${m}" — press Enter to write to ${settingsCtrl.modelConfigScope} config.json`
-          refreshChrome()
-          return
-        }
-
-        if (selectedRow.id === 'modelConfigScope' && (key.name === 'left' || key.name === 'right')) {
-          const sc = settingsCtrl.cycleModelConfigScope(key.name === 'right' ? 1 : -1)
-          modalStatusMsg = `Target config scope: ${sc}`
-          refreshChrome()
-          return
-        }
-
         if (key.name === 'return' || key.name === 'enter' || key.name === 'space') {
           if (selectedRow.id === 'openModelPicker') {
             openModelPickerModal(true)
@@ -1331,33 +1306,6 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
             )
             activeUiPrefs = { ...activeUiPrefs, theme: settingsCtrl.previewTheme }
             modalStatusMsg = `Saved theme "${settingsCtrl.previewTheme}"`
-          } else if (selectedRow.id === 'modelPicker') {
-            const picked = settingsCtrl.getSelectedModel()
-            const status = await opts.client.authStatus().catch(() => ({ configuredProviders }))
-            configuredProviders = status.configuredProviders
-            if (!configuredProviders.includes(settingsCtrl.selectedProvider)) {
-              openApiKeyModal({
-                provider: settingsCtrl.selectedProvider,
-                pendingModelId: picked,
-                configScope: settingsCtrl.modelConfigScope,
-              })
-              return
-            }
-            await persistSelectedModel(picked, settingsCtrl.modelConfigScope)
-          } else if (selectedRow.id === 'loadModels') {
-            modalStatusMsg = `Loading models for ${settingsCtrl.selectedProvider}...`
-            refreshChrome()
-            const res = await opts.client.listModels(settingsCtrl.selectedProvider, true)
-            const cat = res.catalogs[0]
-            if (cat && cat.models.length > 0) {
-              settingsCtrl.setProviderModels(
-                settingsCtrl.selectedProvider,
-                cat.models.map((m) => m.id),
-              )
-              modalStatusMsg = cat.error
-                ? cat.error
-                : `Loaded ${cat.models.length} ${cat.source} models for ${settingsCtrl.selectedProvider}`
-            }
           } else if (selectedRow.id === 'showTokenCounter') {
             const next = !activeUiPrefs.showTokenCounter
             await opts.client.configPatch(
