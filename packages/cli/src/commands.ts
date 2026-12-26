@@ -5,7 +5,7 @@ export interface CommandExecutionResult {
   output: string
   shouldExit?: boolean
   shouldRedraw?: boolean
-  openModal?: 'settings'
+  openModal?: 'settings' | 'models'
   state?: SessionState
   pendingSkills?: PendingSkillSummary[]
   activeSkills?: ApprovedSkillPin[]
@@ -46,6 +46,10 @@ export async function dispatchCliInput(
 
   if (input === '/redraw') {
     return { output: '', shouldRedraw: true }
+  }
+
+  if (input === '/models' || input === '/model') {
+    return { output: '', openModal: 'models' }
   }
 
   if (input === '/help') {
