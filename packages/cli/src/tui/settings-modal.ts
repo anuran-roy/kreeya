@@ -1,20 +1,22 @@
 import { classifyConfigDiff, mergeMonotonic } from '@kreeya/config'
-import { KreeyaConfig, KreeyaConfigSchema } from '@kreeya/protocol'
+import {
+  ApprovedSkillPin,
+  KreeyaConfig,
+  KreeyaConfigSchema,
+  PendingSkillSummary,
+  SessionState,
+  UiPreferences,
+} from '@kreeya/protocol'
 import { BUILTIN_THEMES } from './theme.js'
 
-export type SettingsTab =
-  | 'appearance'
-  | 'models'
-  | 'security'
-  | 'skills'
-  | 'providers'
+export type SettingsTab = 'appearance' | 'models' | 'security' | 'skills' | 'session'
 
 export const SETTINGS_TABS: Array<{ id: SettingsTab; label: string }> = [
-  { id: 'appearance', label: '1. Appearance & TUI' },
-  { id: 'models', label: '2. Models & Inference' },
-  { id: 'security', label: '3. Security & Sandbox' },
-  { id: 'skills', label: '4. Skills & Instructions' },
-  { id: 'providers', label: '5. Providers & MCP' },
+  { id: 'appearance', label: '1:Appearance' },
+  { id: 'models', label: '2:Models' },
+  { id: 'security', label: '3:Security' },
+  { id: 'skills', label: '4:Skills' },
+  { id: 'session', label: '5:Session' },
 ]
 
 export interface PatchPreview {
@@ -24,6 +26,13 @@ export interface PatchPreview {
   warningMessage?: string
 }
 
+export interface SettingsRow {
+  id: string
+  label: string
+  value: string
+  hint?: string
+}
+
 function deepMergePlain(
   base: Record<string, unknown>,
   patch: Record<string, unknown>,
@@ -31,7 +40,14 @@ function deepMergePlain(
   const out: Record<string, unknown> = { ...base }
   for (const [k, v] of Object.entries(patch)) {
     const prev = out[k]
-    if (v && typeof v === 'object' && !Array.isArray(v) && prev && typeof prev === 'object' && !Array.isArray(prev)) {
+    if (
+      v &&
+      typeof v === 'object' &&
+      !Array.isArray(v) &&
+      prev &&
+      typeof prev === 'object' &&
+      !Array.isArray(prev)
+    ) {
       out[k] = deepMergePlain(prev as Record<string, unknown>, v as Record<string, unknown>)
     } else {
       out[k] = v
@@ -73,9 +89,22 @@ export function previewSettingsPatch(
   }
 }
 
+export interface SettingsModalViewData {
+  session: SessionState
+  ui: UiPreferences
+  model: string
+  thinkingLevel: 'off' | 'low' | 'medium' | 'high'
+  classifierMode: 'off' | 'shadow' | 'enforce'
+  netBlocked: boolean
+  activeSkills: ApprovedSkillPin[]
+  pendingSkills: PendingSkillSummary[]
+  statusMessage?: string
+}
+
 export class SettingsModalController {
   activeTab: SettingsTab = 'appearance'
   scope: 'global' | 'repo' = 'global'
+  selectedIndex = 0
   readonly availableThemes = Object.keys(BUILTIN_THEMES)
   previewTheme: string
   readonly originalTheme: string
@@ -87,6 +116,18 @@ export class SettingsModalController {
 
   selectTab(tab: SettingsTab) {
     this.activeTab = tab
+    this.selectedIndex = 0
+  }
+
+  nextTab(delta: 1 | -1 = 1) {
+    const idx = SETTINGS_TABS.findIndex((t) => t.id === this.activeTab)
+    const next = (idx + delta + SETTINGS_TABS.length) % SETTINGS_TABS.length
+    this.selectTab(SETTINGS_TABS[next].id)
+  }
+
+  moveSelection(delta: 1 | -1, rowCount: number) {
+    if (rowCount <= 0) return
+    this.selectedIndex = (this.selectedIndex + delta + rowCount) % rowCount
   }
 
   cycleThemePreview(direction: 1 | -1): string {
@@ -110,5 +151,123 @@ export class SettingsModalController {
       return '[locked by global]'
     }
     return ''
+  }
+
+  getRows(data: SettingsModalViewData): SettingsRow[] {
+    switch (this.activeTab) {
+      case 'appearance':
+        return [
+          {
+            id: 'theme',
+            label: 'Theme',
+            value: this.previewTheme,
+            hint: '←/→ preview · Enter save',
+          },
+          {
+            id: 'showTokenCounter',
+            label: 'Token Counter (below prompt)',
+            value: data.ui.showTokenCounter ? 'ON' : 'OFF',
+            hint: 'Space/Enter toggle',
+          },
+          {
+            id: 'compactMode',
+            label: 'Compact Mode',
+            value: data.ui.compactMode ? 'ON' : 'OFF',
+            hint: 'Space/Enter toggle',
+          },
+          {
+            id: 'showThinking',
+            label: 'Show Thinking Blocks',
+            value: data.ui.showThinking ? 'ON' : 'OFF',
+            hint: 'Space/Enter toggle',
+          },
+        ]
+      case 'models':
+        return [
+          { id: 'model', label: 'Active Model', value: data.model, hint: 'use /model <id>' },
+          {
+            id: 'thinkingLevel',
+            label: 'Thinking Level',
+            value: data.thinkingLevel,
+            hint: '←/→ or Enter cycle',
+          },
+        ]
+      case 'security':
+        return [
+          {
+            id: 'classifierMode',
+            label: 'Safety Classifier Mode',
+            value: data.classifierMode,
+            hint: '←/→ or Enter cycle (off/shadow/enforce)',
+          },
+          {
+            id: 'sandbox',
+            label: 'Sandbox Confinement',
+            value: data.netBlocked ? 'nono (--block-net)' : 'nono (allowDomains)',
+          },
+          {
+            id: 'breaker',
+            label: 'Circuit Breaker',
+            value: `consecutive=${data.session.breaker.consecutiveBlocks} / session=${data.session.breaker.sessionBlocks}`,
+          },
+        ]
+      case 'skills': {
+        const rows: SettingsRow[] = []
+        for (const p of data.pendingSkills) {
+          rows.push({
+            id: `approve:${p.id}`,
+            label: `[pending] ${p.id}`,
+            value: `${p.source} (${p.sha256.slice(0, 8)})`,
+            hint: 'Enter to approve',
+          })
+        }
+        for (const a of data.activeSkills) {
+          rows.push({
+            id: `active:${a.id}`,
+            label: `[active]  ${a.id}`,
+            value: `${a.source} (${a.sha256.slice(0, 8)})`,
+          })
+        }
+        if (rows.length === 0) {
+          rows.push({ id: 'none', label: 'No skills discovered', value: 'run /skills refresh' })
+        }
+        return rows
+      }
+      case 'session':
+        return [
+          { id: 'sessionId', label: 'Session ID', value: data.session.sessionId },
+          { id: 'mode', label: 'Session Mode', value: `${data.session.mode} (depth=${data.session.depth})` },
+          { id: 'worktree', label: 'Worktree', value: data.session.worktreePath },
+          { id: 'gen', label: 'Config Generation', value: String(data.session.configGeneration) },
+          { id: 'keys', label: 'Keybindings', value: 'Ctrl+, settings · Ctrl+L redraw · Tab suggest' },
+        ]
+    }
+  }
+
+  renderContent(data: SettingsModalViewData): string {
+    const tabBar = SETTINGS_TABS.map((t) =>
+      t.id === this.activeTab ? `[${t.label}]` : ` ${t.label} `,
+    ).join('  ')
+
+    const rows = this.getRows(data)
+    if (this.selectedIndex >= rows.length) this.selectedIndex = 0
+
+    const rowLines = rows.map((row, idx) => {
+      const marker = idx === this.selectedIndex ? '▸' : ' '
+      const hint = row.hint ? `  (${row.hint})` : ''
+      return `${marker} ${row.label.padEnd(28)} ${row.value}${hint}`
+    })
+
+    const lines = [
+      tabBar,
+      '─'.repeat(68),
+      '',
+      ...rowLines,
+      '',
+      data.statusMessage ? `Status: ${data.statusMessage}` : '',
+      'Keys: 1-5 / Tab switch tab · ↑/↓ select · ←/→ or Enter change · Esc close',
+    ].filter((l, i, arr) => !(l === '' && arr[i - 1] === ''))
+
+    return lines.join('\n')
   }
 }

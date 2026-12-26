@@ -34,6 +34,7 @@ const PartialUiOverlaySchema = z
     themeOverrides: ThemeTokenOverridesSchema.optional(),
     compactMode: z.boolean().optional(),
     showThinking: z.boolean().optional(),
+    showTokenCounter: z.boolean().optional(),
     historyScope: z.enum(['session', 'repo', 'global']).optional(),
   })
   .optional()

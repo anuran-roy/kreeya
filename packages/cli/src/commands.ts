@@ -4,6 +4,7 @@ import { KreeyaIpcClient } from './ipc-client.js'
 export interface CommandExecutionResult {
   output: string
   shouldExit?: boolean
+  shouldRedraw?: boolean
   openModal?: 'settings'
   state?: SessionState
   pendingSkills?: PendingSkillSummary[]
@@ -14,11 +15,16 @@ export const HELP_TEXT = [
   'kreeya commands:',
   '  <prompt>                     Send a turn to the active session',
   '  !<command>                   Run a shell command through ExecPolicy + nono sandbox',
+  '  /settings                    Open interactive settings dialog (Ctrl+,)',
+  '  /theme [name|list]           Switch TUI theme live',
+  '  /tokens [on|off|toggle]      Toggle below-prompt token counter',
+  '  /model [provider/id]         View or switch active model',
   '  /status                      Show session, config generation, and breaker status',
   '  /skills [refresh]            List active and pending skills (turn-boundary scan)',
   '  /approve <skill-id>          Approve a pending skill with SHA-256 pin verification',
   '  /cycle <verify> -- <task>    Run the opt-in coder/reviewer workflow cycle',
   '  /reload                      Reload ~/.kreeya/config.json via ControlBus',
+  '  /redraw                      Clear and redraw the entire terminal window (Ctrl+L)',
   '  /help                        Show this help message',
   '  /quit                        Exit kreeya TUI',
 ].join('\n')
@@ -36,6 +42,10 @@ export async function dispatchCliInput(
 
   if (input === '/quit' || input === '/exit') {
     return { output: 'Goodbye.', shouldExit: true }
+  }
+
+  if (input === '/redraw') {
+    return { output: '', shouldRedraw: true }
   }
 
   if (input === '/help') {

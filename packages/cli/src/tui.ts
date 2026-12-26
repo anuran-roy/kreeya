@@ -6,11 +6,27 @@ import {
   ScrollBoxRenderable,
   TextRenderable,
 } from '@opentui/core'
-import { ApprovedSkillPin, DaemonPushEvent, PendingSkillSummary, SessionState, UiPreferencesSchema } from '@kreeya/protocol'
-import { dispatchCliInput, HELP_TEXT } from './commands.js'
+import {
+  ApprovedSkillPin,
+  DaemonPushEvent,
+  PendingSkillSummary,
+  SessionState,
+  UiPreferencesSchema,
+} from '@kreeya/protocol'
+import { dispatchCliInput } from './commands.js'
 import { KreeyaIpcClient } from './ipc-client.js'
-import { PromptHistoryNavigator } from './tui/history-navigator.js'
+import { AutoSuggestEngine } from './tui/auto-suggest.js'
+import { HistoryEntry, PromptHistoryNavigator } from './tui/history-navigator.js'
+import { SettingsModalController, SettingsModalViewData } from './tui/settings-modal.js'
 import { KreeyaTheme, resolveEffectiveTheme } from './tui/theme.js'
+
+export interface TokenUsageSummary {
+  inputTokens: number
+  outputTokens: number
+  cachedTokens: number
+  reasoningTokens: number
+  costUsd: number
+}
 
 export interface TuiAppState {
   session: SessionState
@@ -19,16 +35,44 @@ export interface TuiAppState {
   transcript: Array<{ role: 'system' | 'user' | 'assistant' | 'error'; text: string }>
 }
 
-export function formatHeaderSummary(state: SessionState, activeCount: number, pendingCount: number): string {
-  return [
-    `kreeya`,
+export function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}m`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
+  return String(n)
+}
+
+export function formatHeaderSummary(
+  state: SessionState,
+  activeCount: number,
+  pendingCount: number,
+  opts?: { netBlocked?: boolean; classifierMode?: string },
+): string {
+  const parts = [
+    'kreeya',
     `session:${state.sessionId}`,
-    `gen:${state.configGeneration}`,
-    `turns:${state.turnCount}`,
-    `breaker:${state.breaker.consecutiveBlocks}/${state.breaker.sessionBlocks}`,
-    `skills:${activeCount} active / ${pendingCount} pending`,
-    `status:${state.status}`,
-  ].join('  |  ')
+    opts?.netBlocked === false ? 'nono:allow-domains' : 'nono:block-net',
+    `cls:${opts?.classifierMode ?? 'enforce'}`,
+  ]
+  if (pendingCount > 0) {
+    parts.push(`${pendingCount} skill${pendingCount === 1 ? '' : 's'} pending`)
+  } else if (activeCount > 0) {
+    parts.push(`${activeCount} skill${activeCount === 1 ? '' : 's'}`)
+  }
+  return parts.join('  ·  ')
+}
+
+export function formatFooterBar(params: {
+  model: string
+  showTokenCounter: boolean
+  usage: TokenUsageSummary
+}): string {
+  const left: string[] = [`model: ${params.model}`]
+  if (params.showTokenCounter) {
+    const inStr = formatCompactTokens(params.usage.inputTokens)
+    const outStr = formatCompactTokens(params.usage.outputTokens)
+    left.push(`tokens: ${inStr} in / ${outStr} out ($${params.usage.costUsd.toFixed(2)})`)
+  }
+  return `${left.join('  ·  ')}  │  Tab suggest · Ctrl+, settings · Ctrl+L redraw`
 }
 
 export function formatSidebarContent(app: TuiAppState): string {
@@ -41,28 +85,7 @@ export function formatSidebarContent(app: TuiAppState): string {
     'CIRCUIT BREAKER',
     `  consec:  ${app.session.breaker.consecutiveBlocks}`,
     `  session: ${app.session.breaker.sessionBlocks}`,
-    '',
-    'ACTIVE SKILLS',
   ]
-  if (app.activeSkills.length === 0) {
-    lines.push('  (none)')
-  } else {
-    for (const s of app.activeSkills) {
-      lines.push(`  * ${s.id} [${s.sha256.slice(0, 8)}]`)
-    }
-  }
-
-  lines.push('', 'PENDING APPROVAL')
-  if (app.pendingSkills.length === 0) {
-    lines.push('  (none)')
-  } else {
-    for (const s of app.pendingSkills) {
-      lines.push(`  ? ${s.id} (${s.source})`)
-      lines.push(`    /approve ${s.id}`)
-    }
-  }
-
-  lines.push('', 'SHORTCUTS', '  /status  /skills  /cycle', '  /reload  /help    /quit')
   return lines.join('\n')
 }
 
@@ -77,12 +100,25 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     active: opts.session.approvedSkills,
     pending: [] as PendingSkillSummary[],
   }))
-  const initialHistory = await opts.client
+  const initialHistory: HistoryEntry[] = await opts.client
     .listHistory({ sessionId: opts.session.sessionId, repoRoot: opts.session.repoRoot })
     .catch(() => [])
   const historyNav = new PromptHistoryNavigator(initialHistory)
+  const autoSuggest = new AutoSuggestEngine()
 
   let activeUiPrefs = UiPreferencesSchema.parse({})
+  let activeModel = 'default'
+  let activeThinking: 'off' | 'low' | 'medium' | 'high' = 'off'
+  let activeClassifierMode: 'off' | 'shadow' | 'enforce' = 'enforce'
+  let activeNetBlocked = true
+  let activeUsage: TokenUsageSummary = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedTokens: 0,
+    reasoningTokens: 0,
+    costUsd: 0,
+  }
+
   let activeTheme: KreeyaTheme = await resolveEffectiveTheme({
     ui: activeUiPrefs,
     cliThemeOverride: opts.cliThemeOverride,
@@ -95,7 +131,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     transcript: [
       {
         role: 'system',
-        text: `Connected to kreeyad (${opts.client.socketPath}).\nWorktree: ${opts.session.worktreePath}\n\n${HELP_TEXT}`,
+        text: `Connected to kreeyad · session ${opts.session.sessionId}. Type /help, /settings (Ctrl+,), or start typing.`,
       },
     ],
   }
@@ -104,6 +140,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     exitOnCtrlC: true,
   })
 
+  // Clean full-width vertical layout (no permanent right sidebar clutter)
   const rootContainer = new BoxRenderable(renderer, {
     id: 'kreeya-root',
     width: '100%',
@@ -112,14 +149,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     backgroundColor: activeTheme.colors.bg,
   })
 
-  // Header status bar
-  const headerBox = new BoxRenderable(renderer, {
-    id: 'kreeya-header',
-    height: 3,
+  // 1-line compact top status strip
+  const topBar = new BoxRenderable(renderer, {
+    id: 'kreeya-top-bar',
+    height: 1,
     width: '100%',
-    border: true,
-    borderStyle: 'rounded',
-    borderColor: activeTheme.colors.border,
     backgroundColor: activeTheme.colors.surface,
     paddingLeft: 1,
     paddingRight: 1,
@@ -130,50 +164,43 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       appState.session,
       appState.activeSkills.length,
       appState.pendingSkills.length,
+      { netBlocked: activeNetBlocked, classifierMode: activeClassifierMode },
     ),
     fg: activeTheme.colors.accent,
   })
-  headerBox.add(headerText)
+  topBar.add(headerText)
 
-  // Main body: transcript (left) + sidebar (right)
-  const mainRow = new BoxRenderable(renderer, {
-    id: 'kreeya-main-row',
-    flexDirection: 'row',
-    flexGrow: 1,
-    width: '100%',
-    gap: 1,
-  })
-
+  // Full-width scrollable transcript
   const transcriptBox = new ScrollBoxRenderable(renderer, {
     id: 'kreeya-transcript',
     flexGrow: 1,
-    border: true,
-    borderStyle: 'single',
-    borderColor: activeTheme.colors.border,
-    title: 'Transcript',
-    padding: 1,
+    width: '100%',
+    paddingLeft: 1,
+    paddingRight: 1,
+    paddingTop: 1,
   })
 
-  const sidebarBox = new BoxRenderable(renderer, {
-    id: 'kreeya-sidebar',
-    width: 34,
+  // Inline auto-suggest popup (hidden until suggestions are active)
+  const suggestBox = new BoxRenderable(renderer, {
+    id: 'kreeya-suggest-box',
+    width: '100%',
+    maxHeight: 8,
     border: true,
     borderStyle: 'single',
     borderColor: activeTheme.colors.border,
-    title: 'Harness State',
-    padding: 1,
+    backgroundColor: activeTheme.colors.surface,
+    paddingLeft: 1,
+    paddingRight: 1,
+    visible: false,
   })
-  const sidebarText = new TextRenderable(renderer, {
-    id: 'kreeya-sidebar-text',
-    content: formatSidebarContent(appState),
+  const suggestText = new TextRenderable(renderer, {
+    id: 'kreeya-suggest-text',
+    content: '',
     fg: activeTheme.colors.textMuted,
   })
-  sidebarBox.add(sidebarText)
+  suggestBox.add(suggestText)
 
-  mainRow.add(transcriptBox)
-  mainRow.add(sidebarBox)
-
-  // Prompt input bar
+  // Clean prompt box
   const inputBox = new BoxRenderable(renderer, {
     id: 'kreeya-input-box',
     height: 3,
@@ -181,34 +208,162 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     border: true,
     borderStyle: 'rounded',
     borderColor: activeTheme.colors.borderFocused,
-    title: 'Prompt (Enter to send · ↑/↓ history · /settings · /theme · Ctrl+C or /quit)',
     paddingLeft: 1,
     paddingRight: 1,
   })
+  const promptInput = new InputRenderable(renderer, {
+    id: 'kreeya-prompt-input',
+    width: '100%',
+    placeholder: 'Ask kreeya, run !cmd, or type / for commands...',
+  })
+  inputBox.add(promptInput)
+
+  // 1-line below-prompt bar: active model + toggleable token counter + compact hints
+  const footerBar = new BoxRenderable(renderer, {
+    id: 'kreeya-footer-bar',
+    height: 1,
+    width: '100%',
+    backgroundColor: activeTheme.colors.surface,
+    paddingLeft: 1,
+    paddingRight: 1,
+  })
+  const footerText = new TextRenderable(renderer, {
+    id: 'kreeya-footer-text',
+    content: formatFooterBar({
+      model: activeModel,
+      showTokenCounter: activeUiPrefs.showTokenCounter,
+      usage: activeUsage,
+    }),
+    fg: activeTheme.colors.textMuted,
+  })
+  footerBar.add(footerText)
+
+  // Centered interactive Settings Dialog overlay (hidden by default)
+  const settingsModalBox = new BoxRenderable(renderer, {
+    id: 'kreeya-settings-modal',
+    position: 'absolute',
+    zIndex: 100,
+    top: '8%',
+    left: '8%',
+    width: '84%',
+    height: '82%',
+    border: true,
+    borderStyle: 'double',
+    borderColor: activeTheme.colors.accent,
+    backgroundColor: activeTheme.colors.surface,
+    title: 'Kreeya Settings (Esc to close)',
+    padding: 1,
+    visible: false,
+  })
+  const settingsModalText = new TextRenderable(renderer, {
+    id: 'kreeya-settings-modal-text',
+    content: '',
+    fg: activeTheme.colors.text,
+  })
+  settingsModalBox.add(settingsModalText)
+
+  rootContainer.add(topBar)
+  rootContainer.add(transcriptBox)
+  rootContainer.add(suggestBox)
+  rootContainer.add(inputBox)
+  rootContainer.add(footerBar)
+  rootContainer.add(settingsModalBox)
+  renderer.root.add(rootContainer)
+
+  let settingsCtrl: SettingsModalController | null = null
+  let modalStatusMsg = ''
+
+  const getModalViewData = (): SettingsModalViewData => ({
+    session: appState.session,
+    ui: activeUiPrefs,
+    model: activeModel,
+    thinkingLevel: activeThinking,
+    classifierMode: activeClassifierMode,
+    netBlocked: activeNetBlocked,
+    activeSkills: appState.activeSkills,
+    pendingSkills: appState.pendingSkills,
+    statusMessage: modalStatusMsg || undefined,
+  })
+
+  const refreshChrome = () => {
+    headerText.content = formatHeaderSummary(
+      appState.session,
+      appState.activeSkills.length,
+      appState.pendingSkills.length,
+      { netBlocked: activeNetBlocked, classifierMode: activeClassifierMode },
+    )
+    footerText.content = formatFooterBar({
+      model: activeModel,
+      showTokenCounter: activeUiPrefs.showTokenCounter,
+      usage: activeUsage,
+    })
+    if (settingsCtrl && settingsModalBox.visible) {
+      settingsModalText.content = settingsCtrl.renderContent(getModalViewData())
+    }
+  }
+
+  const refreshSuggestions = () => {
+    autoSuggest.update(promptInput.value, {
+      pendingSkills: appState.pendingSkills,
+      history: initialHistory,
+    })
+    suggestBox.visible = autoSuggest.isOpen && !settingsModalBox.visible
+    suggestText.content = autoSuggest.formatPopup()
+  }
 
   const applyTheme = (theme: KreeyaTheme) => {
     activeTheme = theme
     rootContainer.backgroundColor = theme.colors.bg
-    headerBox.borderColor = theme.colors.border
-    headerBox.backgroundColor = theme.colors.surface
+    topBar.backgroundColor = theme.colors.surface
     headerText.fg = theme.colors.accent
-    transcriptBox.borderColor = theme.colors.border
-    sidebarBox.borderColor = theme.colors.border
-    sidebarText.fg = theme.colors.textMuted
+    suggestBox.borderColor = theme.colors.border
+    suggestBox.backgroundColor = theme.colors.surface
+    suggestText.fg = theme.colors.textMuted
     inputBox.borderColor = theme.colors.borderFocused
+    footerBar.backgroundColor = theme.colors.surface
+    footerText.fg = theme.colors.textMuted
+    settingsModalBox.borderColor = theme.colors.accent
+    settingsModalBox.backgroundColor = theme.colors.surface
+    settingsModalText.fg = theme.colors.text
   }
 
-  const promptInput = new InputRenderable(renderer, {
-    id: 'kreeya-prompt-input',
-    width: '100%',
-    placeholder: 'Ask kreeya, run !cmd, or type /help...',
-  })
-  inputBox.add(promptInput)
+  const openSettingsModal = () => {
+    settingsCtrl = new SettingsModalController(activeUiPrefs.theme)
+    modalStatusMsg = ''
+    suggestBox.visible = false
+    settingsModalBox.visible = true
+    promptInput.blur()
+    refreshChrome()
+    renderer.requestRender()
+  }
 
-  rootContainer.add(headerBox)
-  rootContainer.add(mainRow)
-  rootContainer.add(inputBox)
-  renderer.root.add(rootContainer)
+  const closeSettingsModal = async (revertTheme = true) => {
+    if (revertTheme && settingsCtrl) {
+      const reverted = settingsCtrl.revertThemePreview()
+      const theme = await resolveEffectiveTheme({
+        ui: { ...activeUiPrefs, theme: reverted },
+        cliThemeOverride: opts.cliThemeOverride,
+      })
+      applyTheme(theme)
+    }
+    settingsCtrl = null
+    settingsModalBox.visible = false
+    promptInput.focus()
+    refreshChrome()
+    renderer.requestRender()
+  }
+
+  const redrawTerminal = async () => {
+    renderer.clearSelection()
+    await renderer.suspend()
+    await renderer.resume()
+    const cols = process.stdout.columns ?? renderer.terminalWidth
+    const rows = process.stdout.rows ?? renderer.terminalHeight
+    renderer.resize(cols, rows)
+    applyTheme(activeTheme)
+    refreshChrome()
+    renderer.requestRender()
+  }
 
   let entrySeq = 0
   const appendTranscript = (role: 'system' | 'user' | 'assistant' | 'error', text: string) => {
@@ -233,13 +388,39 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     transcriptBox.add(item)
   }
 
-  const refreshChrome = () => {
-    headerText.content = formatHeaderSummary(
-      appState.session,
-      appState.activeSkills.length,
-      appState.pendingSkills.length,
-    )
-    sidebarText.content = formatSidebarContent(appState)
+  const applyUiStateSync = (ev: Extract<DaemonPushEvent, { event: 'ui_state_sync' }>) => {
+    const prefs = ev.preferences as Record<string, unknown>
+    if (typeof prefs.model === 'string') activeModel = prefs.model
+    if (
+      prefs.thinkingLevel === 'off' ||
+      prefs.thinkingLevel === 'low' ||
+      prefs.thinkingLevel === 'medium' ||
+      prefs.thinkingLevel === 'high'
+    ) {
+      activeThinking = prefs.thinkingLevel
+    }
+    if (prefs.ui && typeof prefs.ui === 'object') {
+      activeUiPrefs = UiPreferencesSchema.parse(prefs.ui)
+      void resolveEffectiveTheme({
+        ui: activeUiPrefs,
+        cliThemeOverride: opts.cliThemeOverride,
+      }).then((theme) => {
+        applyTheme(theme)
+        refreshChrome()
+      })
+    }
+    activeNetBlocked = ev.securitySummary.netBlocked
+    if (
+      ev.securitySummary.classifierMode === 'off' ||
+      ev.securitySummary.classifierMode === 'shadow' ||
+      ev.securitySummary.classifierMode === 'enforce'
+    ) {
+      activeClassifierMode = ev.securitySummary.classifierMode
+    }
+    if (ev.usage) {
+      activeUsage = ev.usage
+    }
+    refreshChrome()
   }
 
   const initialBanner = appState.transcript.splice(0)
@@ -249,12 +430,17 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   const attached = await opts.client
     .attach(opts.session.sessionId, (ev: DaemonPushEvent) => {
-      if (ev.event === 'ui_config_updated') {
+      if (ev.event === 'ui_state_sync') {
+        applyUiStateSync(ev)
+      } else if (ev.event === 'ui_config_updated') {
         activeUiPrefs = UiPreferencesSchema.parse(ev.ui)
         void resolveEffectiveTheme({
           ui: activeUiPrefs,
           cliThemeOverride: opts.cliThemeOverride,
-        }).then((theme) => applyTheme(theme))
+        }).then((theme) => {
+          applyTheme(theme)
+          refreshChrome()
+        })
       } else if (ev.event === 'approval_request') {
         appendTranscript(
           'system',
@@ -266,35 +452,217 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     })
     .catch(() => null)
 
+  if (attached?.initialSync.event === 'ui_state_sync') {
+    applyUiStateSync(attached.initialSync)
+  }
+
   let busy = false
   let resolveExit: (() => void) | null = null
   const exitPromise = new Promise<void>((resolve) => {
     resolveExit = resolve
   })
 
-  renderer.keyInput.on('keypress', (key: { name?: string }) => {
-    if (key.name === 'up') {
-      const prev = historyNav.previous(promptInput.value, 0)
-      if (prev !== null) promptInput.value = prev
-    } else if (key.name === 'down') {
-      const next = historyNav.next(promptInput.value, promptInput.value.length)
-      if (next !== null) promptInput.value = next
-    }
+  promptInput.on(InputRenderableEvents.INPUT, () => {
+    refreshSuggestions()
   })
+
+  renderer.keyInput.on(
+    'keypress',
+    async (key: { name?: string; ctrl?: boolean; sequence?: string }) => {
+      // Ctrl+L: full terminal redraw
+      if (key.ctrl && key.name === 'l') {
+        await redrawTerminal()
+        return
+      }
+      // Ctrl+,: toggle Settings Dialog
+      if (key.ctrl && (key.name === ',' || key.sequence === ',')) {
+        if (settingsModalBox.visible) {
+          await closeSettingsModal(true)
+        } else {
+          openSettingsModal()
+        }
+        return
+      }
+
+      // Settings Dialog keyboard navigation
+      if (settingsModalBox.visible && settingsCtrl) {
+        const rows = settingsCtrl.getRows(getModalViewData())
+        if (key.name === 'escape') {
+          await closeSettingsModal(true)
+          return
+        }
+        if (key.name === 'tab') {
+          settingsCtrl.nextTab(1)
+          refreshChrome()
+          return
+        }
+        if (key.sequence && ['1', '2', '3', '4', '5'].includes(key.sequence)) {
+          const tabs = ['appearance', 'models', 'security', 'skills', 'session'] as const
+          settingsCtrl.selectTab(tabs[Number(key.sequence) - 1])
+          refreshChrome()
+          return
+        }
+        if (key.name === 'up') {
+          settingsCtrl.moveSelection(-1, rows.length)
+          refreshChrome()
+          return
+        }
+        if (key.name === 'down') {
+          settingsCtrl.moveSelection(1, rows.length)
+          refreshChrome()
+          return
+        }
+        const selectedRow = rows[settingsCtrl.selectedIndex]
+        if (!selectedRow) return
+
+        if (selectedRow.id === 'theme' && (key.name === 'left' || key.name === 'right')) {
+          const nextTheme = settingsCtrl.cycleThemePreview(key.name === 'right' ? 1 : -1)
+          const theme = await resolveEffectiveTheme({
+            ui: { ...activeUiPrefs, theme: nextTheme },
+            cliThemeOverride: opts.cliThemeOverride,
+          })
+          applyTheme(theme)
+          modalStatusMsg = `Previewing "${nextTheme}" — press Enter to save`
+          refreshChrome()
+          return
+        }
+
+        if (key.name === 'return' || key.name === 'enter' || key.name === 'space') {
+          if (selectedRow.id === 'theme') {
+            await opts.client.configPatch(
+              'global',
+              { preferences: { ui: { theme: settingsCtrl.previewTheme } } },
+              appState.session.repoRoot,
+            )
+            activeUiPrefs = { ...activeUiPrefs, theme: settingsCtrl.previewTheme }
+            modalStatusMsg = `Saved theme "${settingsCtrl.previewTheme}"`
+          } else if (selectedRow.id === 'showTokenCounter') {
+            const next = !activeUiPrefs.showTokenCounter
+            await opts.client.configPatch(
+              'global',
+              { preferences: { ui: { showTokenCounter: next } } },
+              appState.session.repoRoot,
+            )
+            activeUiPrefs = { ...activeUiPrefs, showTokenCounter: next }
+            modalStatusMsg = `Token counter ${next ? 'ON' : 'OFF'}`
+          } else if (selectedRow.id === 'compactMode') {
+            const next = !activeUiPrefs.compactMode
+            await opts.client.configPatch(
+              'global',
+              { preferences: { ui: { compactMode: next } } },
+              appState.session.repoRoot,
+            )
+            activeUiPrefs = { ...activeUiPrefs, compactMode: next }
+            modalStatusMsg = `Compact mode ${next ? 'ON' : 'OFF'}`
+          } else if (selectedRow.id === 'showThinking') {
+            const next = !activeUiPrefs.showThinking
+            await opts.client.configPatch(
+              'global',
+              { preferences: { ui: { showThinking: next } } },
+              appState.session.repoRoot,
+            )
+            activeUiPrefs = { ...activeUiPrefs, showThinking: next }
+            modalStatusMsg = `Show thinking ${next ? 'ON' : 'OFF'}`
+          } else if (selectedRow.id === 'thinkingLevel') {
+            const levels = ['off', 'low', 'medium', 'high'] as const
+            const next = levels[(levels.indexOf(activeThinking) + 1) % levels.length]
+            await opts.client.configPatch(
+              'global',
+              { preferences: { thinkingLevel: next } },
+              appState.session.repoRoot,
+            )
+            activeThinking = next
+            modalStatusMsg = `Thinking level set to "${next}"`
+          } else if (selectedRow.id === 'classifierMode') {
+            const modes = ['off', 'shadow', 'enforce'] as const
+            const next = modes[(modes.indexOf(activeClassifierMode) + 1) % modes.length]
+            await opts.client.configPatch(
+              'global',
+              { rootServices: { classifierMode: next } },
+              appState.session.repoRoot,
+            )
+            activeClassifierMode = next
+            modalStatusMsg = `Classifier mode set to "${next}"`
+          } else if (selectedRow.id.startsWith('approve:')) {
+            const skillId = selectedRow.id.slice('approve:'.length)
+            const pending = appState.pendingSkills.find((s) => s.id === skillId)
+            if (pending) {
+              const pin = await opts.client.enableSkill(
+                appState.session.sessionId,
+                pending.id,
+                pending.sha256,
+              )
+              appState.activeSkills = [...appState.activeSkills, pin]
+              appState.pendingSkills = appState.pendingSkills.filter((s) => s.id !== skillId)
+              modalStatusMsg = `Approved skill "${skillId}"`
+            }
+          }
+          refreshChrome()
+        }
+        return
+      }
+
+      // Prompt auto-suggest & history navigation
+      if (autoSuggest.isOpen) {
+        if (key.name === 'tab') {
+          const accepted = autoSuggest.acceptSelected()
+          if (accepted !== null) {
+            promptInput.value = accepted
+            suggestBox.visible = false
+          }
+          return
+        }
+        if (key.name === 'up') {
+          autoSuggest.moveSelection(-1)
+          suggestText.content = autoSuggest.formatPopup()
+          return
+        }
+        if (key.name === 'down') {
+          autoSuggest.moveSelection(1)
+          suggestText.content = autoSuggest.formatPopup()
+          return
+        }
+        if (key.name === 'escape') {
+          autoSuggest.dismiss()
+          suggestBox.visible = false
+          return
+        }
+      }
+
+      if (key.name === 'up') {
+        const prev = historyNav.previous(promptInput.value, 0)
+        if (prev !== null) promptInput.value = prev
+      } else if (key.name === 'down') {
+        const next = historyNav.next(promptInput.value, promptInput.value.length)
+        if (next !== null) promptInput.value = next
+      }
+    },
+  )
 
   promptInput.on(InputRenderableEvents.ENTER, async (submitted: string) => {
     const text = (submitted ?? promptInput.value).trim()
     if (!text || busy) return
     promptInput.value = ''
-    if (!text.startsWith('/login ') && !/sk-[a-zA-Z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}/.test(text)) {
-      historyNav.push({
+    autoSuggest.reset()
+    suggestBox.visible = false
+
+    if (!text.startsWith('/login ') && !/sk-[a-zA-Z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}/.test(text)) {
+      const entry: HistoryEntry = {
         id: `local_${Date.now()}`,
         prompt: text,
         sessionId: appState.session.sessionId,
         repoRoot: appState.session.repoRoot,
         ts: new Date().toISOString(),
-      })
+      }
+      historyNav.push(entry)
+      initialHistory.push(entry)
     }
+
+    if (text === '/redraw') {
+      await redrawTerminal()
+      return
+    }
+
     appendTranscript('user', text)
     busy = true
     try {
@@ -307,7 +675,13 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       if (res.state) appState.session = res.state
       if (res.activeSkills) appState.activeSkills = res.activeSkills
       if (res.pendingSkills) appState.pendingSkills = res.pendingSkills
-      if (res.output) appendTranscript('assistant', res.output)
+      if (res.shouldRedraw) {
+        await redrawTerminal()
+      } else if (res.openModal === 'settings') {
+        openSettingsModal()
+      } else if (res.output) {
+        appendTranscript('assistant', res.output)
+      }
       refreshChrome()
       if (res.shouldExit) {
         attached?.detach()

@@ -125,6 +125,7 @@ export class KreeyaDaemon {
         timeoutMs: snap.config.security.timeoutMs,
       },
       pendingSkillsCount: session.skills.getPendingSkills().length,
+      usage: this.usageLedger.getTotals(state.rootSessionId),
       pendingApprovals: this.approvalBroker.listPending(session.sessionId),
     }
   }
@@ -458,6 +459,30 @@ export class KreeyaDaemon {
     registry.register('reload', async () => {
       const res = await this.reloadConfig(session.workspace.paths.repoRoot)
       return { kind: 'control', output: `Reloaded config (gen=${res.snapshot.generation}).` }
+    })
+
+    registry.register('tokens', async (args) => {
+      const current = this.config.getSnapshot().config.preferences.ui.showTokenCounter
+      let next: boolean
+      if (!args || args === 'toggle') {
+        next = !current
+      } else if (args === 'on') {
+        next = true
+      } else if (args === 'off') {
+        next = false
+      } else {
+        return { kind: 'control', output: 'Usage: /tokens [on|off|toggle]' }
+      }
+      const res = await this.config.applyConfigPatch(
+        'global',
+        { preferences: { ui: { showTokenCounter: next } } },
+        session.workspace.paths.repoRoot,
+      )
+      await this.handleConfigReload(res)
+      return {
+        kind: 'control',
+        output: `Token counter ${next ? 'enabled' : 'disabled'}.`,
+      }
     })
 
     registry.register('classifier', async (args) => {

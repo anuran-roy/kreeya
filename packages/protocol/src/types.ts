@@ -38,6 +38,7 @@ export const UiPreferencesSchema = z.object({
   themeOverrides: ThemeTokenOverridesSchema.default({}),
   compactMode: z.boolean().default(false),
   showThinking: z.boolean().default(true),
+  showTokenCounter: z.boolean().default(true),
   historyScope: z.enum(['session', 'repo', 'global']).default('repo'),
 })
 
