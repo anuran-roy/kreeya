@@ -506,4 +506,99 @@ describe('End-to-end LLM turn execution & live stream_delta + usage sync', () =>
     expect(seenUserMessage).toContain('<referenced_file path="index.ts">')
     expect(seenUserMessage).toContain('export const ok = true')
   })
+
+  it('streams Anthropic SSE tool_use blocks and merges parallel tool_results without stopping early', async () => {
+    let round = 0
+    let secondRoundMessages: Array<{ role: string; content: unknown }> = []
+    const mockAnthropic = http.createServer((req, res) => {
+      if (req.url === '/v1/messages') {
+        let body = ''
+        req.on('data', (c) => {
+          body += c.toString('utf8')
+        })
+        req.on('end', () => {
+          round += 1
+          const parsed = JSON.parse(body) as { messages: Array<{ role: string; content: unknown }> }
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          if (round === 1) {
+            res.write(
+              `data: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 20 } } })}\n\n`,
+            )
+            res.write(
+              `data: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name: 'write_file' } })}\n\n`,
+            )
+            res.write(
+              `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"path":"a.txt","content":"alpha"}' } })}\n\n`,
+            )
+            res.write(`data: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`)
+            res.write(
+              `data: ${JSON.stringify({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_2', name: 'write_file' } })}\n\n`,
+            )
+            res.write(
+              `data: ${JSON.stringify({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"path":"b.txt","content":"beta"}' } })}\n\n`,
+            )
+            res.write(`data: ${JSON.stringify({ type: 'content_block_stop', index: 1 })}\n\n`)
+            res.write(
+              `data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 15 } })}\n\n`,
+            )
+            res.end()
+            return
+          }
+          secondRoundMessages = parsed.messages
+          res.write(
+            `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Created both a.txt and b.txt.' } })}\n\n`,
+          )
+          res.write(
+            `data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 8 } })}\n\n`,
+          )
+          res.end()
+        })
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise<void>((resolve) => mockAnthropic.listen(0, '127.0.0.1', () => resolve()))
+    const port = (mockAnthropic.address() as { port: number }).port
+
+    const repo = await initTempGitRepo()
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-anth-tool-home-'))
+    const daemon = new KreeyaDaemon({ kreeyaHome: home, repoRoot: repo })
+    daemon.llm.registerModel({
+      id: 'anthropic/claude-test',
+      provider: 'anthropic',
+      api: 'anthropic-messages',
+      baseUrl: `http://127.0.0.1:${port}`,
+      authRef: 'anthropic',
+      contextWindow: 200_000,
+      maxOutputTokens: 8192,
+      supportsThinking: false,
+      cacheStyle: 'anthropic-breakpoints',
+      pricingPerMTok: { input: 3, output: 15 },
+    })
+    await daemon.start()
+    cleanups.push(async () => {
+      await daemon.stop()
+      await new Promise<void>((resolve) => mockAnthropic.close(() => resolve()))
+      await fs.rm(repo, { recursive: true, force: true })
+      await fs.rm(home, { recursive: true, force: true })
+    })
+
+    const client = new KreeyaIpcClient(daemon.socketPath)
+    await client.setAuth('anthropic', 'sk-ant-test-12345')
+    await client.configPatch('global', { preferences: { model: 'anthropic/claude-test' } }, repo)
+    const session = await client.createSession(repo, 'anth-1')
+
+    const res = await client.sendPrompt('anth-1', 'Create a.txt and b.txt')
+    expect(round).toBe(2)
+    expect(res.response).toContain('Created both a.txt and b.txt.')
+
+    // Verify both tool_result blocks were merged into a single user message (no consecutive user roles)
+    const lastMsg = secondRoundMessages[secondRoundMessages.length - 1]
+    expect(lastMsg.role).toBe('user')
+    expect(Array.isArray(lastMsg.content) && lastMsg.content.length).toBe(2)
+
+    expect(await fs.readFile(path.join(session.worktreePath, 'a.txt'), 'utf8')).toBe('alpha')
+    expect(await fs.readFile(path.join(session.worktreePath, 'b.txt'), 'utf8')).toBe('beta')
+  })
 })
