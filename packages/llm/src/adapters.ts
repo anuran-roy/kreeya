@@ -164,14 +164,42 @@ export function buildAnthropicPayload(req: LlmRequest, stream = true): Record<st
     }
   }
 
-  const systemBlocks: Array<Record<string, unknown>> = [{ type: 'text', text: req.systemPrefix }]
+  const useCacheBreakpoints = req.model.cacheStyle === 'anthropic-breakpoints'
+
+  const systemBlocks: Array<Record<string, unknown>> = [
+    {
+      type: 'text',
+      text: req.systemPrefix,
+      ...(useCacheBreakpoints && req.systemPrefix ? { cache_control: { type: 'ephemeral' } } : {}),
+    },
+  ]
   if (req.tailContext) {
     systemBlocks.push({ type: 'text', text: req.tailContext })
+  }
+
+  // Place a cache breakpoint on the penultimate message so multi-turn prefixes hit cache
+  if (useCacheBreakpoints && messages.length >= 2) {
+    const prevMsg = messages[messages.length - 2]
+    if (Array.isArray(prevMsg.content) && prevMsg.content.length > 0) {
+      const lastBlock = prevMsg.content[prevMsg.content.length - 1] as Record<string, unknown>
+      if (lastBlock && lastBlock.type !== 'thinking') {
+        lastBlock.cache_control = { type: 'ephemeral' }
+      }
+    }
   }
 
   const thinkingBudgets: Record<string, number> = { low: 2048, medium: 6144, high: 12288 }
   const enableThinking =
     req.model.supportsThinking && req.thinkingLevel && req.thinkingLevel !== 'off'
+
+  const toolDefs = req.tools.map((t, idx) => ({
+    name: t.name,
+    description: t.description,
+    input_schema: t.inputSchema,
+    ...(useCacheBreakpoints && idx === req.tools.length - 1
+      ? { cache_control: { type: 'ephemeral' } }
+      : {}),
+  }))
 
   return {
     model: req.model.id.startsWith('anthropic/')
@@ -185,15 +213,7 @@ export function buildAnthropicPayload(req: LlmRequest, stream = true): Record<st
     ...(enableThinking
       ? { thinking: { type: 'enabled', budget_tokens: thinkingBudgets[req.thinkingLevel!] ?? 4096 } }
       : {}),
-    ...(req.tools.length > 0
-      ? {
-          tools: req.tools.map((t) => ({
-            name: t.name,
-            description: t.description,
-            input_schema: t.inputSchema,
-          })),
-        }
-      : {}),
+    ...(toolDefs.length > 0 ? { tools: toolDefs } : {}),
   }
 }
 
@@ -875,7 +895,95 @@ export function buildBedrockConversePayload(req: LlmRequest): Record<string, unk
 }
 
 /**
- * Amazon Bedrock Converse API adapter using Bedrock API Key (Bearer token) auth
+ * Decodes AWS binary EventStream frames (`application/vnd.amazon.eventstream`)
+ * emitted by Amazon Bedrock `/converse-stream`.
+ */
+export async function* readAwsEventStream(
+  body: ReadableStream<Uint8Array>,
+): AsyncIterable<{ eventType: string; payload: Record<string, unknown> }> {
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let buf = new Uint8Array(0)
+
+  const append = (chunk: Uint8Array) => {
+    const merged = new Uint8Array(buf.length + chunk.length)
+    merged.set(buf, 0)
+    merged.set(chunk, buf.length)
+    buf = merged
+  }
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (value) append(value)
+
+      while (buf.length >= 16) {
+        const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+        const totalLength = view.getUint32(0, false)
+        const headersLength = view.getUint32(4, false)
+        if (totalLength < 16 || buf.length < totalLength) break
+
+        // Parse event headers to extract `:event-type`
+        let eventType = ''
+        let pos = 12
+        const headersEnd = 12 + headersLength
+        while (pos < headersEnd && pos < totalLength - 4) {
+          const nameLen = buf[pos]
+          pos += 1
+          const name = decoder.decode(buf.subarray(pos, pos + nameLen))
+          pos += nameLen
+          const valType = buf[pos]
+          pos += 1
+          if (valType === 7) {
+            // String header: uint16 length + UTF-8 bytes
+            const valLen = view.getUint16(pos, false)
+            pos += 2
+            const val = decoder.decode(buf.subarray(pos, pos + valLen))
+            pos += valLen
+            if (name === ':event-type') eventType = val
+          } else if (valType === 6) {
+            // Byte array: uint16 length + bytes
+            const valLen = view.getUint16(pos, false)
+            pos += 2 + valLen
+          } else if (valType === 0 || valType === 1) {
+            // bool true/false: 0 payload bytes
+          } else if (valType === 2) {
+            pos += 1
+          } else if (valType === 3) {
+            pos += 2
+          } else if (valType === 4) {
+            pos += 4
+          } else if (valType === 5 || valType === 8) {
+            pos += 8
+          } else if (valType === 9) {
+            pos += 16
+          } else {
+            break
+          }
+        }
+
+        const payloadBytes = buf.subarray(headersEnd, totalLength - 4)
+        buf = buf.subarray(totalLength)
+
+        if (payloadBytes.length > 0) {
+          try {
+            const payload = JSON.parse(decoder.decode(payloadBytes)) as Record<string, unknown>
+            yield { eventType, payload }
+          } catch {
+            // Skip non-JSON framing payloads
+          }
+        }
+      }
+
+      if (done) break
+    }
+  } finally {
+    reader.releaseLock()
+  }
+}
+
+/**
+ * Amazon Bedrock Converse Stream API adapter using Bedrock API Key (Bearer token) auth
  * (`AWS_BEARER_TOKEN_BEDROCK` or `~/.kreeya/auth.json` under `"bedrock"`).
  */
 export class BedrockConverseAdapter implements ProviderAdapter {
@@ -896,7 +1004,7 @@ export class BedrockConverseAdapter implements ProviderAdapter {
       ? req.model.id.slice('bedrock/'.length)
       : req.model.id
 
-    const url = `${baseUrl}/model/${encodeURIComponent(modelName)}/converse`
+    const url = `${baseUrl}/model/${encodeURIComponent(modelName)}/converse-stream`
     const res = await fetch(url, {
       method: 'POST',
       headers: {
@@ -909,6 +1017,83 @@ export class BedrockConverseAdapter implements ProviderAdapter {
 
     if (!res.ok) {
       throw classifyLlmHttpError(res.status, await res.text(), res.headers.get('retry-after'))
+    }
+
+    const contentType = res.headers.get('content-type') ?? ''
+    if (contentType.includes('application/vnd.amazon.eventstream') && res.body) {
+      const usage: LlmUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0 }
+      let stopReason: 'stop' | 'tool_use' | 'max_tokens' | 'aborted' = 'stop'
+      const toolBlocks = new Map<number, { id: string; name: string; partialJson: string }>()
+
+      for await (const { eventType, payload } of readAwsEventStream(res.body)) {
+        const idx = typeof payload.contentBlockIndex === 'number' ? payload.contentBlockIndex : 0
+        if (eventType === 'contentBlockStart') {
+          const start = payload.start as { toolUse?: { toolUseId?: string; name?: string } } | undefined
+          if (start?.toolUse) {
+            toolBlocks.set(idx, {
+              id: start.toolUse.toolUseId ?? `bedrock_tool_${idx}`,
+              name: start.toolUse.name ?? '',
+              partialJson: '',
+            })
+          }
+        } else if (eventType === 'contentBlockDelta') {
+          const delta = payload.delta as
+            | {
+                text?: string
+                reasoningContent?: { text?: string }
+                toolUse?: { input?: string }
+              }
+            | undefined
+          if (delta?.reasoningContent?.text) {
+            yield { type: 'thinking_delta', text: delta.reasoningContent.text }
+          }
+          if (delta?.text) {
+            yield { type: 'text_delta', text: delta.text }
+          }
+          if (delta?.toolUse?.input) {
+            const tb = toolBlocks.get(idx)
+            if (tb) tb.partialJson += delta.toolUse.input
+          }
+        } else if (eventType === 'contentBlockStop') {
+          const tb = toolBlocks.get(idx)
+          if (tb) {
+            toolBlocks.delete(idx)
+            let input: Record<string, unknown> = {}
+            try {
+              input = JSON.parse(tb.partialJson || '{}') as Record<string, unknown>
+            } catch {
+              input = { _rawArguments: tb.partialJson }
+            }
+            yield { type: 'tool_call_complete', id: tb.id, name: tb.name, input }
+          }
+        } else if (eventType === 'messageStop') {
+          const sr = payload.stopReason as string | undefined
+          if (sr === 'tool_use') stopReason = 'tool_use'
+          else if (sr === 'max_tokens') stopReason = 'max_tokens'
+        } else if (eventType === 'metadata') {
+          const u = payload.usage as
+            | { inputTokens?: number; outputTokens?: number; cacheReadInputTokens?: number }
+            | undefined
+          if (u) {
+            usage.inputTokens = u.inputTokens ?? usage.inputTokens
+            usage.outputTokens = u.outputTokens ?? usage.outputTokens
+            usage.cachedTokens = u.cacheReadInputTokens ?? usage.cachedTokens
+          }
+        }
+      }
+
+      for (const tb of toolBlocks.values()) {
+        let input: Record<string, unknown> = {}
+        try {
+          input = JSON.parse(tb.partialJson || '{}') as Record<string, unknown>
+        } catch {
+          input = { _rawArguments: tb.partialJson }
+        }
+        yield { type: 'tool_call_complete', id: tb.id, name: tb.name, input }
+      }
+
+      yield { type: 'done', stopReason, usage }
+      return
     }
 
     const body = (await res.json()) as {

@@ -145,8 +145,16 @@ export type SessionEvent =
   | { type: 'turn_start'; turn: number; generation: number; ts: string }
   | { type: 'user_message'; turn: number; text: string; ts: string }
   | { type: 'assistant_message'; turn: number; text: string; ts: string }
-  | { type: 'tool_call'; turn: number; tool: string; args: unknown; ts: string }
-  | { type: 'tool_result'; turn: number; tool: string; ok: boolean; output: string; ts: string }
+  | { type: 'tool_call'; turn: number; callId?: string; tool: string; args: unknown; ts: string }
+  | {
+      type: 'tool_result'
+      turn: number
+      callId?: string
+      tool: string
+      ok: boolean
+      output: string
+      ts: string
+    }
   | {
       type: 'classifier_verdict'
       command: string

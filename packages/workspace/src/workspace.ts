@@ -58,6 +58,119 @@ export async function runHardenedWorktreeGit(
   )
 }
 
+export interface ApplyWorktreeChangesResult {
+  appliedFiles: string[]
+  skippedFiles: string[]
+  conflicts: string[]
+}
+
+/**
+ * Single shared implementation for applying tracked diffs (3-way, idempotent) and
+ * non-conflicting untracked files from a source worktree into a target git directory.
+ * Used by both host `/apply` and `apply_subagent_changes` so the two paths never drift.
+ */
+export async function applyWorktreeChanges(opts: {
+  sourceWorktreePath: string
+  sourceWorktreeGitDir?: string
+  baseSha?: string
+  targetDir: string
+  targetGitDir?: string
+  scratchDir: string
+  patchPrefix?: string
+}): Promise<ApplyWorktreeChangesResult> {
+  const appliedFiles: string[] = []
+  const skippedFiles: string[] = []
+  const conflicts: string[] = []
+
+  const runSrcGit = (args: string[]) =>
+    opts.sourceWorktreeGitDir
+      ? runHardenedWorktreeGit(opts.sourceWorktreeGitDir, opts.sourceWorktreePath, args)
+      : runHardenedGit(opts.sourceWorktreePath, args)
+
+  const runTargetGit = (args: string[]) =>
+    opts.targetGitDir
+      ? runHardenedWorktreeGit(opts.targetGitDir, opts.targetDir, args)
+      : runHardenedGit(opts.targetDir, args)
+
+  // 1. Inspect new untracked files first; refuse to overwrite differing files or touch git control files
+  const { stdout: untrackedOut } = await runSrcGit([
+    'ls-files',
+    '--others',
+    '--exclude-standard',
+  ])
+  const untrackedToCopy: Array<{ rel: string; src: string; dst: string }> = []
+  for (const rel of untrackedOut.split('\n').map((l) => l.trim()).filter(Boolean)) {
+    const normRel = rel.replace(/\\/g, '/')
+    if (
+      normRel === '.git' ||
+      normRel.startsWith('.git/') ||
+      normRel === '.gitattributes' ||
+      normRel === '.gitmodules'
+    ) {
+      conflicts.push(`${rel} (git control file blocked)`)
+      continue
+    }
+    const src = path.join(opts.sourceWorktreePath, rel)
+    const dst = path.join(opts.targetDir, rel)
+    const existing = await fs.readFile(dst).catch(() => null)
+    if (existing !== null) {
+      const incoming = await fs.readFile(src)
+      if (Buffer.compare(existing, incoming) === 0) {
+        skippedFiles.push(rel)
+      } else {
+        conflicts.push(`${rel} (already exists in ${opts.targetDir} with different content)`)
+      }
+    } else {
+      untrackedToCopy.push({ rel, src, dst })
+    }
+  }
+
+  if (conflicts.length > 0) {
+    return { appliedFiles, skippedFiles, conflicts }
+  }
+
+  // 2. Diff tracked changes against baseSha (NEVER current target HEAD) and apply via --3way idempotently
+  const diffBase = opts.baseSha || (await runTargetGit(['rev-parse', 'HEAD'])).stdout.trim()
+  const { stdout: patch } = await runSrcGit(['diff', '--binary', diffBase])
+  if (patch.trim()) {
+    const tmpPatch = path.join(
+      opts.scratchDir,
+      `${opts.patchPrefix ?? 'apply'}-${Date.now()}-${crypto.randomUUID().slice(0, 6)}.patch`,
+    )
+    await fs.writeFile(tmpPatch, patch, 'utf8')
+    try {
+      const alreadyApplied = await runTargetGit(['apply', '--reverse', '--check', tmpPatch])
+        .then(() => true)
+        .catch(() => false)
+
+      const { stdout: statOut } = await runSrcGit(['diff', '--name-only', diffBase])
+      const touched = statOut.split('\n').map((l) => l.trim()).filter(Boolean)
+
+      if (alreadyApplied) {
+        skippedFiles.push(...touched)
+      } else {
+        await runTargetGit(['apply', '--3way', '--whitespace=nowarn', tmpPatch])
+        appliedFiles.push(...touched)
+      }
+    } finally {
+      await fs.rm(tmpPatch, { force: true }).catch(() => {})
+    }
+  }
+
+  // 3. Copy non-conflicting untracked files
+  for (const item of untrackedToCopy) {
+    await fs.mkdir(path.dirname(item.dst), { recursive: true })
+    await fs.copyFile(item.src, item.dst)
+    appliedFiles.push(item.rel)
+  }
+
+  return {
+    appliedFiles: [...new Set(appliedFiles)],
+    skippedFiles: [...new Set(skippedFiles)],
+    conflicts,
+  }
+}
+
 export interface SessionWorkspacePaths {
   sessionId: string
   repoRoot: string

@@ -4,8 +4,17 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { KreeyaIpcClient } from '@kreeya/cli'
-import { KreeyaDaemon, resolveOrSynthesizeModelSpec } from '@kreeya/daemon'
-import { estimateUsageCostUsd } from '@kreeya/llm'
+import {
+  KreeyaDaemon,
+  reconstructHistoryFromEvents,
+  resolveOrSynthesizeModelSpec,
+  trimHistoryToTokenBudget,
+} from '@kreeya/daemon'
+import {
+  BedrockConverseAdapter,
+  buildAnthropicPayload,
+  estimateUsageCostUsd,
+} from '@kreeya/llm'
 import { runHardenedGit } from '@kreeya/workspace'
 
 async function initTempGitRepo(): Promise<string> {
@@ -413,5 +422,268 @@ describe('Runtime reliability fixes: non-interactive approvals, retries, edit un
     const undoRes = await client2.slash('anth-1', '/undo 1')
     expect(undoRes.output).toContain('Restored checkpoint')
     expect(await fs.readFile(path.join(sess.worktreePath, 'dup.ts'), 'utf8')).toContain('const y = 2')
+  })
+
+  it('persists and replays tool_call/tool_result across turns with token-budgeted trimming, emits explicit truncation notices, adds Anthropic cache_control breakpoints, and streams Bedrock /converse-stream', async () => {
+    const repo = await initTempGitRepo()
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-arch-home-'))
+
+    // Write a >64k file and a >100-match file to verify explicit truncation notices
+    await fs.writeFile(path.join(repo, 'big.txt'), 'A'.repeat(70_000), 'utf8')
+    await fs.writeFile(
+      path.join(repo, 'many.txt'),
+      Array.from({ length: 120 }, (_, i) => `MATCH_LINE_${i}`).join('\n') + '\n',
+      'utf8',
+    )
+    await runHardenedGit(repo, ['add', '.'])
+    await runHardenedGit(repo, ['commit', '-m', 'add big and many'], {
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@local',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@local',
+    })
+
+    const turn2SeenMessages: Array<{ role: string; content?: string | null; tool_calls?: unknown[] }> = []
+    let turn1BigOutput = ''
+    let turn1GrepOutput = ''
+    let callIdx = 0
+
+    const mockLlm = http.createServer((req, res) => {
+      if (req.url === '/v1/chat/completions') {
+        let body = ''
+        req.on('data', (c) => {
+          body += c.toString('utf8')
+        })
+        req.on('end', () => {
+          callIdx += 1
+          const parsed = JSON.parse(body) as {
+            messages: Array<{ role: string; content?: string | null; tool_calls?: unknown[]; name?: string }>
+          }
+          const last = parsed.messages[parsed.messages.length - 1]
+
+          if (callIdx === 1) {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      content: '',
+                      tool_calls: [
+                        {
+                          id: 'tc_read_big',
+                          type: 'function',
+                          function: { name: 'read_file', arguments: JSON.stringify({ path: 'big.txt' }) },
+                        },
+                        {
+                          id: 'tc_grep_many',
+                          type: 'function',
+                          function: {
+                            name: 'grep_files',
+                            arguments: JSON.stringify({ pattern: 'MATCH_LINE_', subPath: 'many.txt' }),
+                          },
+                        },
+                      ],
+                    },
+                    finish_reason: 'tool_calls',
+                  },
+                ],
+                usage: { prompt_tokens: 10, completion_tokens: 5 },
+              }),
+            )
+            return
+          }
+
+          if (callIdx === 2) {
+            for (const m of parsed.messages) {
+              if (m.role === 'tool' && m.name === 'read_file') turn1BigOutput = String(m.content ?? '')
+              if (m.role === 'tool' && m.name === 'grep_files') turn1GrepOutput = String(m.content ?? '')
+            }
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                choices: [{ message: { content: 'Inspected both files.' }, finish_reason: 'stop' }],
+                usage: { prompt_tokens: 10, completion_tokens: 5 },
+              }),
+            )
+            return
+          }
+
+          // Turn 2: record all replayed messages
+          turn2SeenMessages.push(...parsed.messages)
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              choices: [{ message: { content: `Turn 2 saw ${parsed.messages.length} msgs` }, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 10, completion_tokens: 5 },
+            }),
+          )
+        })
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise<void>((resolve) => mockLlm.listen(0, '127.0.0.1', () => resolve()))
+    const port = (mockLlm.address() as { port: number }).port
+
+    const daemon = new KreeyaDaemon({ kreeyaHome: home, repoRoot: repo })
+    daemon.llm.registerModel({
+      id: 'openrouter/arch-test',
+      provider: 'openrouter',
+      api: 'openai-completions',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      authRef: 'openrouter',
+      contextWindow: 128_000,
+      maxOutputTokens: 4096,
+      supportsThinking: false,
+      cacheStyle: 'auto-prefix',
+      pricingPerMTok: { input: 1, output: 2 },
+    })
+    await daemon.start()
+    cleanups.push(async () => {
+      await daemon.stop()
+      await new Promise<void>((resolve) => mockLlm.close(() => resolve()))
+      await fs.rm(repo, { recursive: true, force: true })
+      await fs.rm(home, { recursive: true, force: true })
+    })
+
+    const client = new KreeyaIpcClient(daemon.socketPath)
+    await client.setAuth('openrouter', 'sk-or-v1-testkey12345')
+    await client.configPatch('global', { preferences: { model: 'openrouter/arch-test' } }, repo)
+    await client.createSession(repo, 'arch-1')
+
+    await client.sendPrompt('arch-1', 'inspect big.txt and many.txt')
+
+    // 1. Explicit truncation notices on read_file (64k) and grep_files (100 matches)
+    expect(turn1BigOutput).toContain('[truncated: showed first 64,000 of 70,000 chars]')
+    expect(turn1GrepOutput).toContain('[truncated: showed first 100 of 120 matches')
+
+    // 2. Turn 2 replays persisted tool_call and tool_result events from events.jsonl
+    await client.sendPrompt('arch-1', 'what was in many.txt?')
+    expect(turn2SeenMessages.some((m) => m.role === 'assistant' && Array.isArray(m.tool_calls))).toBe(true)
+    expect(turn2SeenMessages.some((m) => m.role === 'tool' && String(m.content).includes('MATCH_LINE_0'))).toBe(true)
+
+    // 3. Token-budgeted trimming shrinks old tool_result outputs first without orphaning pairs
+    const replayed = reconstructHistoryFromEvents(
+      [
+        { type: 'user_message', turn: 1, text: 'read big', ts: new Date().toISOString() },
+        { type: 'tool_call', turn: 1, callId: 'c1', tool: 'read_file', args: { path: 'big.txt' }, ts: new Date().toISOString() },
+        { type: 'tool_result', turn: 1, callId: 'c1', tool: 'read_file', ok: true, output: 'X'.repeat(8000), ts: new Date().toISOString() },
+        { type: 'assistant_message', turn: 1, text: 'Done.', ts: new Date().toISOString() },
+        { type: 'user_message', turn: 2, text: 'next question', ts: new Date().toISOString() },
+      ],
+      'openrouter/arch-test',
+      300,
+    )
+    const trimmedTool = replayed.find((m) => m.role === 'tool_result')
+    expect(trimmedTool && trimmedTool.role === 'tool_result' ? trimmedTool.output : '').toContain(
+      '[trimmed earlier tool output',
+    )
+    expect(trimHistoryToTokenBudget(replayed, 300).length).toBeGreaterThanOrEqual(2)
+
+    // 4. Anthropic prompt caching sets cache_control breakpoints on system, last tool, and penultimate msg
+    const anthPayload = buildAnthropicPayload({
+      model: {
+        id: 'anthropic/claude-sonnet-4',
+        provider: 'anthropic',
+        api: 'anthropic-messages',
+        contextWindow: 200_000,
+        maxOutputTokens: 8192,
+        supportsThinking: true,
+        cacheStyle: 'anthropic-breakpoints',
+        pricingPerMTok: { input: 3, output: 15, cachedInput: 0.3 },
+      },
+      systemPrefix: 'You are kreeya.',
+      tailContext: 'Dynamic tail.',
+      messages: [
+        { role: 'user', content: 'Turn 1' },
+        { role: 'assistant', provider: 'anthropic', model: 'anthropic/claude-sonnet-4', content: [{ type: 'text', text: 'Reply 1' }] },
+        { role: 'user', content: 'Turn 2' },
+      ],
+      tools: [{ name: 'read_file', description: 'Read file', inputSchema: { type: 'object' } }],
+      signal: new AbortController().signal,
+    })
+    const sysBlocks = anthPayload.system as Array<Record<string, unknown>>
+    const toolDefs = anthPayload.tools as Array<Record<string, unknown>>
+    const msgs = anthPayload.messages as Array<{ content: Array<Record<string, unknown>> }>
+    expect(sysBlocks[0].cache_control).toEqual({ type: 'ephemeral' })
+    expect(sysBlocks[1].cache_control).toBeUndefined()
+    expect(toolDefs[0].cache_control).toEqual({ type: 'ephemeral' })
+    expect(msgs[1].content[0].cache_control).toEqual({ type: 'ephemeral' })
+
+    // 5. Bedrock /converse-stream binary EventStream decoding
+    const encodeEventFrame = (eventType: string, payloadObj: Record<string, unknown>): Uint8Array => {
+      const nameBytes = Buffer.from(':event-type', 'utf8')
+      const valBytes = Buffer.from(eventType, 'utf8')
+      const headerBuf = Buffer.alloc(1 + nameBytes.length + 1 + 2 + valBytes.length)
+      let p = 0
+      headerBuf[p++] = nameBytes.length
+      nameBytes.copy(headerBuf, p)
+      p += nameBytes.length
+      headerBuf[p++] = 7 // string type
+      headerBuf.writeUInt16BE(valBytes.length, p)
+      p += 2
+      valBytes.copy(headerBuf, p)
+
+      const payloadBytes = Buffer.from(JSON.stringify(payloadObj), 'utf8')
+      const totalLen = 12 + headerBuf.length + payloadBytes.length + 4
+      const frame = Buffer.alloc(totalLen)
+      frame.writeUInt32BE(totalLen, 0)
+      frame.writeUInt32BE(headerBuf.length, 4)
+      frame.writeUInt32BE(0, 8) // prelude CRC (unused by decoder)
+      headerBuf.copy(frame, 12)
+      payloadBytes.copy(frame, 12 + headerBuf.length)
+      frame.writeUInt32BE(0, totalLen - 4) // message CRC
+      return new Uint8Array(frame)
+    }
+
+    const mockBedrock = http.createServer((req, res) => {
+      if (req.url?.endsWith('/converse-stream')) {
+        res.writeHead(200, { 'content-type': 'application/vnd.amazon.eventstream' })
+        res.write(encodeEventFrame('contentBlockDelta', { contentBlockIndex: 0, delta: { text: 'Hello ' } }))
+        res.write(encodeEventFrame('contentBlockDelta', { contentBlockIndex: 0, delta: { text: 'Bedrock!' } }))
+        res.write(encodeEventFrame('messageStop', { stopReason: 'end_turn' }))
+        res.write(encodeEventFrame('metadata', { usage: { inputTokens: 12, outputTokens: 5 } }))
+        res.end()
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise<void>((resolve) => mockBedrock.listen(0, '127.0.0.1', () => resolve()))
+    const bPort = (mockBedrock.address() as { port: number }).port
+    try {
+      const adapter = new BedrockConverseAdapter()
+      const chunks: string[] = []
+      let usageOut = 0
+      for await (const ev of adapter.stream(
+        {
+          model: {
+            id: 'bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0',
+            provider: 'bedrock',
+            api: 'bedrock-converse',
+            baseUrl: `http://127.0.0.1:${bPort}`,
+            contextWindow: 200_000,
+            maxOutputTokens: 4096,
+            supportsThinking: false,
+            cacheStyle: 'none',
+            pricingPerMTok: { input: 3, output: 15 },
+          },
+          systemPrefix: 'sys',
+          messages: [{ role: 'user', content: 'hi' }],
+          tools: [],
+          signal: new AbortController().signal,
+        },
+        'bedrock-test-token',
+      )) {
+        if (ev.type === 'text_delta') chunks.push(ev.text)
+        if (ev.type === 'done') usageOut = ev.usage.outputTokens
+      }
+      expect(chunks).toEqual(['Hello ', 'Bedrock!'])
+      expect(usageOut).toBe(5)
+    } finally {
+      await new Promise<void>((resolve) => mockBedrock.close(() => resolve()))
+    }
   })
 })

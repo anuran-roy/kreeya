@@ -173,7 +173,7 @@ describe('Multi-provider model catalog, live loading, dropdowns, and nearest con
         )
         return
       }
-      if (req.url?.endsWith('/converse')) {
+      if (req.url?.endsWith('/converse-stream') || req.url?.endsWith('/converse')) {
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(
           JSON.stringify({

@@ -24,6 +24,7 @@ import { ExecPolicyService } from '@kreeya/policy'
 import {
   ApprovedSkillPin,
   KreeyaConfig,
+  SessionEvent,
   SessionState,
   SessionTurnResponse,
   SubagentSummary,
@@ -33,7 +34,12 @@ import { DiscoveredSkill, SessionSkillsService, SkillRootSpec } from '@kreeya/sk
 import { spawnSubagent, SubagentResult, SubagentSpec } from '@kreeya/subagent'
 import { SessionToolsService, ShellToolOutput } from '@kreeya/tools'
 import { ReviewCycleOutcome, ReviewCycleRunners, ReviewCycleSpec } from '@kreeya/workflow-review'
-import { runHardenedGit, runHardenedWorktreeGit, WorkspaceService } from '@kreeya/workspace'
+import {
+  applyWorktreeChanges,
+  runHardenedGit,
+  runHardenedWorktreeGit,
+  WorkspaceService,
+} from '@kreeya/workspace'
 
 export interface ToolDiffPayload {
   tool: 'edit_file' | 'write_file'
@@ -426,6 +432,11 @@ export function buildUnifiedDiff(
   }
 }
 
+function truncateWithNotice(text: string, limit: number, unit = 'chars'): string {
+  if (text.length <= limit) return text
+  return `${text.slice(0, limit)}\n\n[truncated: showed first ${limit.toLocaleString('en-US')} of ${text.length.toLocaleString('en-US')} ${unit}]`
+}
+
 async function executeLlmToolCall(
   tools: SessionToolsService,
   name: string,
@@ -457,7 +468,7 @@ async function executeLlmToolCall(
       case 'read_file': {
         const p = String(input.path ?? '')
         const content = await tools.read(p)
-        return { output: content.slice(0, 64_000), isError: false }
+        return { output: truncateWithNotice(content, 64_000), isError: false }
       }
       case 'write_file': {
         if (extraCtx && !extraCtx.isRepoTrusted) {
@@ -511,17 +522,21 @@ async function executeLlmToolCall(
           String(input.pattern ?? ''),
           targetPath ? String(targetPath) : '.',
         )
-        const text = matches
+        const shown = matches
           .slice(0, 100)
           .map((m) => `${m.file}:${m.line}: ${m.text}`)
           .join('\n')
+        const text =
+          matches.length > 100
+            ? `${shown}\n\n[truncated: showed first 100 of ${matches.length} matches; narrow subPath or pattern to see more]`
+            : shown
         return { output: text || '(no matches)', isError: false }
       }
       case 'load_skill': {
         const skillId = String(input.skillId ?? '').trim()
         if (!skillId) return { output: 'load_skill requires a non-empty skillId.', isError: true }
         const content = await tools.load_skill(skillId)
-        return { output: content.slice(0, 64_000), isError: false }
+        return { output: truncateWithNotice(content, 64_000), isError: false }
       }
       case 'git_status': {
         const st = await tools.gitStatus()
@@ -584,7 +599,7 @@ async function executeLlmToolCall(
         ]
           .filter(Boolean)
           .join('\n')
-        return { output: combined.slice(0, 32_000), isError: (res.exec?.code ?? 0) !== 0 }
+        return { output: truncateWithNotice(combined, 32_000), isError: (res.exec?.code ?? 0) !== 0 }
       }
       case 'ask_user': {
         if (!extraCtx?.sessionCtx.questionBroker) {
@@ -633,7 +648,7 @@ async function executeLlmToolCall(
             patchPath: sub.patchPath,
             patchRef: sub.patchRef,
             interrupted: sub.interrupted,
-            finalOutput: sub.finalOutput.slice(0, 32_000),
+            finalOutput: truncateWithNotice(sub.finalOutput, 32_000),
           }),
           isError: sub.interrupted,
         }
@@ -662,7 +677,7 @@ async function executeLlmToolCall(
             diff: sub.diff,
             patchPath: sub.patchPath,
             interrupted: sub.interrupted,
-            finalOutput: sub.finalOutput.slice(0, 32_000),
+            finalOutput: truncateWithNotice(sub.finalOutput, 32_000),
           }),
           isError: sub.interrupted,
         }
@@ -731,6 +746,157 @@ export function stripToolNoticeLines(text: string): string {
     .replace(/^> tool `[^`\n]+`[^\n]*$/gm, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
+}
+
+function estimateMessageTokens(msg: CanonicalMessage): number {
+  if (msg.role === 'user') {
+    const text =
+      typeof msg.content === 'string' ? msg.content : msg.content.map((c) => c.text).join('\n')
+    return Math.ceil(text.length / 4) + 4
+  }
+  if (msg.role === 'tool_result') {
+    return Math.ceil((msg.output.length + msg.name.length) / 4) + 8
+  }
+  let chars = 0
+  for (const b of msg.content) {
+    if (b.type === 'text' || b.type === 'thinking') chars += b.text.length
+    else if (b.type === 'tool_call') chars += b.name.length + JSON.stringify(b.input).length
+  }
+  return Math.ceil(chars / 4) + 8
+}
+
+/**
+ * Reconstructs canonical LLM history from persisted `events.jsonl` starting at the latest
+ * `compaction_created` boundary, replaying `tool_call` and `tool_result` events so the model
+ * retains real file contents and tool evidence across turns, then trims oldest tool outputs
+ * and turn groups to stay within `tokenBudget`.
+ */
+export function reconstructHistoryFromEvents(
+  events: readonly SessionEvent[],
+  modelId: string,
+  tokenBudget = 96_000,
+): CanonicalMessage[] {
+  let lastCompactionIdx = -1
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i].type === 'compaction_created') {
+      lastCompactionIdx = i
+      break
+    }
+  }
+
+  const history: CanonicalMessage[] = []
+  if (lastCompactionIdx >= 0) {
+    const comp = events[lastCompactionIdx]
+    if (comp.type === 'compaction_created') {
+      history.push({
+        role: 'user',
+        content: `[Previous conversation compacted (${comp.compactedCount} messages)]\n${comp.summary}`,
+      })
+    }
+  }
+
+  const slice = events.slice(lastCompactionIdx + 1)
+  let fallbackCallSeq = 0
+  let i = 0
+  while (i < slice.length) {
+    const ev = slice[i]
+    if (ev.type === 'user_message') {
+      history.push({ role: 'user', content: ev.text })
+      i += 1
+      continue
+    }
+
+    if (ev.type === 'tool_call') {
+      // Group consecutive tool_call events followed by their matching tool_result events
+      const callBlocks: CanonicalContentBlock[] = []
+      const batchIds: string[] = []
+      while (i < slice.length && slice[i].type === 'tool_call') {
+        const tc = slice[i] as Extract<SessionEvent, { type: 'tool_call' }>
+        const callId = tc.callId ?? `hist_call_${++fallbackCallSeq}`
+        const input =
+          tc.args && typeof tc.args === 'object' && !Array.isArray(tc.args)
+            ? (tc.args as Record<string, unknown>)
+            : {}
+        callBlocks.push({ type: 'tool_call', id: callId, name: tc.tool, input })
+        batchIds.push(callId)
+        i += 1
+      }
+      history.push({
+        role: 'assistant',
+        provider: 'kreeya',
+        model: modelId,
+        content: callBlocks,
+      })
+
+      let resIdx = 0
+      while (i < slice.length && slice[i].type === 'tool_result') {
+        const tr = slice[i] as Extract<SessionEvent, { type: 'tool_result' }>
+        const callId = tr.callId ?? batchIds[resIdx] ?? `hist_call_${++fallbackCallSeq}`
+        history.push({
+          role: 'tool_result',
+          toolCallId: callId,
+          name: tr.tool,
+          output: tr.output,
+          isError: !tr.ok,
+        })
+        resIdx += 1
+        i += 1
+      }
+      continue
+    }
+
+    if (ev.type === 'assistant_message') {
+      const cleaned = stripToolNoticeLines(ev.text)
+      if (cleaned) {
+        history.push({
+          role: 'assistant',
+          provider: 'kreeya',
+          model: modelId,
+          content: [{ type: 'text', text: cleaned }],
+        })
+      }
+    }
+    i += 1
+  }
+
+  return trimHistoryToTokenBudget(history, tokenBudget)
+}
+
+export function trimHistoryToTokenBudget(
+  history: CanonicalMessage[],
+  tokenBudget: number,
+): CanonicalMessage[] {
+  if (tokenBudget <= 0 || history.length === 0) return history
+  const msgs = history.map((m) => (m.role === 'tool_result' ? { ...m } : m))
+  let total = msgs.reduce((sum, m) => sum + estimateMessageTokens(m), 0)
+  if (total <= tokenBudget) return msgs
+
+  // Pass 1: shrink oldest tool_result outputs first while keeping tool_call/tool_result pairing valid
+  for (let i = 0; i < msgs.length && total > tokenBudget; i++) {
+    const m = msgs[i]
+    if (m.role === 'tool_result' && m.output.length > 400) {
+      const prevTokens = estimateMessageTokens(m)
+      m.output = `${m.output.slice(0, 300)}\n\n[trimmed earlier tool output (${m.output.length} chars) to fit context budget]`
+      total -= prevTokens - estimateMessageTokens(m)
+    }
+  }
+  if (total <= tokenBudget) return msgs
+
+  // Pass 2: drop oldest complete user-turn groups (always starting on a user message so no orphaned tool_results)
+  while (total > tokenBudget && msgs.length > 2) {
+    let nextUserIdx = -1
+    for (let j = 1; j < msgs.length; j++) {
+      if (msgs[j].role === 'user') {
+        nextUserIdx = j
+        break
+      }
+    }
+    if (nextUserIdx === -1) break
+    const dropped = msgs.splice(0, nextUserIdx)
+    for (const d of dropped) total -= estimateMessageTokens(d)
+  }
+
+  return msgs
 }
 
 export function extractAtFileMentions(prompt: string): string[] {
@@ -996,6 +1162,18 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
         })
       }
       if (roundText) assistantBlocks.push({ type: 'text', text: roundText })
+      // Persist tool_call events before executing so history replays real tool invocations
+      for (const tc of roundToolCalls) {
+        await sessionCtx.sessionStore?.appendEvent({
+          type: 'tool_call',
+          turn: turnCtx.turn,
+          callId: tc.id,
+          tool: tc.name,
+          args: tc.input,
+          ts: new Date().toISOString(),
+        })
+      }
+
       for (const tc of roundToolCalls) {
         assistantBlocks.push({ type: 'tool_call', id: tc.id, name: tc.name, input: tc.input })
       }
@@ -1005,6 +1183,18 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
         provider: spec.provider,
         model: spec.id,
       })
+
+      // Persist tool_call events before executing so history replays real tool invocations
+      for (const tc of roundToolCalls) {
+        await sessionCtx.sessionStore?.appendEvent({
+          type: 'tool_call',
+          turn: turnCtx.turn,
+          callId: tc.id,
+          tool: tc.name,
+          args: tc.input,
+          ts: new Date().toISOString(),
+        })
+      }
 
       for (const tc of roundToolCalls) {
         const targetPreview =
@@ -1101,6 +1291,15 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
           name: tc.name,
           output: result.output,
           isError: result.isError,
+        })
+        await sessionCtx.sessionStore?.appendEvent({
+          type: 'tool_result',
+          turn: turnCtx.turn,
+          callId: tc.id,
+          tool: tc.name,
+          ok: !result.isError,
+          output: result.output,
+          ts: new Date().toISOString(),
         })
       }
     }
@@ -1606,42 +1805,12 @@ export class ManagedSession {
     this.setTurnConfig(snapshot.config)
 
     // Reconstruct canonical conversation history from events.jsonl prior to this turn,
-    // starting from the latest compaction_created boundary if /compact was run.
+    // replaying tool calls & results with token-budgeted trimming.
     const priorEvents = await this.store.readEvents()
-    let lastCompactionIdx = -1
-    for (let i = priorEvents.length - 1; i >= 0; i--) {
-      if (priorEvents[i].type === 'compaction_created') {
-        lastCompactionIdx = i
-        break
-      }
-    }
-
-    const history: CanonicalMessage[] = []
-    if (lastCompactionIdx >= 0) {
-      const comp = priorEvents[lastCompactionIdx]
-      if (comp.type === 'compaction_created') {
-        history.push({
-          role: 'user',
-          content: `[Previous conversation compacted (${comp.compactedCount} messages)]\n${comp.summary}`,
-        })
-      }
-    }
-    for (let i = lastCompactionIdx + 1; i < priorEvents.length; i++) {
-      const ev = priorEvents[i]
-      if (ev.type === 'user_message') {
-        history.push({ role: 'user', content: ev.text })
-      } else if (ev.type === 'assistant_message') {
-        const cleaned = stripToolNoticeLines(ev.text)
-        if (cleaned) {
-          history.push({
-            role: 'assistant',
-            provider: 'kreeya',
-            model: this.turnConfigRef.current.preferences.model,
-            content: [{ type: 'text', text: cleaned }],
-          })
-        }
-      }
-    }
+    const activeModelId = this.turnConfigRef.current.preferences.model
+    const resolvedSpec = resolveOrSynthesizeModelSpec(this.sessionCtx, activeModelId)
+    const tokenBudget = Math.floor((resolvedSpec?.contextWindow ?? 128_000) * 0.75)
+    const history = reconstructHistoryFromEvents(priorEvents, activeModelId, tokenBudget)
 
     const isRepoTrusted = this.sessionCtx.config
       ? await this.sessionCtx.config.isTrustedRepo(this.workspace.paths.repoRoot)
@@ -2114,98 +2283,15 @@ export class ManagedSession {
       return { appliedFiles: [], skippedFiles: [], conflicts: [], cleanedUp: false }
     }
 
-    const parentWt = this.workspace.paths.worktreePath
-    const parentWtGitDir = this.workspace.paths.worktreeGitDir
-    const appliedFiles: string[] = []
-    const skippedFiles: string[] = []
-    const conflicts: string[] = []
-
-    // 1. Check untracked files first and refuse to overwrite differing files in parent worktree
-    const { stdout: untrackedOut } = await runHardenedWorktreeGit(
-      rec.worktreeGitDir,
-      rec.worktreePath,
-      ['ls-files', '--others', '--exclude-standard'],
-    )
-    const untrackedToCopy: Array<{ rel: string; src: string; dst: string }> = []
-    for (const rel of untrackedOut.split('\n').map((l) => l.trim()).filter(Boolean)) {
-      const normRel = rel.replace(/\\/g, '/')
-      if (
-        normRel === '.git' ||
-        normRel.startsWith('.git/') ||
-        normRel === '.gitattributes' ||
-        normRel === '.gitmodules'
-      ) {
-        conflicts.push(`${rel} (git control file blocked)`)
-        continue
-      }
-      const src = path.join(rec.worktreePath, rel)
-      const dst = path.join(parentWt, rel)
-      const existing = await fs.readFile(dst).catch(() => null)
-      if (existing !== null) {
-        const incoming = await fs.readFile(src)
-        if (Buffer.compare(existing, incoming) === 0) {
-          skippedFiles.push(rel)
-        } else {
-          conflicts.push(`${rel} (already exists in parent worktree with different content)`)
-        }
-      } else {
-        untrackedToCopy.push({ rel, src, dst })
-      }
-    }
-
-    if (conflicts.length > 0) {
-      return { appliedFiles, skippedFiles, conflicts, cleanedUp: false }
-    }
-
-    // 2. Apply tracked diffs from child baseSha into parent worktree via --3way (idempotent)
-    const { stdout: patch } = await runHardenedWorktreeGit(rec.worktreeGitDir, rec.worktreePath, [
-      'diff',
-      '--binary',
-      rec.baseSha,
-    ])
-    if (patch.trim()) {
-      const tmpPatch = path.join(
-        this.workspace.paths.scratchRoot,
-        `subagent-apply-${subagentId}-${Date.now()}.patch`,
-      )
-      await fs.writeFile(tmpPatch, patch, 'utf8')
-      try {
-        const alreadyApplied = await runHardenedWorktreeGit(parentWtGitDir, parentWt, [
-          'apply',
-          '--reverse',
-          '--check',
-          tmpPatch,
-        ])
-          .then(() => true)
-          .catch(() => false)
-        const { stdout: statOut } = await runHardenedWorktreeGit(
-          rec.worktreeGitDir,
-          rec.worktreePath,
-          ['diff', '--name-only', rec.baseSha],
-        )
-        const touched = statOut.split('\n').map((l) => l.trim()).filter(Boolean)
-        if (alreadyApplied) {
-          skippedFiles.push(...touched)
-        } else {
-          await runHardenedWorktreeGit(parentWtGitDir, parentWt, [
-            'apply',
-            '--3way',
-            '--whitespace=nowarn',
-            tmpPatch,
-          ])
-          appliedFiles.push(...touched)
-        }
-      } finally {
-        await fs.rm(tmpPatch, { force: true }).catch(() => {})
-      }
-    }
-
-    // 3. Copy non-conflicting untracked files into parent worktree
-    for (const item of untrackedToCopy) {
-      await fs.mkdir(path.dirname(item.dst), { recursive: true })
-      await fs.copyFile(item.src, item.dst)
-      appliedFiles.push(item.rel)
-    }
+    const { appliedFiles, skippedFiles, conflicts } = await applyWorktreeChanges({
+      sourceWorktreePath: rec.worktreePath,
+      sourceWorktreeGitDir: rec.worktreeGitDir,
+      baseSha: rec.baseSha,
+      targetDir: this.workspace.paths.worktreePath,
+      targetGitDir: this.workspace.paths.worktreeGitDir,
+      scratchDir: this.workspace.paths.scratchRoot,
+      patchPrefix: `subagent-apply-${subagentId}`,
+    })
 
     let cleanedUp = false
     if (opts?.cleanupAfterApply && conflicts.length === 0) {
@@ -2214,8 +2300,8 @@ export class ManagedSession {
     }
 
     return {
-      appliedFiles: [...new Set(appliedFiles)],
-      skippedFiles: [...new Set(skippedFiles)],
+      appliedFiles,
+      skippedFiles,
       conflicts,
       cleanedUp,
     }
