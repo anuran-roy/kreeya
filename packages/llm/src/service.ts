@@ -28,6 +28,7 @@ export interface LlmUsage {
 export type LlmStreamEvent =
   | { type: 'text_delta'; text: string }
   | { type: 'thinking_delta'; text: string }
+  | { type: 'thinking_complete'; text: string; opaqueSignature?: string }
   | { type: 'tool_call_delta'; id: string; name?: string; partialJson: string }
   | { type: 'tool_call_complete'; id: string; name: string; input: Record<string, unknown> }
   | {
@@ -117,11 +118,27 @@ export function estimateUsageCostUsd(spec: ModelSpec, usage: LlmUsage): number {
   }
   const cachedRate = spec.pricingPerMTok.cachedInput ?? spec.pricingPerMTok.input
   const uncachedInput = Math.max(0, usage.inputTokens - usage.cachedTokens)
+  // Both OpenAI completion_tokens and Anthropic output_tokens already include reasoning/thinking tokens
   return (
     (uncachedInput / 1_000_000) * spec.pricingPerMTok.input +
     (usage.cachedTokens / 1_000_000) * cachedRate +
-    ((usage.outputTokens + usage.reasoningTokens) / 1_000_000) * spec.pricingPerMTok.output
+    (usage.outputTokens / 1_000_000) * spec.pricingPerMTok.output
   )
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 export class LlmService extends Service {
@@ -164,7 +181,10 @@ export class LlmService extends Service {
     return spec
   }
 
-  async *stream(req: LlmRequest): AsyncIterable<LlmStreamEvent> {
+  async *stream(
+    req: LlmRequest,
+    opts: { maxRetries?: number; baseRetryDelayMs?: number } = {},
+  ): AsyncIterable<LlmStreamEvent> {
     const adapter = this.adapters.get(req.model.provider)
     if (!adapter) throw new Error(`No LLM adapter registered for provider: ${req.model.provider}`)
 
@@ -176,6 +196,29 @@ export class LlmService extends Service {
       )
     }
 
-    yield* adapter.stream(req, apiKey)
+    const maxRetries = opts.maxRetries ?? 3
+    const baseDelayMs = opts.baseRetryDelayMs ?? 400
+
+    for (let attempt = 0; ; attempt++) {
+      let yieldedAny = false
+      try {
+        for await (const ev of adapter.stream(req, apiKey)) {
+          yieldedAny = true
+          yield ev
+        }
+        return
+      } catch (err) {
+        const isRetryable =
+          err instanceof LlmProviderError && err.kind === 'retryable' && !yieldedAny
+        if (!isRetryable || attempt >= maxRetries || req.signal.aborted) {
+          throw err
+        }
+        const delayMs =
+          err.retryAfterMs !== undefined
+            ? Math.min(err.retryAfterMs, 30_000)
+            : Math.min(8_000, baseDelayMs * 2 ** attempt)
+        await sleepAbortable(delayMs, req.signal)
+      }
+    }
   }
 }

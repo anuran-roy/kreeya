@@ -92,18 +92,32 @@ export class KreeyaDaemon {
     this.authStore = new AuthStoreService(this.rootCtx, this.kreeyaHome)
     this.historyStore = new HistoryStoreService(this.rootCtx, this.kreeyaHome)
     this.usageLedger = new UsageLedgerService(this.rootCtx)
-    this.approvalBroker = new ApprovalBrokerService(this.rootCtx, (approval) => {
-      this.pushToSessionClients(approval.sessionId, {
-        event: 'approval_request',
-        ...approval,
-      })
-    })
-    this.questionBroker = new QuestionBrokerService(this.rootCtx, (question) => {
-      this.pushToSessionClients(question.sessionId, {
-        event: 'question_request',
-        ...question,
-      })
-    })
+    const hasAttachedClient = (sessionId: string) => {
+      for (const sid of this.attachedClients.values()) {
+        if (sid === sessionId) return true
+      }
+      return false
+    }
+    this.approvalBroker = new ApprovalBrokerService(
+      this.rootCtx,
+      (approval) => {
+        this.pushToSessionClients(approval.sessionId, {
+          event: 'approval_request',
+          ...approval,
+        })
+      },
+      { hasAttachedClient },
+    )
+    this.questionBroker = new QuestionBrokerService(
+      this.rootCtx,
+      (question) => {
+        this.pushToSessionClients(question.sessionId, {
+          event: 'question_request',
+          ...question,
+        })
+      },
+      { hasAttachedClient },
+    )
     this.llm = new LlmService(this.rootCtx, (authRef) => this.authStore.resolveSecret(authRef))
     this.llm.registerAdapter(new OpenAICompatibleAdapter('openrouter', 'https://openrouter.ai/api/v1'))
     this.llm.registerAdapter(new OpenAICompatibleAdapter('openai'))
@@ -1411,6 +1425,8 @@ export class KreeyaDaemon {
   }
 
   async stop(): Promise<void> {
+    this.approvalBroker.clearAll()
+    this.questionBroker.clearAll()
     this.config.stopWatching()
     this.sandbox.killAllActive()
     for (const sock of this.attachedClients.keys()) {

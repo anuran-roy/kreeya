@@ -120,11 +120,20 @@ export class SessionToolsService extends Service {
     if (this.opts.readOnly) {
       throw new Error('Tool "edit" is stripped in readonly mode')
     }
+    if (!target) {
+      throw new Error('Target text must not be empty')
+    }
     const abs = await this.resolveWorktreePath(filePath, true)
     await this.notifyLazyInstructions(abs)
     const existing = await fs.readFile(abs, 'utf8')
-    if (!existing.includes(target)) {
+    const firstIdx = existing.indexOf(target)
+    if (firstIdx === -1) {
       throw new Error(`Target text not found in ${filePath}`)
+    }
+    if (existing.indexOf(target, firstIdx + 1) !== -1) {
+      throw new Error(
+        `Target text is ambiguous in ${filePath} (matched multiple occurrences; include more surrounding context)`,
+      )
     }
     await fs.writeFile(abs, existing.replace(target, () => replacement), 'utf8')
   }

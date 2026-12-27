@@ -86,6 +86,17 @@ export function resolveOrSynthesizeModelSpec(sessionCtx: Context, modelId: strin
     const provider = modelId.slice(0, slash)
     const meta = SUPPORTED_PROVIDERS.find((p) => p.id === provider)
     if (!meta && provider !== 'local') return null
+
+    // Match known catalog pricing/limits by normalized model suffix so dated or cross-routed IDs
+    // (e.g. openrouter/anthropic/claude-sonnet-4-20250514) inherit real pricing instead of $0.00.
+    const rest = modelId.slice(slash + 1).toLowerCase()
+    const leaf = rest.includes('/') ? rest.slice(rest.lastIndexOf('/') + 1) : rest
+    const catalogMatch = sessionCtx.llm.listModels().find((m) => {
+      const mRest = m.id.includes('/') ? m.id.slice(m.id.indexOf('/') + 1).toLowerCase() : m.id.toLowerCase()
+      const mLeaf = mRest.includes('/') ? mRest.slice(mRest.lastIndexOf('/') + 1) : mRest
+      return mRest === rest || mLeaf === leaf || leaf.startsWith(`${mLeaf}-`)
+    })
+
     return {
       id: modelId,
       provider,
@@ -99,11 +110,13 @@ export function resolveOrSynthesizeModelSpec(sessionCtx: Context, modelId: strin
               : 'openai-completions',
       baseUrl: meta?.defaultBaseUrl,
       authRef: meta?.authRef,
-      contextWindow: 128_000,
-      maxOutputTokens: 16_384,
-      supportsThinking: /thinking|r1|sonnet-4|opus-4|gemini-2\.5|o[134]/i.test(modelId),
+      contextWindow: catalogMatch?.contextWindow ?? 128_000,
+      maxOutputTokens: catalogMatch?.maxOutputTokens ?? 16_384,
+      supportsThinking:
+        catalogMatch?.supportsThinking ??
+        /thinking|r1|sonnet-4|opus-4|gemini-2\.5|o[134]/i.test(modelId),
       cacheStyle: provider === 'anthropic' ? 'anthropic-breakpoints' : 'auto-prefix',
-      pricingPerMTok: { input: 0, output: 0 },
+      pricingPerMTok: catalogMatch?.pricingPerMTok ?? { input: 0, output: 0 },
     }
   }
 }
@@ -843,10 +856,42 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
   const maxToolRounds = configuredMaxToolCalls === -1 ? Number.POSITIVE_INFINITY : configuredMaxToolCalls
   const MAX_TOKEN_CONTINUATIONS = 3
   let tokenContinuations = 0
+  let overflowCompactions = 0
   let hitRoundLimit = false
   const exactToolCallCounts = new Map<string, number>()
   let lastToolName = ''
   let consecutiveSameToolCount = 0
+
+  const compactMessagesOnOverflow = (): boolean => {
+    if (messages.length <= 2 || overflowCompactions >= 2) return false
+    overflowCompactions += 1
+    const keepTail = messages.slice(-2)
+    const dropped = messages.slice(0, -2)
+    const bullets = dropped.slice(-12).map((m) => {
+      if (m.role === 'user') {
+        const text = typeof m.content === 'string' ? m.content : m.content.map((c) => c.text).join(' ')
+        return `- user: ${text.replace(/\s+/g, ' ').slice(0, 200)}`
+      }
+      if (m.role === 'tool_result') {
+        return `- tool ${m.name}: ${m.output.replace(/\s+/g, ' ').slice(0, 160)}`
+      }
+      const text = m.content
+        .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+        .map((b) => b.text)
+        .join(' ')
+      return `- assistant: ${text.replace(/\s+/g, ' ').slice(0, 200)}`
+    })
+    messages.splice(
+      0,
+      messages.length,
+      {
+        role: 'user',
+        content: `[Auto-compacted ${dropped.length} earlier messages after context_overflow]\n${bullets.join('\n')}`,
+      },
+      ...keepTail,
+    )
+    return true
+  }
 
   let fullReply = ''
   try {
@@ -854,40 +899,62 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
       let roundText = ''
       let roundStopReason: 'stop' | 'tool_use' | 'max_tokens' | 'aborted' = 'stop'
       const roundToolCalls: Array<{ id: string; name: string; input: Record<string, unknown> }> = []
+      const roundThinkingBlocks: Array<{ text: string; opaqueSignature?: string }> = []
 
-      for await (const ev of sessionCtx.llm.stream({
-        model: spec,
-        systemPrefix: systemParts.join('\n\n'),
-        tailContext,
-        messages,
-        tools: llmTools,
-        temperature: config.preferences.temperature,
-        thinkingLevel: config.preferences.thinkingLevel,
-        signal: turnCtx.signal,
-      })) {
-        if (ev.type === 'text_delta') {
-          roundText += ev.text
-          fullReply += ev.text
-          turnCtx.onStreamDelta?.('text', ev.text)
-        } else if (ev.type === 'thinking_delta') {
-          turnCtx.onStreamDelta?.('thinking', ev.text)
-        } else if (ev.type === 'tool_call_complete') {
-          roundToolCalls.push({ id: ev.id, name: ev.name, input: ev.input })
-        } else if (ev.type === 'done') {
-          roundStopReason = ev.stopReason
-          const costUsd = estimateUsageCostUsd(spec, ev.usage)
-          sessionCtx.usageLedger?.record(turnCtx.rootSessionId, {
-            ...ev.usage,
-            costUsd,
-          })
-          await sessionCtx.sessionStore?.appendEvent({
-            type: 'usage_recorded',
-            turn: turnCtx.turn,
-            model: spec.id,
-            ...ev.usage,
-            costUsd,
-            ts: new Date().toISOString(),
-          })
+      let retriedOverflow = false
+      while (true) {
+        try {
+          for await (const ev of sessionCtx.llm.stream({
+            model: spec,
+            systemPrefix: systemParts.join('\n\n'),
+            tailContext,
+            messages,
+            tools: llmTools,
+            temperature: config.preferences.temperature,
+            thinkingLevel: config.preferences.thinkingLevel,
+            signal: turnCtx.signal,
+          })) {
+            if (ev.type === 'text_delta') {
+              roundText += ev.text
+              fullReply += ev.text
+              turnCtx.onStreamDelta?.('text', ev.text)
+            } else if (ev.type === 'thinking_delta') {
+              turnCtx.onStreamDelta?.('thinking', ev.text)
+            } else if (ev.type === 'thinking_complete') {
+              roundThinkingBlocks.push({ text: ev.text, opaqueSignature: ev.opaqueSignature })
+            } else if (ev.type === 'tool_call_complete') {
+              roundToolCalls.push({ id: ev.id, name: ev.name, input: ev.input })
+            } else if (ev.type === 'done') {
+              roundStopReason = ev.stopReason
+              const costUsd = estimateUsageCostUsd(spec, ev.usage)
+              sessionCtx.usageLedger?.record(turnCtx.rootSessionId, {
+                ...ev.usage,
+                costUsd,
+              })
+              await sessionCtx.sessionStore?.appendEvent({
+                type: 'usage_recorded',
+                turn: turnCtx.turn,
+                model: spec.id,
+                ...ev.usage,
+                costUsd,
+                ts: new Date().toISOString(),
+              })
+            }
+          }
+          break
+        } catch (streamErr) {
+          if (
+            streamErr instanceof LlmProviderError &&
+            streamErr.kind === 'context_overflow' &&
+            !retriedOverflow &&
+            !roundText &&
+            roundToolCalls.length === 0 &&
+            compactMessagesOnOverflow()
+          ) {
+            retriedOverflow = true
+            continue
+          }
+          throw streamErr
         }
       }
 
@@ -920,6 +987,14 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
       }
 
       const assistantBlocks: CanonicalContentBlock[] = []
+      for (const tb of roundThinkingBlocks) {
+        assistantBlocks.push({
+          type: 'thinking',
+          text: tb.text,
+          opaqueSignature: tb.opaqueSignature,
+          originProvider: spec.provider,
+        })
+      }
       if (roundText) assistantBlocks.push({ type: 'text', text: roundText })
       for (const tc of roundToolCalls) {
         assistantBlocks.push({ type: 'tool_call', id: tc.id, name: tc.name, input: tc.input })

@@ -209,6 +209,8 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     if (apiKey) headers.authorization = `Bearer ${apiKey}`
     const prefix = `${this.id}/`
     const modelName = req.model.id.startsWith(prefix) ? req.model.id.slice(prefix.length) : req.model.id
+    const isOpenAiReasoning =
+      this.id === 'openai' && /(^|\/)(o1|o3|o4|gpt-5)(-|$)/i.test(modelName)
 
     const res = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
@@ -216,8 +218,12 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       signal: req.signal,
       body: JSON.stringify({
         model: modelName,
-        temperature: req.temperature ?? 0.2,
-        max_tokens: req.model.maxOutputTokens,
+        ...(isOpenAiReasoning
+          ? { max_completion_tokens: req.model.maxOutputTokens }
+          : {
+              temperature: req.temperature ?? 0.2,
+              max_tokens: req.model.maxOutputTokens,
+            }),
         stream: true,
         stream_options: { include_usage: true },
         ...(this.id === 'openrouter' ? { usage: { include: true } } : {}),
@@ -405,17 +411,26 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
       const usage: LlmUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0 }
       let stopReason: 'stop' | 'tool_use' | 'max_tokens' | 'aborted' = 'stop'
       const toolBlocks = new Map<number, { id: string; name: string; partialJson: string }>()
+      const thinkingBlocks = new Map<number, { thinking: string; signature: string }>()
 
       for await (const data of readSseDataLines(res.body)) {
         let ev: {
           type?: string
           index?: number
-          content_block?: { type?: string; id?: string; name?: string; input?: Record<string, unknown> }
+          content_block?: {
+            type?: string
+            id?: string
+            name?: string
+            input?: Record<string, unknown>
+            thinking?: string
+            signature?: string
+          }
           message?: { usage?: { input_tokens?: number; cache_read_input_tokens?: number } }
           delta?: {
             type?: string
             text?: string
             thinking?: string
+            signature?: string
             partial_json?: string
             stop_reason?: string
           }
@@ -432,6 +447,15 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
           usage.cachedTokens = ev.message.usage.cache_read_input_tokens ?? usage.cachedTokens
         } else if (
           ev.type === 'content_block_start' &&
+          ev.content_block?.type === 'thinking' &&
+          typeof ev.index === 'number'
+        ) {
+          thinkingBlocks.set(ev.index, {
+            thinking: ev.content_block.thinking ?? '',
+            signature: ev.content_block.signature ?? '',
+          })
+        } else if (
+          ev.type === 'content_block_start' &&
           ev.content_block?.type === 'tool_use' &&
           typeof ev.index === 'number'
         ) {
@@ -442,7 +466,18 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
           })
         } else if (ev.type === 'content_block_delta' && ev.delta) {
           if (ev.delta.type === 'thinking_delta' && ev.delta.thinking) {
+            if (typeof ev.index === 'number') {
+              const th = thinkingBlocks.get(ev.index) ?? { thinking: '', signature: '' }
+              th.thinking += ev.delta.thinking
+              thinkingBlocks.set(ev.index, th)
+            }
             yield { type: 'thinking_delta', text: ev.delta.thinking }
+          } else if (ev.delta.type === 'signature_delta' && ev.delta.signature) {
+            if (typeof ev.index === 'number') {
+              const th = thinkingBlocks.get(ev.index) ?? { thinking: '', signature: '' }
+              th.signature += ev.delta.signature
+              thinkingBlocks.set(ev.index, th)
+            }
           } else if (ev.delta.type === 'text_delta' && ev.delta.text) {
             yield { type: 'text_delta', text: ev.delta.text }
           } else if (
@@ -454,6 +489,15 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
             if (tb) tb.partialJson += ev.delta.partial_json
           }
         } else if (ev.type === 'content_block_stop' && typeof ev.index === 'number') {
+          const th = thinkingBlocks.get(ev.index)
+          if (th) {
+            thinkingBlocks.delete(ev.index)
+            yield {
+              type: 'thinking_complete',
+              text: th.thinking,
+              opaqueSignature: th.signature || undefined,
+            }
+          }
           const tb = toolBlocks.get(ev.index)
           if (tb) {
             toolBlocks.delete(ev.index)
@@ -472,6 +516,13 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
         }
       }
 
+      for (const th of thinkingBlocks.values()) {
+        yield {
+          type: 'thinking_complete',
+          text: th.thinking,
+          opaqueSignature: th.signature || undefined,
+        }
+      }
       // Flush any tool blocks if stream closed before content_block_stop
       for (const tb of toolBlocks.values()) {
         let input: Record<string, unknown> = {}
@@ -491,7 +542,7 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
     const body = (await res.json()) as {
       content?: Array<
         | { type: 'text'; text: string }
-        | { type: 'thinking'; thinking: string }
+        | { type: 'thinking'; thinking: string; signature?: string }
         | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
       >
       stop_reason?: string
@@ -500,8 +551,14 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
 
     for (const block of body.content ?? []) {
       if (block.type === 'text') yield { type: 'text_delta', text: block.text }
-      else if (block.type === 'thinking') yield { type: 'thinking_delta', text: block.thinking }
-      else if (block.type === 'tool_use') {
+      else if (block.type === 'thinking') {
+        yield { type: 'thinking_delta', text: block.thinking }
+        yield {
+          type: 'thinking_complete',
+          text: block.thinking,
+          opaqueSignature: block.signature,
+        }
+      } else if (block.type === 'tool_use') {
         yield { type: 'tool_call_complete', id: block.id, name: block.name, input: block.input }
       }
     }

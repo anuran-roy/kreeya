@@ -30,6 +30,10 @@ export class ApprovalBrokerService extends Service {
   constructor(
     ctx: Context,
     private readonly onApprovalRequested?: (approval: PendingApproval) => void,
+    private readonly opts?: {
+      hasAttachedClient?: (sessionId: string) => boolean
+      defaultTimeoutMs?: number
+    },
   ) {
     super(ctx, 'approvalBroker')
   }
@@ -52,6 +56,14 @@ export class ApprovalBrokerService extends Service {
     }
   }
 
+  clearAll() {
+    this.sessionGrants.clear()
+    for (const [id, entry] of [...this.pending.entries()]) {
+      this.pending.delete(id)
+      entry.resolve('deny-once')
+    }
+  }
+
   listPending(sessionId?: string): PendingApproval[] {
     const items = [...this.pending.values()].map(
       ({ approvalId, sessionId: sid, tool, command, reason }) => ({
@@ -71,6 +83,7 @@ export class ApprovalBrokerService extends Service {
     command: string
     reason: string
     signal?: AbortSignal
+    timeoutMs?: number
   }): Promise<{ approvalId: string; decision: ApprovalDecision }> {
     if (params.signal?.aborted) {
       return Promise.resolve({
@@ -84,6 +97,12 @@ export class ApprovalBrokerService extends Service {
         decision: 'allow-session',
       })
     }
+    if (this.opts?.hasAttachedClient && !this.opts.hasAttachedClient(params.sessionId)) {
+      return Promise.resolve({
+        approvalId: `headless_${crypto.randomUUID().slice(0, 8)}`,
+        decision: 'deny-once',
+      })
+    }
 
     const approvalId = `appr_${crypto.randomUUID().slice(0, 8)}`
     const info: PendingApproval = {
@@ -93,19 +112,35 @@ export class ApprovalBrokerService extends Service {
       command: params.command,
       reason: params.reason,
     }
+    const timeoutMs = params.timeoutMs ?? this.opts?.defaultTimeoutMs ?? 120_000
 
     return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        if (timer) clearTimeout(timer)
+        params.signal?.removeEventListener('abort', onAbort)
+      }
       const onAbort = () => {
         if (this.pending.delete(approvalId)) {
+          cleanup()
           resolve({ approvalId, decision: 'deny-once' })
         }
       }
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              if (this.pending.delete(approvalId)) {
+                cleanup()
+                resolve({ approvalId, decision: 'deny-once' })
+              }
+            }, timeoutMs)
+          : null
+      timer?.unref?.()
       params.signal?.addEventListener('abort', onAbort, { once: true })
 
       this.pending.set(approvalId, {
         ...info,
         resolve: (decision) => {
-          params.signal?.removeEventListener('abort', onAbort)
+          cleanup()
           if (decision === 'allow-session') {
             let set = this.sessionGrants.get(params.sessionId)
             if (!set) {
@@ -117,7 +152,7 @@ export class ApprovalBrokerService extends Service {
           resolve({ approvalId, decision })
         },
         reject: (err) => {
-          params.signal?.removeEventListener('abort', onAbort)
+          cleanup()
           reject(err)
         },
       })

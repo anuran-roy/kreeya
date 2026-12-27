@@ -32,6 +32,10 @@ export class QuestionBrokerService extends Service {
   constructor(
     ctx: Context,
     private readonly onQuestionRequested?: (q: PendingQuestion) => void,
+    private readonly opts?: {
+      hasAttachedClient?: (sessionId: string) => boolean
+      defaultTimeoutMs?: number
+    },
   ) {
     super(ctx, 'questionBroker')
   }
@@ -58,15 +62,26 @@ export class QuestionBrokerService extends Service {
     }
   }
 
+  clearAll() {
+    for (const [id, entry] of [...this.pending.entries()]) {
+      this.pending.delete(id)
+      entry.resolve({ questionId: id, selectedOptions: [], cancelled: true })
+    }
+  }
+
   askUser(params: {
     sessionId: string
     question: string
     options: string[]
     multiSelect?: boolean
     signal?: AbortSignal
+    timeoutMs?: number
   }): Promise<QuestionAnswer> {
     const questionId = `ask_${crypto.randomUUID().slice(0, 8)}`
     if (params.signal?.aborted) {
+      return Promise.resolve({ questionId, selectedOptions: [], cancelled: true })
+    }
+    if (this.opts?.hasAttachedClient && !this.opts.hasAttachedClient(params.sessionId)) {
       return Promise.resolve({ questionId, selectedOptions: [], cancelled: true })
     }
 
@@ -77,19 +92,35 @@ export class QuestionBrokerService extends Service {
       options: [...params.options],
       multiSelect: Boolean(params.multiSelect),
     }
+    const timeoutMs = params.timeoutMs ?? this.opts?.defaultTimeoutMs ?? 120_000
 
     return new Promise((resolve) => {
+      const cleanup = () => {
+        if (timer) clearTimeout(timer)
+        params.signal?.removeEventListener('abort', onAbort)
+      }
       const onAbort = () => {
         if (this.pending.delete(questionId)) {
+          cleanup()
           resolve({ questionId, selectedOptions: [], cancelled: true })
         }
       }
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              if (this.pending.delete(questionId)) {
+                cleanup()
+                resolve({ questionId, selectedOptions: [], cancelled: true })
+              }
+            }, timeoutMs)
+          : null
+      timer?.unref?.()
       params.signal?.addEventListener('abort', onAbort, { once: true })
 
       this.pending.set(questionId, {
         ...info,
         resolve: (answer) => {
-          params.signal?.removeEventListener('abort', onAbort)
+          cleanup()
           resolve(answer)
         },
       })

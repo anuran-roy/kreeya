@@ -57,6 +57,7 @@ export class UsageLedgerService extends Service {
 
 export class CheckpointManager {
   private readonly refs: Array<{ turn: number; ref: string; sha: string }> = []
+  private hydrated = false
 
   constructor(
     private readonly sessionId: string,
@@ -69,6 +70,32 @@ export class CheckpointManager {
       return runHardenedWorktreeGit(this.worktreeGitDir, this.worktreePath, args, env)
     }
     return runHardenedGit(this.worktreePath, args, env)
+  }
+
+  async hydrateFromGitRefs(): Promise<void> {
+    if (this.hydrated) return
+    this.hydrated = true
+    const prefix = `refs/kreeya/sessions/${this.sessionId}/`
+    try {
+      const { stdout } = await this.git([
+        'for-each-ref',
+        '--format=%(refname) %(objectname)',
+        prefix,
+      ])
+      const existingByRef = new Set(this.refs.map((r) => r.ref))
+      for (const line of stdout.split('\n')) {
+        const trimmed = line.trim()
+        if (!trimmed) continue
+        const [ref, sha] = trimmed.split(/\s+/)
+        if (!ref || !sha || existingByRef.has(ref)) continue
+        const m = /\/turn-(\d+)$/.exec(ref)
+        if (!m) continue
+        this.refs.push({ turn: Number.parseInt(m[1], 10), ref, sha })
+      }
+      this.refs.sort((a, b) => a.turn - b.turn)
+    } catch {
+      // Ignore if repo has no checkpoint refs yet
+    }
   }
 
   async createCheckpoint(turn: number): Promise<{ ref: string; sha: string }> {
@@ -104,12 +131,16 @@ export class CheckpointManager {
   }
 
   async undo(turns = 1): Promise<{ ref: string; sha: string } | null> {
+    await this.hydrateFromGitRefs()
     if (this.refs.length === 0) return null
     const targetIdx = Math.max(0, this.refs.length - turns)
     const target = this.refs[targetIdx]
     await this.git(['checkout', target.sha, '--', '.'])
     await this.git(['clean', '-fd'])
-    this.refs.splice(targetIdx)
+    const removed = this.refs.splice(targetIdx)
+    for (const item of removed) {
+      await this.git(['update-ref', '-d', item.ref]).catch(() => {})
+    }
     return { ref: target.ref, sha: target.sha }
   }
 }
