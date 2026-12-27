@@ -202,6 +202,22 @@ export class KreeyaDaemon {
         initialSnapshot: this.config.getSnapshot(),
         rehydratedState: state,
         turnHandler: this.turnHandler,
+        onSubagentUpdate: (subagent) => {
+          this.pushToSessionClients(state.sessionId, {
+            event: 'subagent_update',
+            rootSessionId: state.sessionId,
+            subagent,
+          })
+        },
+        onSubagentDelta: (subagentId, kind, text) => {
+          this.pushToSessionClients(state.sessionId, {
+            event: 'subagent_delta',
+            rootSessionId: state.sessionId,
+            subagentId,
+            kind,
+            text,
+          })
+        },
       })
       this.registerSessionHelpers(session)
     }
@@ -332,6 +348,7 @@ export class KreeyaDaemon {
   }
 
   async createSession(repoRoot: string, sessionId?: string): Promise<ManagedSession> {
+    let resolvedId = sessionId ?? ''
     const session = await ManagedSession.create({
       rootCtx: this.rootCtx,
       kreeyaHome: this.kreeyaHome,
@@ -339,7 +356,26 @@ export class KreeyaDaemon {
       sessionId,
       initialSnapshot: this.config.getSnapshot(),
       turnHandler: this.turnHandler,
+      onSubagentUpdate: (subagent) => {
+        const rootId = resolvedId || subagent.rootSessionId
+        this.pushToSessionClients(rootId, {
+          event: 'subagent_update',
+          rootSessionId: rootId,
+          subagent,
+        })
+      },
+      onSubagentDelta: (subagentId, kind, text) => {
+        const rootId = resolvedId || session.sessionId
+        this.pushToSessionClients(rootId, {
+          event: 'subagent_delta',
+          rootSessionId: rootId,
+          subagentId,
+          kind,
+          text,
+        })
+      },
     })
+    resolvedId = session.sessionId
     this.registerSessionHelpers(session)
     return session
   }
@@ -476,6 +512,22 @@ export class KreeyaDaemon {
           ? persistedState
           : { ...persistedState, worktreePath: undefined as unknown as string },
         turnHandler: this.turnHandler,
+        onSubagentUpdate: (subagent) => {
+          this.pushToSessionClients(persistedState.sessionId, {
+            event: 'subagent_update',
+            rootSessionId: persistedState.sessionId,
+            subagent,
+          })
+        },
+        onSubagentDelta: (subagentId, kind, text) => {
+          this.pushToSessionClients(persistedState.sessionId, {
+            event: 'subagent_delta',
+            rootSessionId: persistedState.sessionId,
+            subagentId,
+            kind,
+            text,
+          })
+        },
       })
       this.registerSessionHelpers(session)
     }
@@ -542,6 +594,20 @@ export class KreeyaDaemon {
                 .map((s) => `${s.sessionId} (${s.status}, turns=${s.turnCount})`)
                 .join('\n')
             : 'No saved sessions found.',
+      }
+    })
+
+    registry.register('agents', async () => {
+      const subagents = session.listSubagents()
+      return {
+        kind: 'control',
+        openModal: 'agents',
+        output:
+          subagents.length > 0
+            ? subagents
+                .map((a) => `${a.sessionId} [${a.status}] (${a.mode}${a.role ? `/${a.role}` : ''}) — ${a.task}`)
+                .join('\n')
+            : 'No subagents spawned in this session yet.',
       }
     })
 
@@ -1060,6 +1126,32 @@ export class KreeyaDaemon {
           const interrupted = await s.interrupt(req.reason ?? 'user interrupted')
           this.pushToSessionClients(s.sessionId, this.buildUiStateSync(s))
           return { ok: true, data: { sessionId: s.sessionId, interrupted } }
+        }
+
+        case 'list_subagents': {
+          const s = this.sessions.get(req.sessionId)
+          if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
+          return { ok: true, data: { subagents: s.listSubagents() } }
+        }
+
+        case 'get_subagent': {
+          const s = this.sessions.get(req.sessionId)
+          if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
+          const detail = s.getSubagent(req.subagentId)
+          if (!detail) {
+            return { ok: false, error: `Unknown subagent: ${req.subagentId}`, code: 'NOT_FOUND' }
+          }
+          return { ok: true, data: detail }
+        }
+
+        case 'interrupt_subagent': {
+          const s = this.sessions.get(req.sessionId)
+          if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
+          const interrupted = s.interruptSubagent(
+            req.subagentId,
+            req.reason ?? 'user interrupted subagent',
+          )
+          return { ok: true, data: { subagentId: req.subagentId, interrupted } }
         }
 
         case 'slash': {

@@ -23,6 +23,22 @@ export const SavedSessionSummarySchema = z.object({
 
 export type SavedSessionSummary = z.infer<typeof SavedSessionSummarySchema>
 
+export const SubagentSummarySchema = z.object({
+  sessionId: z.string(),
+  parentSessionId: z.string(),
+  rootSessionId: z.string(),
+  depth: z.number().int().nonnegative(),
+  mode: z.enum(['readonly', 'isolated-write']),
+  role: z.enum(['coder', 'reviewer']).optional(),
+  task: z.string(),
+  status: z.enum(['running', 'completed', 'interrupted']),
+  startedAt: z.string(),
+  updatedAt: z.string(),
+  outputPreview: z.string(),
+})
+
+export type SubagentSummary = z.infer<typeof SubagentSummarySchema>
+
 export const IpcRequestSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('ping') }),
   z.object({
@@ -50,6 +66,21 @@ export const IpcRequestSchema = z.discriminatedUnion('op', [
   z.object({
     op: z.literal('interrupt_turn'),
     sessionId: z.string(),
+    reason: z.string().optional(),
+  }),
+  z.object({
+    op: z.literal('list_subagents'),
+    sessionId: z.string(),
+  }),
+  z.object({
+    op: z.literal('get_subagent'),
+    sessionId: z.string(),
+    subagentId: z.string(),
+  }),
+  z.object({
+    op: z.literal('interrupt_subagent'),
+    sessionId: z.string(),
+    subagentId: z.string(),
     reason: z.string().optional(),
   }),
   z.object({
@@ -216,6 +247,18 @@ export type DaemonPushEvent =
       diff: string
       addedLines: number
       removedLines: number
+    }
+  | {
+      event: 'subagent_update'
+      rootSessionId: string
+      subagent: SubagentSummary
+    }
+  | {
+      event: 'subagent_delta'
+      rootSessionId: string
+      subagentId: string
+      kind: 'text' | 'thinking'
+      text: string
     }
   | {
       event: 'control_alert'

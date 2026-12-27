@@ -20,6 +20,7 @@ import {
 import { dispatchCliInput } from './commands'
 import { KreeyaIpcClient } from './ipc-client'
 import { ApiKeyModalController } from './tui/api-key-modal'
+import { AgentsModalController, SubagentInspectController } from './tui/agents-modal'
 import { AutoSuggestEngine } from './tui/auto-suggest'
 import { copyToClipboard } from './tui/clipboard'
 import { HistoryEntry, PromptHistoryNavigator } from './tui/history-navigator'
@@ -424,6 +425,87 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   sessionsModalBox.add(sessionsSearchBox)
   sessionsModalBox.add(sessionsModalText)
 
+  // Centered Subagents Dialog (/agents, zIndex 120)
+  const agentsModalBox = new BoxRenderable(renderer, {
+    id: 'kreeya-agents-modal',
+    position: 'absolute',
+    zIndex: 120,
+    top: '12%',
+    left: '8%',
+    width: '84%',
+    height: '74%',
+    flexDirection: 'column',
+    border: true,
+    borderStyle: 'double',
+    borderColor: activeTheme.colors.accent,
+    backgroundColor: activeTheme.colors.surface,
+    title: 'Subagents (Enter inspect · Esc close)',
+    padding: 1,
+    visible: false,
+  })
+  const agentsModalText = new TextRenderable(renderer, {
+    id: 'kreeya-agents-modal-text',
+    content: '',
+    fg: activeTheme.colors.text,
+  })
+  agentsModalBox.add(agentsModalText)
+
+  // Full-area Read-Only Subagent Progress View (replaces transcript + hides prompt box)
+  const subagentInspectBox = new BoxRenderable(renderer, {
+    id: 'kreeya-subagent-inspect',
+    flexGrow: 1,
+    width: '100%',
+    flexDirection: 'column',
+    visible: false,
+  })
+  const subagentInspectHeaderBox = new BoxRenderable(renderer, {
+    id: 'kreeya-subagent-inspect-header-box',
+    height: 1,
+    width: '100%',
+    backgroundColor: activeTheme.colors.surface,
+    paddingLeft: 1,
+    paddingRight: 1,
+  })
+  const subagentInspectHeaderText = new TextRenderable(renderer, {
+    id: 'kreeya-subagent-inspect-header-text',
+    content: '',
+    fg: activeTheme.colors.warning,
+  })
+  subagentInspectHeaderBox.add(subagentInspectHeaderText)
+
+  const subagentInspectScroll = new ScrollBoxRenderable(renderer, {
+    id: 'kreeya-subagent-inspect-scroll',
+    flexGrow: 1,
+    width: '100%',
+    scrollY: true,
+    scrollX: false,
+    stickyScroll: true,
+    stickyStart: 'bottom',
+    paddingLeft: 1,
+    paddingRight: 1,
+    paddingTop: 1,
+  })
+  const subagentThinkingNode = new TextRenderable(renderer, {
+    id: 'kreeya-subagent-thinking',
+    width: '100%',
+    flexShrink: 0,
+    content: '',
+    fg: activeTheme.colors.thinkingText,
+    visible: false,
+  })
+  const subagentOutputNode = createStreamingMarkdownRenderable({
+    renderer,
+    id: 'kreeya-subagent-output',
+    content: '',
+    streaming: false,
+    theme: activeTheme,
+    syntaxStyle: activeSyntaxStyle,
+  })
+  subagentInspectScroll.add(subagentThinkingNode)
+  subagentInspectScroll.add(subagentOutputNode)
+  subagentInspectBox.add(subagentInspectHeaderBox)
+  subagentInspectBox.add(subagentInspectScroll)
+
   // Nested API Key Dialog (zIndex 130 — opens over Model Picker when provider has no key)
   const apiKeyModalBox = new BoxRenderable(renderer, {
     id: 'kreeya-apikey-modal',
@@ -582,6 +664,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   rootContainer.add(topBar)
   rootContainer.add(transcriptBox)
+  rootContainer.add(subagentInspectBox)
   rootContainer.add(loaderBar)
   rootContainer.add(suggestBox)
   rootContainer.add(inputBox)
@@ -589,6 +672,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   rootContainer.add(settingsModalBox)
   rootContainer.add(modelPickerBox)
   rootContainer.add(sessionsModalBox)
+  rootContainer.add(agentsModalBox)
   rootContainer.add(apiKeyModalBox)
   rootContainer.add(approvalModalBox)
   rootContainer.add(questionModalBox)
@@ -598,6 +682,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let settingsCtrl: SettingsModalController | null = null
   let modelPickerCtrl: ModelPickerController | null = null
   let sessionsCtrl: SessionsModalController | null = null
+  let agentsCtrl: AgentsModalController | null = null
+  let subagentInspectCtrl: SubagentInspectController | null = null
   let apiKeyCtrl: ApiKeyModalController | null = null
   let questionCtrl: QuestionModalController | null = null
   let modalStatusMsg = ''
@@ -635,6 +721,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     })
     if (copiedToast) {
       footerText.content = copiedToast
+    } else if (subagentInspectCtrl && subagentInspectBox.visible) {
+      footerText.content = subagentInspectCtrl.renderFooter(termWidth)
     } else {
       footerText.content = formatResponsiveFooterBar({
         model: activeModel,
@@ -643,6 +731,14 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         busy,
         width: termWidth,
       })
+    }
+    if (subagentInspectCtrl && subagentInspectBox.visible) {
+      subagentInspectHeaderText.content = subagentInspectCtrl.renderHeader(termWidth)
+    }
+    if (agentsCtrl && agentsModalBox.visible) {
+      const innerWidth = Math.max(48, Math.floor(termWidth * 0.84) - 4)
+      const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.74) - 8)
+      agentsModalText.content = agentsCtrl.renderContent(innerWidth, maxVisibleRows)
     }
     if (settingsCtrl && settingsModalBox.visible) {
       const innerWidth = Math.max(40, Math.floor(termWidth * 0.84) - 6)
@@ -692,7 +788,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     const lineCount = popup ? popup.split('\n').length : 0
     suggestBox.height = Math.max(3, Math.min(16, lineCount + 2))
     suggestText.content = popup
-    suggestBox.visible = autoSuggest.isOpen && !settingsModalBox.visible
+    suggestBox.visible =
+      autoSuggest.isOpen &&
+      !settingsModalBox.visible &&
+      !agentsModalBox.visible &&
+      !subagentInspectBox.visible
     renderer.requestRender()
   }
 
@@ -735,6 +835,13 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     sessionsModalBox.backgroundColor = theme.colors.surface
     sessionsSearchBox.borderColor = theme.colors.borderFocused
     sessionsModalText.fg = theme.colors.text
+    agentsModalBox.borderColor = theme.colors.accent
+    agentsModalBox.backgroundColor = theme.colors.surface
+    agentsModalText.fg = theme.colors.text
+    subagentInspectHeaderBox.backgroundColor = theme.colors.surface
+    subagentInspectHeaderText.fg = theme.colors.warning
+    subagentThinkingNode.fg = theme.colors.thinkingText
+    subagentOutputNode.syntaxStyle = activeSyntaxStyle
     apiKeyModalBox.borderColor = theme.colors.warning
     apiKeyModalBox.backgroundColor = theme.colors.surface
     apiKeyInputBox.borderColor = theme.colors.borderFocused
@@ -1182,7 +1289,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     loaderStartedAt = Date.now()
     loaderFrame = 0
     loaderPhase = 'thinking'
-    loaderBar.visible = true
+    loaderBar.visible = !subagentInspectBox.visible
     renderLoaderFrame()
     if (loaderTimer) clearInterval(loaderTimer)
     loaderTimer = setInterval(() => {
@@ -1356,6 +1463,35 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         options: ev.options,
         multiSelect: ev.multiSelect,
       })
+    } else if (ev.event === 'subagent_update') {
+      if (agentsCtrl && agentsModalBox.visible) {
+        agentsCtrl.upsertSubagent(ev.subagent)
+        refreshChrome()
+      }
+      if (subagentInspectCtrl && subagentInspectCtrl.summary.sessionId === ev.subagent.sessionId) {
+        subagentInspectCtrl.applyUpdate(ev.subagent)
+        if (ev.subagent.status !== 'running') {
+          subagentOutputNode.streaming = false
+          subagentOutputNode.content =
+            subagentInspectCtrl.output || '(subagent finished with no text output)'
+        }
+        refreshChrome()
+      }
+    } else if (ev.event === 'subagent_delta') {
+      if (subagentInspectCtrl && subagentInspectCtrl.summary.sessionId === ev.subagentId) {
+        subagentInspectCtrl.appendDelta(ev.kind, ev.text)
+        if (ev.kind === 'thinking') {
+          subagentThinkingNode.content = `┄ thinking ┄\n${subagentInspectCtrl.thinking}\n`
+          subagentThinkingNode.visible =
+            activeUiPrefs.showThinking || subagentInspectCtrl.output.length === 0
+        } else {
+          subagentThinkingNode.visible =
+            activeUiPrefs.showThinking && subagentInspectCtrl.thinking.length > 0
+          subagentOutputNode.streaming = subagentInspectCtrl.summary.status === 'running'
+          subagentOutputNode.content = subagentInspectCtrl.output
+        }
+        refreshChrome()
+      }
     } else if (ev.event === 'control_alert') {
       appendTranscript('error', `[${ev.level}] ${ev.reason}`)
     }
@@ -1435,6 +1571,75 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       undefined,
       `Started new session ${created.sessionId}.`,
     )
+  }
+
+  const closeAgentsModal = () => {
+    agentsModalBox.visible = false
+    agentsCtrl = null
+    if (!subagentInspectBox.visible) {
+      promptInput.focus()
+    }
+    refreshChrome()
+    renderer.requestRender()
+  }
+
+  const openAgentsModal = async () => {
+    const listed = await opts.client
+      .listSubagents(appState.session.sessionId)
+      .catch(() => ({ subagents: [] }))
+    agentsCtrl = new AgentsModalController(listed.subagents)
+    agentsModalBox.visible = true
+    suggestBox.visible = false
+    promptInput.blur()
+    refreshChrome()
+    renderer.requestRender()
+  }
+
+  const openSubagentInspectView = async (subagentId: string) => {
+    try {
+      const detail = await opts.client.getSubagent(appState.session.sessionId, subagentId)
+      agentsModalBox.visible = false
+      agentsCtrl = null
+      subagentInspectCtrl = new SubagentInspectController(detail)
+      transcriptBox.visible = false
+      loaderBar.visible = false
+      suggestBox.visible = false
+      inputBox.visible = false
+      promptInput.blur()
+      subagentInspectBox.visible = true
+
+      subagentThinkingNode.content = detail.thinking
+        ? `┄ thinking ┄\n${detail.thinking}\n`
+        : ''
+      subagentThinkingNode.visible =
+        detail.thinking.length > 0 &&
+        (activeUiPrefs.showThinking || detail.output.length === 0)
+      subagentOutputNode.streaming = detail.summary.status === 'running'
+      subagentOutputNode.content =
+        detail.output ||
+        (detail.summary.status === 'running'
+          ? '_Waiting for subagent output…_'
+          : '(no text output)')
+
+      refreshChrome()
+      renderer.requestRender()
+    } catch (err) {
+      if (agentsCtrl) {
+        agentsCtrl.statusMessage = `Failed to load subagent: ${(err as Error).message}`
+        refreshChrome()
+      }
+    }
+  }
+
+  const closeSubagentInspectView = () => {
+    subagentInspectCtrl = null
+    subagentInspectBox.visible = false
+    transcriptBox.visible = true
+    loaderBar.visible = busy
+    inputBox.visible = true
+    promptInput.focus()
+    refreshChrome()
+    renderer.requestRender()
   }
 
   const closeSessionsModal = () => {
@@ -1767,6 +1972,75 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         return
       }
 
+      // Subagents Dialog (/agents, zIndex 120)
+      if (agentsModalBox.visible && agentsCtrl) {
+        const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.74) - 8)
+        if (key.name === 'escape') {
+          closeAgentsModal()
+          return
+        }
+        if (key.name === 'up') {
+          agentsCtrl.moveSelection(-1, maxVisibleRows)
+          refreshChrome()
+          return
+        }
+        if (key.name === 'down') {
+          agentsCtrl.moveSelection(1, maxVisibleRows)
+          refreshChrome()
+          return
+        }
+        if (key.name === 'return' || key.name === 'enter') {
+          const selected = agentsCtrl.getSelected()
+          if (selected) {
+            await openSubagentInspectView(selected.sessionId)
+          }
+          return
+        }
+        return
+      }
+
+      // Read-only Subagent Progress View: block all typing; only Esc (interrupt/exit) and scrolling allowed
+      if (subagentInspectBox.visible && subagentInspectCtrl) {
+        const step = Math.max(4, Math.floor((termHeight - 6) / 2))
+        if (key.name === 'escape') {
+          const action = subagentInspectCtrl.handleEscape()
+          if (action === 'interrupt') {
+            refreshChrome()
+            void opts.client
+              .interruptSubagent(
+                appState.session.sessionId,
+                subagentInspectCtrl.summary.sessionId,
+                'user pressed Esc',
+              )
+              .catch(() => {})
+          } else {
+            closeSubagentInspectView()
+          }
+          return
+        }
+        if (key.name === 'pageup' || (key.ctrl && key.name === 'u')) {
+          subagentInspectScroll.scrollBy(-step)
+          renderer.requestRender()
+          return
+        }
+        if (key.name === 'pagedown' || (key.ctrl && key.name === 'd')) {
+          subagentInspectScroll.scrollBy(step)
+          renderer.requestRender()
+          return
+        }
+        if (key.name === 'up') {
+          subagentInspectScroll.scrollBy(-1)
+          renderer.requestRender()
+          return
+        }
+        if (key.name === 'down') {
+          subagentInspectScroll.scrollBy(1)
+          renderer.requestRender()
+          return
+        }
+        return
+      }
+
       // Ctrl+M: open searchable Model Picker directly
       if (key.ctrl && key.name === 'm') {
         openModelPickerModal(settingsModalBox.visible)
@@ -2052,6 +2326,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         openModelPickerModal(false)
       } else if (res.openModal === 'sessions') {
         await openSessionsModal()
+      } else if (res.openModal === 'agents') {
+        await openAgentsModal()
       } else if (res.output) {
         // Avoid duplicating assistant text if it was already rendered live via stream_delta
         if (!hasStreamedTextThisTurn) {
@@ -2109,6 +2385,10 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
     if (text === '/redraw') {
       await redrawTerminal()
+      return
+    }
+    if (text === '/agents') {
+      await openAgentsModal()
       return
     }
     if (text === '/quit' || text === '/exit') {

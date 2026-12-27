@@ -46,6 +46,17 @@ export interface SpawnSubagentOptions {
   kreeyaHome: string
   repoRoot: string
   runner?: SubagentRunner
+  onSpawn?: (info: {
+    sessionId: string
+    spec: SubagentSpec
+    depth: number
+    abort: (reason: string) => void
+  }) => void
+  onComplete?: (info: {
+    sessionId: string
+    interrupted: boolean
+    finalOutput: string
+  }) => void
 }
 
 export async function spawnSubagent(
@@ -249,6 +260,17 @@ export async function spawnSubagent(
       ts: new Date().toISOString(),
     })
 
+    opts?.onSpawn?.({
+      sessionId: childId,
+      spec,
+      depth: parentMeta.depth + 1,
+      abort: (reason: string) => {
+        interrupted = true
+        abortController.abort(reason)
+        parentCtx.sandbox?.killBySession(childId)
+      },
+    })
+
     let finalOutput = ''
     let patchRef: string | undefined
 
@@ -272,6 +294,11 @@ export async function spawnSubagent(
         childState.updatedAt = new Date().toISOString()
         await childStore.writeStateAtomic(childState)
       }
+      opts?.onComplete?.({
+        sessionId: childId,
+        interrupted: interrupted || abortController.signal.aborted,
+        finalOutput,
+      })
     }
 
     await parentCtx.sessionStore?.appendEvent({

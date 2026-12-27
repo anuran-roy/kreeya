@@ -11,6 +11,7 @@ import {
   SavedSessionSummary,
   SessionState,
   SessionTurnResponse,
+  SubagentSummary,
 } from '@kreeya/protocol'
 import { HistoryEntry } from './tui/history-navigator'
 
@@ -124,6 +125,25 @@ export class KreeyaIpcClient {
     reason = 'user interrupted',
   ): Promise<{ sessionId: string; interrupted: boolean }> {
     return this.request({ op: 'interrupt_turn', sessionId, reason }, 5000)
+  }
+
+  listSubagents(sessionId: string): Promise<{ subagents: SubagentSummary[] }> {
+    return this.request({ op: 'list_subagents', sessionId })
+  }
+
+  getSubagent(
+    sessionId: string,
+    subagentId: string,
+  ): Promise<{ summary: SubagentSummary; output: string; thinking: string }> {
+    return this.request({ op: 'get_subagent', sessionId, subagentId })
+  }
+
+  interruptSubagent(
+    sessionId: string,
+    subagentId: string,
+    reason = 'user interrupted subagent',
+  ): Promise<{ subagentId: string; interrupted: boolean }> {
+    return this.request({ op: 'interrupt_subagent', sessionId, subagentId, reason }, 5000)
   }
 
   runShell(

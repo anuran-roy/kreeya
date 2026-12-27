@@ -5,7 +5,7 @@ export interface CommandExecutionResult {
   output: string
   shouldExit?: boolean
   shouldRedraw?: boolean
-  openModal?: 'settings' | 'models' | 'sessions'
+  openModal?: 'settings' | 'models' | 'sessions' | 'agents'
   startNewSession?: boolean
   state?: SessionState
   pendingSkills?: PendingSkillSummary[]
@@ -22,6 +22,7 @@ export const HELP_TEXT = [
   '  /model [provider/id]         View or switch active model',
   '  /status                      Show session, config generation, and breaker status',
   '  /sessions                    Open dialog of recent sessions to resume',
+  '  /agents                      Open dialog to inspect or interrupt subagents',
   '  /new                         Start a brand-new session in the current repo',
   '  /resume <session-id>         Resume a saved session by ID',
   '  /export [path]               Export session transcript to a Markdown file',
@@ -60,6 +61,10 @@ export async function dispatchCliInput(
 
   if (input === '/sessions') {
     return { output: '', openModal: 'sessions' }
+  }
+
+  if (input === '/agents') {
+    return { output: '', openModal: 'agents' }
   }
 
   if (input === '/new') {
@@ -164,7 +169,13 @@ export async function dispatchCliInput(
     const res = await client.slash(sessionId, input)
     return {
       output: res.output ?? '',
-      openModal: res.openModal === 'settings' ? 'settings' : undefined,
+      openModal:
+        res.openModal === 'settings' ||
+        res.openModal === 'models' ||
+        res.openModal === 'sessions' ||
+        res.openModal === 'agents'
+          ? res.openModal
+          : undefined,
     }
   }
 

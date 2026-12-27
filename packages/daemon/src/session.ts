@@ -25,6 +25,7 @@ import {
   KreeyaConfig,
   SessionState,
   SessionTurnResponse,
+  SubagentSummary,
 } from '@kreeya/protocol'
 import { SessionStore } from '@kreeya/session-store'
 import { DiscoveredSkill, SessionSkillsService, SkillRootSpec } from '@kreeya/skills'
@@ -836,6 +837,13 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
   }
 }
 
+export interface SubagentRecord {
+  summary: SubagentSummary
+  output: string
+  thinking: string
+  abort?: (reason: string) => void
+}
+
 export interface ManagedSessionOptions {
   rootCtx: Context
   kreeyaHome: string
@@ -844,6 +852,8 @@ export interface ManagedSessionOptions {
   initialSnapshot: ConfigSnapshot
   rehydratedState?: SessionState
   turnHandler?: TurnHandler
+  onSubagentUpdate?: (subagent: SubagentSummary) => void
+  onSubagentDelta?: (subagentId: string, kind: 'text' | 'thinking', text: string) => void
 }
 
 export class ManagedSession {
@@ -863,10 +873,17 @@ export class ManagedSession {
   private activeTurnPromise: Promise<unknown> | null = null
   private draining = false
   private readonly activeChildren = new Set<string>()
+  private readonly subagents = new Map<string, SubagentRecord>()
   private readonly tailNotices: string[] = []
   private readonly turnHandler: TurnHandler
   private readonly kreeyaHome: string
   private readonly unregisterBus: () => void
+  private readonly onSubagentUpdate?: (subagent: SubagentSummary) => void
+  private readonly onSubagentDelta?: (
+    subagentId: string,
+    kind: 'text' | 'thinking',
+    text: string,
+  ) => void
 
   private constructor(params: {
     sessionId: string
@@ -883,6 +900,8 @@ export class ManagedSession {
     turnHandler: TurnHandler
     kreeyaHome: string
     unregisterBus: () => void
+    onSubagentUpdate?: (subagent: SubagentSummary) => void
+    onSubagentDelta?: (subagentId: string, kind: 'text' | 'thinking', text: string) => void
   }) {
     this.sessionId = params.sessionId
     this.sessionCtx = params.sessionCtx
@@ -898,6 +917,8 @@ export class ManagedSession {
     this.turnHandler = params.turnHandler
     this.kreeyaHome = params.kreeyaHome
     this.unregisterBus = params.unregisterBus
+    this.onSubagentUpdate = params.onSubagentUpdate
+    this.onSubagentDelta = params.onSubagentDelta
   }
 
   static async create(opts: ManagedSessionOptions): Promise<ManagedSession> {
@@ -1091,6 +1112,8 @@ export class ManagedSession {
       turnHandler: opts.turnHandler ?? defaultTurnHandler,
       kreeyaHome: opts.kreeyaHome,
       unregisterBus,
+      onSubagentUpdate: opts.onSubagentUpdate,
+      onSubagentDelta: opts.onSubagentDelta,
     })
 
     return managedRef
@@ -1299,6 +1322,36 @@ export class ManagedSession {
           {
             kreeyaHome: this.kreeyaHome,
             repoRoot: this.workspace.paths.repoRoot,
+            onSpawn: ({ sessionId: childId, spec: childSpec, depth, abort }) => {
+              const now = new Date().toISOString()
+              const summary: SubagentSummary = {
+                sessionId: childId,
+                parentSessionId: this.sessionId,
+                rootSessionId: this.state.rootSessionId,
+                depth,
+                mode: childSpec.mode,
+                role: childSpec.role,
+                task: childSpec.task,
+                status: 'running',
+                startedAt: now,
+                updatedAt: now,
+                outputPreview: '',
+              }
+              this.subagents.set(childId, { summary, output: '', thinking: '', abort })
+              this.onSubagentUpdate?.({ ...summary })
+            },
+            onComplete: ({ sessionId: childId, interrupted, finalOutput }) => {
+              const rec = this.subagents.get(childId)
+              if (!rec) return
+              rec.abort = undefined
+              if (!rec.output && finalOutput) {
+                rec.output = finalOutput
+              }
+              rec.summary.status = interrupted ? 'interrupted' : 'completed'
+              rec.summary.updatedAt = new Date().toISOString()
+              rec.summary.outputPreview = rec.output.replace(/\s+/g, ' ').trim().slice(-140)
+              this.onSubagentUpdate?.({ ...rec.summary })
+            },
             runner: async (rt) => {
               const childOutput = await defaultTurnHandler({
                 sessionId: rt.sessionId,
@@ -1315,6 +1368,16 @@ export class ManagedSession {
                 instructions: rt.childCtx.sessionInstructions?.getLoadedInstructions() ?? [],
                 tailNotices: [],
                 signal: rt.signal,
+                onStreamDelta: (kind, text) => {
+                  const rec = this.subagents.get(rt.sessionId)
+                  if (rec) {
+                    if (kind === 'thinking') rec.thinking += text
+                    else rec.output += text
+                    rec.summary.updatedAt = new Date().toISOString()
+                    rec.summary.outputPreview = rec.output.replace(/\s+/g, ' ').trim().slice(-140)
+                  }
+                  this.onSubagentDelta?.(rt.sessionId, kind, text)
+                },
               })
               return { finalOutput: childOutput }
             },
@@ -1350,6 +1413,43 @@ export class ManagedSession {
       this.activeTurnAbort = null
       this.activeTurnPromise = null
     }
+  }
+
+  listSubagents(): SubagentSummary[] {
+    return [...this.subagents.values()]
+      .map((r) => ({ ...r.summary }))
+      .sort((a, b) => {
+        if (a.status === 'running' && b.status !== 'running') return -1
+        if (a.status !== 'running' && b.status === 'running') return 1
+        return Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
+      })
+  }
+
+  getSubagent(subagentId: string): {
+    summary: SubagentSummary
+    output: string
+    thinking: string
+  } | null {
+    const rec = this.subagents.get(subagentId)
+    if (!rec) return null
+    return {
+      summary: { ...rec.summary },
+      output: rec.output,
+      thinking: rec.thinking,
+    }
+  }
+
+  interruptSubagent(subagentId: string, reason = 'user interrupted subagent'): boolean {
+    const rec = this.subagents.get(subagentId)
+    if (!rec || rec.summary.status !== 'running' || !rec.abort) {
+      return false
+    }
+    rec.abort(reason)
+    rec.abort = undefined
+    rec.summary.status = 'interrupted'
+    rec.summary.updatedAt = new Date().toISOString()
+    this.onSubagentUpdate?.({ ...rec.summary })
+    return true
   }
 
   async interrupt(reason = 'user interrupted'): Promise<boolean> {
