@@ -1165,7 +1165,6 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
   const maxToolRounds = configuredMaxToolCalls === -1 ? Number.POSITIVE_INFINITY : configuredMaxToolCalls
   const MAX_TOKEN_CONTINUATIONS = 3
   let tokenContinuations = 0
-  let overflowCompactions = 0
   let hitRoundLimit = false
   const toolLoopState = new Map<
     string,
@@ -1174,40 +1173,120 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
   let lastToolName = ''
   let consecutiveSameToolCount = 0
 
-  const compactMessagesOnOverflow = (): boolean => {
-    if (messages.length <= 2 || overflowCompactions >= 2) return false
-    overflowCompactions += 1
-    const keepTail = messages.slice(-2)
-    const dropped = messages.slice(0, -2)
-    const bullets = dropped.slice(-12).map((m) => {
-      if (m.role === 'user') {
-        const text = typeof m.content === 'string' ? m.content : m.content.map((c) => c.text).join(' ')
-        return `- user: ${text.replace(/\s+/g, ' ').slice(0, 200)}`
+  const estimateMsgTokens = (m: CanonicalMessage): number => {
+    if (m.role === 'user') {
+      const len =
+        typeof m.content === 'string'
+          ? m.content.length
+          : m.content.reduce((acc, b) => acc + b.text.length, 0)
+      return Math.ceil(len / 4) + 8
+    }
+    if (m.role === 'tool_result') {
+      return Math.ceil((m.name.length + m.output.length) / 4) + 12
+    }
+    const len = m.content.reduce((acc, b) => {
+      if (b.type === 'text' || b.type === 'thinking') return acc + b.text.length
+      return acc + b.name.length + JSON.stringify(b.input).length
+    }, 0)
+    return Math.ceil(len / 4) + 12
+  }
+
+  const estimateTotalTokens = (list: CanonicalMessage[]): number =>
+    list.reduce((sum, m) => sum + estimateMsgTokens(m), 0)
+
+  const formatMessageForSummary = (m: CanonicalMessage): string => {
+    if (m.role === 'user') {
+      const text =
+        typeof m.content === 'string' ? m.content : m.content.map((c) => c.text).join(' ')
+      return `USER: ${text.slice(0, 1200)}`
+    }
+    if (m.role === 'tool_result') {
+      return `TOOL_RESULT(${m.name}${m.isError ? ', error' : ''}): ${m.output.slice(0, 1000)}`
+    }
+    const parts: string[] = []
+    for (const b of m.content) {
+      if (b.type === 'text' && b.text) parts.push(b.text.slice(0, 1200))
+      else if (b.type === 'tool_call')
+        parts.push(`CALL ${b.name}(${JSON.stringify(b.input).slice(0, 300)})`)
+    }
+    return `ASSISTANT: ${parts.join(' | ')}`
+  }
+
+  const compactMessagesOnOverflow = async (): Promise<boolean> => {
+    if (messages.length <= 2) return false
+    const targetTailTokens = Math.max(2_000, Math.floor(spec.contextWindow * 0.25))
+    const maxKeep = Math.max(2, Math.floor(messages.length / 2))
+    let keepCount = 0
+    let tailTokens = 0
+    for (let i = messages.length - 1; i >= 1; i--) {
+      const t = estimateMsgTokens(messages[i])
+      if (keepCount >= 2 && (keepCount >= maxKeep || tailTokens + t > targetTailTokens)) break
+      tailTokens += t
+      keepCount += 1
+    }
+    // Never leave orphaned tool_result at the start of keepTail without its preceding assistant tool_call
+    while (keepCount < messages.length - 1 && messages[messages.length - keepCount]?.role === 'tool_result') {
+      keepCount += 1
+    }
+    const splitIdx = messages.length - keepCount
+    if (splitIdx <= 0) return false
+    const dropped = messages.slice(0, splitIdx)
+    const keepTail = messages.slice(splitIdx)
+
+    const maxTranscriptChars = Math.max(8_000, Math.floor(spec.contextWindow * 0.5) * 4)
+    let transcript = dropped.map(formatMessageForSummary).join('\n\n')
+    if (transcript.length > maxTranscriptChars) {
+      transcript = `${transcript.slice(0, Math.floor(maxTranscriptChars * 0.3))}\n...[truncated]...\n${transcript.slice(-Math.floor(maxTranscriptChars * 0.65))}`
+    }
+
+    let summary = ''
+    try {
+      for await (const ev of sessionCtx.llm.stream({
+        model: spec,
+        systemPrefix:
+          'Summarize the earlier in-turn work concisely so the agent can continue without losing critical state. Preserve: user goal, files read/modified, exact errors or test results, decisions made, and next steps.',
+        messages: [
+          {
+            role: 'user',
+            content: `Summarize these ${dropped.length} earlier messages:\n\n${transcript}`,
+          },
+        ],
+        tools: [],
+        temperature: 0.1,
+        thinkingLevel: 'off',
+        signal: turnCtx.signal,
+      })) {
+        if (ev.type === 'text_delta') summary += ev.text
       }
-      if (m.role === 'tool_result') {
-        return `- tool ${m.name}: ${m.output.replace(/\s+/g, ' ').slice(0, 160)}`
-      }
-      const text = m.content
-        .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
-        .map((b) => b.text)
-        .join(' ')
-      return `- assistant: ${text.replace(/\s+/g, ' ').slice(0, 200)}`
-    })
+      summary = summary.trim()
+    } catch {
+      // Fallback below if the summarization call itself fails
+    }
+
+    if (!summary) {
+      summary = dropped.map((m) => `- ${formatMessageForSummary(m).replace(/\s+/g, ' ').slice(0, 400)}`).join('\n')
+    }
+
     messages.splice(
       0,
       messages.length,
       {
         role: 'user',
-        content: `[Auto-compacted ${dropped.length} earlier messages after context_overflow]\n${bullets.join('\n')}`,
+        content: `[In-turn context compacted (${dropped.length} earlier messages summarized)]\n${summary}`,
       },
       ...keepTail,
     )
     return true
   }
 
+  const proactiveBudgetTokens = Math.max(8_000, Math.floor(spec.contextWindow * 0.85))
+
   let fullReply = ''
   try {
     for (let round = 0; round < maxToolRounds; round++) {
+      if (messages.length > 4 && estimateTotalTokens(messages) > proactiveBudgetTokens) {
+        await compactMessagesOnOverflow()
+      }
       let roundText = ''
       let roundStopReason: 'stop' | 'tool_use' | 'max_tokens' | 'aborted' = 'stop'
       const roundToolCalls: Array<{ id: string; name: string; input: Record<string, unknown> }> = []
@@ -1261,7 +1340,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
             !retriedOverflow &&
             !roundText &&
             roundToolCalls.length === 0 &&
-            compactMessagesOnOverflow()
+            (await compactMessagesOnOverflow())
           ) {
             retriedOverflow = true
             continue
