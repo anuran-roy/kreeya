@@ -958,7 +958,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     questionOtherInput.blur()
     questionOtherBox.visible = false
     questionModalBox.visible = false
-    promptInput.focus()
+    focusPromptDeferred()
     await opts.client.respondQuestion(submission).catch(() => {})
     const summary = submission.cancelled
       ? 'Question cancelled.'
@@ -1515,6 +1515,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           command: first.command,
           reason: first.reason,
         }
+        promptInput.blur()
         refreshChrome()
       } else if (conn.initialSync.pendingQuestions.length > 0) {
         openQuestionModal(conn.initialSync.pendingQuestions[0])
@@ -1576,12 +1577,21 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     )
   }
 
+  const focusPromptDeferred = () => {
+    setImmediate(() => {
+      if (shuttingDown) return
+      const front = resolveFrontmostLayer(getUiLayers())
+      if (!front || front.id === 'mainWorkspace' || front.id === 'suggest') {
+        promptInput.focus()
+        renderer.requestRender()
+      }
+    })
+  }
+
   const closeAgentsModal = () => {
     agentsModalBox.visible = false
     agentsCtrl = null
-    if (!subagentInspectBox.visible) {
-      promptInput.focus()
-    }
+    focusPromptDeferred()
     refreshChrome()
     renderer.requestRender()
   }
@@ -1649,7 +1659,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     sessionsModalBox.visible = false
     sessionsCtrl = null
     sessionsSearchInput.blur()
-    promptInput.focus()
+    focusPromptDeferred()
     refreshChrome()
     renderer.requestRender()
   }
@@ -2137,11 +2147,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           const current = pendingApproval
           pendingApproval = null
           approvalModalBox.visible = false
-          if (!subagentInspectBox.visible) {
-            promptInput.focus()
-          }
           await opts.client.respondApproval(current.approvalId, decision).catch(() => {})
           appendTranscript('system', `Approval ${current.approvalId}: ${decision}`)
+          focusPromptDeferred()
           refreshChrome()
           renderer.requestRender()
         }
