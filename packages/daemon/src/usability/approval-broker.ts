@@ -1,4 +1,6 @@
 import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
 import { Context, Service } from 'cordis'
 
 declare module 'cordis' {
@@ -35,10 +37,83 @@ interface PendingEntry extends PendingApproval {
   reject: (err: Error) => void
 }
 
+export interface ProjectAllowlistRule {
+  tool: string
+  prefix: string
+}
+
+export interface ProjectAllowlistFile {
+  version: 1
+  commands: Array<string | ProjectAllowlistRule>
+}
+
+export const PROJECT_ALLOWLIST_REL_PATH = path.join('.kreeya', 'allowlist.json')
+
+const SHELL_CHAIN_RE = /(?:&&|\|\||[;|`\n]|\$\()/
+
+/**
+ * Matches an exact command or a safe whitespace-delimited prefix (e.g. `pnpm test` matches
+ * `pnpm test --watch`) while refusing chained shell payloads (`&&`, `;`, `|`, `$(`, backticks).
+ */
+export function commandMatchesPrefix(command: string, prefix: string): boolean {
+  const cmd = command.trim()
+  const rule = prefix.trim()
+  if (!cmd || !rule) return false
+  if (cmd === rule) return true
+  if (!cmd.startsWith(`${rule} `)) return false
+  const suffix = cmd.slice(rule.length + 1)
+  if (SHELL_CHAIN_RE.test(suffix)) return false
+  return true
+}
+
+export function loadProjectAllowlist(repoRoot: string): ProjectAllowlistRule[] {
+  const filePath = path.join(repoRoot, PROJECT_ALLOWLIST_REL_PATH)
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8')
+    const parsed = JSON.parse(raw) as Partial<ProjectAllowlistFile>
+    if (!Array.isArray(parsed.commands)) return []
+    const rules: ProjectAllowlistRule[] = []
+    for (const entry of parsed.commands) {
+      if (typeof entry === 'string' && entry.trim()) {
+        rules.push({ tool: 'run_shell', prefix: entry.trim() })
+      } else if (
+        entry &&
+        typeof entry === 'object' &&
+        typeof entry.prefix === 'string' &&
+        entry.prefix.trim()
+      ) {
+        rules.push({
+          tool: typeof entry.tool === 'string' && entry.tool.trim() ? entry.tool.trim() : 'run_shell',
+          prefix: entry.prefix.trim(),
+        })
+      }
+    }
+    return rules
+  } catch {
+    return []
+  }
+}
+
+export function saveProjectAllowlistRule(repoRoot: string, tool: string, prefix: string): void {
+  const trimmed = prefix.trim()
+  if (!trimmed) return
+  const existing = loadProjectAllowlist(repoRoot)
+  if (existing.some((r) => r.tool === tool && r.prefix === trimmed)) return
+  existing.push({ tool, prefix: trimmed })
+  existing.sort((a, b) => `${a.tool}:${a.prefix}`.localeCompare(`${b.tool}:${b.prefix}`))
+  const filePath = path.join(repoRoot, PROJECT_ALLOWLIST_REL_PATH)
+  fs.mkdirSync(path.dirname(filePath), { recursive: true })
+  const payload: ProjectAllowlistFile = {
+    version: 1,
+    commands: existing,
+  }
+  fs.writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
+}
+
 export class ApprovalBrokerService extends Service {
   private readonly pending = new Map<string, PendingEntry>()
-  // Session-scoped allow-session grants stay in memory only (never written to config.json)
-  private readonly sessionGrants = new Map<string, Set<string>>()
+  // Session-scoped allow-session prefix grants
+  private readonly sessionGrants = new Map<string, Array<ProjectAllowlistRule>>()
 
   constructor(
     ctx: Context,
@@ -51,12 +126,23 @@ export class ApprovalBrokerService extends Service {
     super(ctx, 'approvalBroker')
   }
 
-  private grantKey(tool: string, command: string): string {
-    return `${tool}::${command.trim()}`
-  }
-
-  hasSessionGrant(sessionId: string, tool: string, command: string): boolean {
-    return this.sessionGrants.get(sessionId)?.has(this.grantKey(tool, command)) ?? false
+  hasSessionGrant(
+    sessionId: string,
+    tool: string,
+    command: string,
+    opts?: { repoRoot?: string; isRepoTrusted?: boolean },
+  ): boolean {
+    const grants = this.sessionGrants.get(sessionId) ?? []
+    if (grants.some((g) => g.tool === tool && commandMatchesPrefix(command, g.prefix))) {
+      return true
+    }
+    if (opts?.repoRoot && opts.isRepoTrusted) {
+      const projectRules = loadProjectAllowlist(opts.repoRoot)
+      if (projectRules.some((r) => r.tool === tool && commandMatchesPrefix(command, r.prefix))) {
+        return true
+      }
+    }
+    return false
   }
 
   clearSession(sessionId: string) {
@@ -95,6 +181,8 @@ export class ApprovalBrokerService extends Service {
     tool: string
     command: string
     reason: string
+    repoRoot?: string
+    isRepoTrusted?: boolean
     signal?: AbortSignal
     timeoutMs?: number
   }): Promise<ApprovalOutcome> {
@@ -105,7 +193,12 @@ export class ApprovalBrokerService extends Service {
         denialReason: 'aborted',
       })
     }
-    if (this.hasSessionGrant(params.sessionId, params.tool, params.command)) {
+    if (
+      this.hasSessionGrant(params.sessionId, params.tool, params.command, {
+        repoRoot: params.repoRoot,
+        isRepoTrusted: params.isRepoTrusted,
+      })
+    ) {
       return Promise.resolve({
         approvalId: `grant_${crypto.randomUUID().slice(0, 8)}`,
         decision: 'allow-session',
@@ -157,12 +250,22 @@ export class ApprovalBrokerService extends Service {
         resolve: (decision, denialReason) => {
           cleanup()
           if (decision === 'allow-session') {
-            let set = this.sessionGrants.get(params.sessionId)
-            if (!set) {
-              set = new Set()
-              this.sessionGrants.set(params.sessionId, set)
+            let list = this.sessionGrants.get(params.sessionId)
+            if (!list) {
+              list = []
+              this.sessionGrants.set(params.sessionId, list)
             }
-            set.add(this.grantKey(params.tool, params.command))
+            const prefix = params.command.trim()
+            if (!list.some((g) => g.tool === params.tool && g.prefix === prefix)) {
+              list.push({ tool: params.tool, prefix })
+            }
+            if (params.repoRoot && params.isRepoTrusted) {
+              try {
+                saveProjectAllowlistRule(params.repoRoot, params.tool, prefix)
+              } catch {
+                // Non-fatal if repoRoot is read-only
+              }
+            }
           }
           resolve({
             approvalId,

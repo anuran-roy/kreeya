@@ -714,6 +714,8 @@ async function executeLlmToolCall(
             tool: 'run_shell',
             command,
             reason: res.decision.reason,
+            repoRoot: extraCtx.sessionCtx.workspace?.paths.repoRoot,
+            isRepoTrusted: extraCtx.isRepoTrusted,
             signal,
           })
           if (approval.decision === 'allow-once' || approval.decision === 'allow-session') {
@@ -1094,6 +1096,8 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
         tool: 'run_shell',
         command,
         reason: res.decision.reason,
+        repoRoot: sessionCtx.workspace?.paths.repoRoot,
+        isRepoTrusted,
         signal: turnCtx.signal,
       })
       if (approval.decision === 'allow-once' || approval.decision === 'allow-session') {
