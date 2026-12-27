@@ -89,6 +89,30 @@ export function buildNonoArgs(
   return args
 }
 
+export interface NonoProbeResult {
+  installed: boolean
+  version?: string
+  binary: string
+}
+
+export function probeNonoBinary(nonoBin = 'nono'): NonoProbeResult {
+  try {
+    const out = execFileSync(nonoBin, ['--version'], {
+      encoding: 'utf8',
+      timeout: 2_000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim()
+    const match = /(\d+\.\d+\.\d+(?:-[^\s]+)?)/.exec(out)
+    return {
+      installed: true,
+      version: match ? match[1] : out.split(/\s+/)[1] || out || undefined,
+      binary: nonoBin,
+    }
+  } catch {
+    return { installed: false, binary: nonoBin }
+  }
+}
+
 function probeNonoSupportsMemoryFlag(nonoBin: string): boolean {
   try {
     execFileSync(
@@ -150,6 +174,7 @@ export class NonoCliSandbox extends Service {
   private readonly supportsDenyFlag: boolean
   private readonly supportsMemoryFlag: boolean
   private readonly toolchainReadPaths: string[]
+  readonly probe: NonoProbeResult
 
   constructor(ctx: Context, opts: NonoCliSandboxOptions = {}) {
     super(ctx, 'sandbox')
@@ -157,9 +182,11 @@ export class NonoCliSandbox extends Service {
       throw new Error(`kreeya supports Linux and macOS only (got ${process.platform})`)
     }
     this.nonoBin = opts.nonoBin ?? 'nono'
+    this.probe = probeNonoBinary(this.nonoBin)
     this.supportsDenyFlag = opts.supportsDenyFlag ?? false
     this.supportsMemoryFlag =
-      opts.supportsMemoryFlag ?? (this.isLinux ? probeNonoSupportsMemoryFlag(this.nonoBin) : false)
+      opts.supportsMemoryFlag ??
+      (this.isLinux && this.probe.installed ? probeNonoSupportsMemoryFlag(this.nonoBin) : false)
     this.toolchainReadPaths = detectToolchainReadPaths()
   }
 

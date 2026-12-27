@@ -188,6 +188,8 @@ export type DaemonPushEvent =
       preferences: Record<string, unknown>
       securitySummary: {
         netBlocked: boolean
+        nonoInstalled?: boolean
+        nonoVersion?: string
         classifierMode: string
         consecutiveBlocks: number
         sessionBlocks: number

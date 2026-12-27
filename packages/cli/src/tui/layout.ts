@@ -152,6 +152,8 @@ export function formatResponsiveTopBar(params: {
   sessionId: string
   status: string
   netBlocked: boolean
+  nonoInstalled?: boolean
+  nonoVersion?: string
   classifierMode: string
   activeSkillsCount: number
   pendingSkillsCount: number
@@ -176,7 +178,12 @@ export function formatResponsiveTopBar(params: {
     rightParts.push(`✓ ${params.activeSkillsCount} skill${params.activeSkillsCount === 1 ? '' : 's'}`)
   }
   if (params.width >= 84) {
-    rightParts.push(params.netBlocked ? 'nono:net-off' : 'nono:net-allow')
+    if (params.nonoInstalled === false) {
+      rightParts.push('nono:MISSING')
+    } else {
+      const ver = params.nonoVersion ? `v${params.nonoVersion}:` : ''
+      rightParts.push(`nono:${ver}${params.netBlocked ? 'net-off' : 'net-allow'}`)
+    }
     rightParts.push(`cls:${params.classifierMode}`)
   }
 

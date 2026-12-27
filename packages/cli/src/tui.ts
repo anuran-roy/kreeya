@@ -80,12 +80,23 @@ export function formatHeaderSummary(
   state: SessionState,
   activeCount: number,
   pendingCount: number,
-  opts?: { netBlocked?: boolean; classifierMode?: string },
+  opts?: {
+    netBlocked?: boolean
+    nonoInstalled?: boolean
+    nonoVersion?: string
+    classifierMode?: string
+  },
 ): string {
+  const sandboxBadge =
+    opts?.nonoInstalled === false
+      ? 'nono:MISSING'
+      : `nono:${opts?.nonoVersion ? `v${opts.nonoVersion}:` : ''}${
+          opts?.netBlocked === false ? 'allow-domains' : 'block-net'
+        }`
   const parts = [
     'kreeya',
     `session:${state.sessionId}`,
-    opts?.netBlocked === false ? 'nono:allow-domains' : 'nono:block-net',
+    sandboxBadge,
     `cls:${opts?.classifierMode ?? 'enforce'}`,
   ]
   if (pendingCount > 0) {
@@ -153,7 +164,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let activeThinking: 'off' | 'low' | 'medium' | 'high' = 'off'
   let activeMaxToolCalls = 50
   let activeClassifierMode: 'off' | 'shadow' | 'enforce' = 'enforce'
-  let activeNetBlocked = true
+  let activeNetBlocked = false
+  let activeNonoInstalled: boolean | undefined = undefined
+  let activeNonoVersion: string | undefined = undefined
   let activeUsage: TokenUsageSummary = {
     inputTokens: 0,
     outputTokens: 0,
@@ -699,6 +712,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     maxToolCalls: activeMaxToolCalls,
     classifierMode: activeClassifierMode,
     netBlocked: activeNetBlocked,
+    nonoInstalled: activeNonoInstalled,
+    nonoVersion: activeNonoVersion,
     activeSkills: appState.activeSkills,
     pendingSkills: appState.pendingSkills,
     statusMessage: modalStatusMsg || undefined,
@@ -716,6 +731,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       sessionId: appState.session.sessionId,
       status: appState.session.status,
       netBlocked: activeNetBlocked,
+      nonoInstalled: activeNonoInstalled,
+      nonoVersion: activeNonoVersion,
       classifierMode: activeClassifierMode,
       activeSkillsCount: appState.activeSkills.length,
       pendingSkillsCount: appState.pendingSkills.length,
@@ -1242,6 +1259,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       })
     }
     activeNetBlocked = ev.securitySummary.netBlocked
+    activeNonoInstalled = ev.securitySummary.nonoInstalled
+    activeNonoVersion = ev.securitySummary.nonoVersion
     if (
       ev.securitySummary.classifierMode === 'off' ||
       ev.securitySummary.classifierMode === 'shadow' ||

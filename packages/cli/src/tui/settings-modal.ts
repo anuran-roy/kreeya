@@ -98,6 +98,8 @@ export interface SettingsModalViewData {
   maxToolCalls?: number
   classifierMode: 'off' | 'shadow' | 'enforce'
   netBlocked: boolean
+  nonoInstalled?: boolean
+  nonoVersion?: string
   activeSkills: ApprovedSkillPin[]
   pendingSkills: PendingSkillSummary[]
   statusMessage?: string
@@ -229,7 +231,10 @@ export class SettingsModalController {
           {
             id: 'sandbox',
             label: 'Sandbox Confinement',
-            value: data.netBlocked ? 'nono (--block-net)' : 'nono (allowDomains)',
+            value:
+              data.nonoInstalled === false
+                ? 'nono (NOT INSTALLED)'
+                : `nono ${data.nonoVersion ? `v${data.nonoVersion} ` : ''}(${data.netBlocked ? '--block-net' : 'allowDomains'})`,
           },
           {
             id: 'breaker',

@@ -206,6 +206,8 @@ export class KreeyaDaemon {
       preferences: snap.config.preferences as unknown as Record<string, unknown>,
       securitySummary: {
         netBlocked: snap.config.security.allowDomains.length === 0,
+        nonoInstalled: this.sandbox.probe.installed,
+        nonoVersion: this.sandbox.probe.version,
         classifierMode: snap.config.rootServices.classifierMode,
         consecutiveBlocks: state.breaker.consecutiveBlocks,
         sessionBlocks: state.breaker.sessionBlocks,
