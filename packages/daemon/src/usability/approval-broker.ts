@@ -9,6 +9,19 @@ declare module 'cordis' {
 
 export type ApprovalDecision = 'allow-once' | 'allow-session' | 'deny-once'
 
+export type ApprovalDenialReason =
+  | 'user-denied'
+  | 'no-approval-channel'
+  | 'timeout'
+  | 'aborted'
+  | 'session-closed'
+
+export interface ApprovalOutcome {
+  approvalId: string
+  decision: ApprovalDecision
+  denialReason?: ApprovalDenialReason
+}
+
 export interface PendingApproval {
   approvalId: string
   sessionId: string
@@ -18,7 +31,7 @@ export interface PendingApproval {
 }
 
 interface PendingEntry extends PendingApproval {
-  resolve: (decision: ApprovalDecision) => void
+  resolve: (decision: ApprovalDecision, denialReason?: ApprovalDenialReason) => void
   reject: (err: Error) => void
 }
 
@@ -51,7 +64,7 @@ export class ApprovalBrokerService extends Service {
     for (const [id, entry] of [...this.pending.entries()]) {
       if (entry.sessionId === sessionId) {
         this.pending.delete(id)
-        entry.resolve('deny-once')
+        entry.resolve('deny-once', 'session-closed')
       }
     }
   }
@@ -60,7 +73,7 @@ export class ApprovalBrokerService extends Service {
     this.sessionGrants.clear()
     for (const [id, entry] of [...this.pending.entries()]) {
       this.pending.delete(id)
-      entry.resolve('deny-once')
+      entry.resolve('deny-once', 'session-closed')
     }
   }
 
@@ -84,11 +97,12 @@ export class ApprovalBrokerService extends Service {
     reason: string
     signal?: AbortSignal
     timeoutMs?: number
-  }): Promise<{ approvalId: string; decision: ApprovalDecision }> {
+  }): Promise<ApprovalOutcome> {
     if (params.signal?.aborted) {
       return Promise.resolve({
         approvalId: `aborted_${crypto.randomUUID().slice(0, 8)}`,
         decision: 'deny-once',
+        denialReason: 'aborted',
       })
     }
     if (this.hasSessionGrant(params.sessionId, params.tool, params.command)) {
@@ -101,6 +115,7 @@ export class ApprovalBrokerService extends Service {
       return Promise.resolve({
         approvalId: `headless_${crypto.randomUUID().slice(0, 8)}`,
         decision: 'deny-once',
+        denialReason: 'no-approval-channel',
       })
     }
 
@@ -122,7 +137,7 @@ export class ApprovalBrokerService extends Service {
       const onAbort = () => {
         if (this.pending.delete(approvalId)) {
           cleanup()
-          resolve({ approvalId, decision: 'deny-once' })
+          resolve({ approvalId, decision: 'deny-once', denialReason: 'aborted' })
         }
       }
       const timer =
@@ -130,7 +145,7 @@ export class ApprovalBrokerService extends Service {
           ? setTimeout(() => {
               if (this.pending.delete(approvalId)) {
                 cleanup()
-                resolve({ approvalId, decision: 'deny-once' })
+                resolve({ approvalId, decision: 'deny-once', denialReason: 'timeout' })
               }
             }, timeoutMs)
           : null
@@ -139,7 +154,7 @@ export class ApprovalBrokerService extends Service {
 
       this.pending.set(approvalId, {
         ...info,
-        resolve: (decision) => {
+        resolve: (decision, denialReason) => {
           cleanup()
           if (decision === 'allow-session') {
             let set = this.sessionGrants.get(params.sessionId)
@@ -149,7 +164,11 @@ export class ApprovalBrokerService extends Service {
             }
             set.add(this.grantKey(params.tool, params.command))
           }
-          resolve({ approvalId, decision })
+          resolve({
+            approvalId,
+            decision,
+            ...(decision === 'deny-once' ? { denialReason: denialReason ?? 'user-denied' } : {}),
+          })
         },
         reject: (err) => {
           cleanup()
@@ -167,7 +186,7 @@ export class ApprovalBrokerService extends Service {
       throw new Error(`No pending approval found: ${approvalId}`)
     }
     this.pending.delete(approvalId)
-    entry.resolve(decision)
+    entry.resolve(decision, decision === 'deny-once' ? 'user-denied' : undefined)
     return {
       approvalId: entry.approvalId,
       sessionId: entry.sessionId,

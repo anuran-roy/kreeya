@@ -177,6 +177,23 @@ function applyProviderConfigOverrides(
   }
 }
 
+function formatApprovalDenialMessage(
+  denialReason?: 'user-denied' | 'no-approval-channel' | 'timeout' | 'aborted' | 'session-closed',
+): string {
+  switch (denialReason) {
+    case 'no-approval-channel':
+      return '[policy:no-approval-channel] Shell command requires approval, but no interactive approval channel is attached (headless run).'
+    case 'timeout':
+      return '[policy:approval-timeout] Shell command approval request timed out with no response.'
+    case 'aborted':
+      return '[policy:aborted] Shell command approval was aborted.'
+    case 'session-closed':
+      return '[policy:session-closed] Session closed before shell command approval was granted.'
+    default:
+      return '[policy:denied-by-user] User denied shell command execution.'
+  }
+}
+
 export function resolveOrSynthesizeModelSpec(
   sessionCtx: Context,
   modelId: string,
@@ -703,7 +720,7 @@ async function executeLlmToolCall(
             res = await tools.shell({ command, intentSummary }, { signal, approvedByUser: true })
           } else {
             return {
-              output: '[policy:denied-by-user] User denied shell command execution.',
+              output: formatApprovalDenialMessage(approval.denialReason),
               isError: true,
             }
           }
@@ -1085,7 +1102,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
           { signal: turnCtx.signal, approvedByUser: true },
         )
       } else {
-        return '[policy:denied-by-user] User denied shell command execution.'
+        return formatApprovalDenialMessage(approval.denialReason)
       }
     }
     if (!res.exec && res.decision.action !== 'allow') {

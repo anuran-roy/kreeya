@@ -141,7 +141,8 @@ describe('Runtime reliability fixes: non-interactive approvals, retries, edit un
     const t0 = Date.now()
     const turn = await client.sendPrompt('headless-1', 'clean build dir')
     expect(Date.now() - t0).toBeLessThan(3000)
-    expect(turn.response).toContain('[policy:denied-by-user]')
+    expect(turn.response).toContain('[policy:no-approval-channel]')
+    expect(turn.response).not.toContain('User denied')
     expect(daemon.approvalBroker.listPending('headless-1')).toHaveLength(0)
 
     // 2. Pending approval with attached client settles cleanly on daemon.stop()
