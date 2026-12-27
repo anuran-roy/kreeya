@@ -3,6 +3,6 @@ audience:
   secondary:
     - "Security engineers auditing kreeya trust boundaries, sandbox confinement, and classifier evaluation"
     - "Contributors adding Cordis services, opt-in workflows, or OpenTUI views"
-last_synced_sha: "a63dd6b"
+last_synced_sha: "da9da58"
 last_synced_date: "2026-12-27"
 ask_audience: false

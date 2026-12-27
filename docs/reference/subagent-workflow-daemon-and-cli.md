@@ -7,13 +7,13 @@ Exports `spawnSubagent` (`packages/subagent/src/spawn.ts`).
 ### `spawnSubagent(parentCtx, parentMeta, parentConfig, spec, rootBreaker, activeChildren, opts?)`
 
 - Accepts `spec: { mode, role?, task, model?, worktreePath?, readOnlyWorktreePath?, policyOverrides? }`. When `spec.model` is set, overrides `childConfig.preferences.model` while preserving monotonic security attenuation.
-- Accepts `opts: { kreeyaHome, repoRoot, existingSessionId?, keepWorktree?, baseSha?, runner?, onSpawn?, onComplete? }`.
+- Accepts `opts: { kreeyaHome, repoRoot, existingSessionId?, keepWorktree?, cleanupSignal?, shouldCleanupWorktree?, baseSha?, runner?, onSpawn?, onComplete? }`.
 - Enforces `maxSubagentDepth` and `maxConcurrentSubagents`.
 - Creates an isolated Cordis child context (`execPolicy`, `sessionStore`, `workspace`, `sessionSkills`, `sessionInstructions`, `tools`).
 - Mounts `ExecPolicyService` with `rootBreaker` rollup and `sandboxEnvelope`.
 - Strips mutating tools when `spec.mode === 'readonly'`.
 - Registers with `ControlBus` and binds parent `ctx.effect()` to abort and reap child PIDs.
-- Captures `worktreePath`, `worktreeGitDir`, `baseSha`, `changedFiles`, `untrackedFiles`, `diff`, and `patchPath` via `runHardenedWorktreeGit`, and retains the worktree when `opts.keepWorktree` is true (returning `cleanupWorktree`).
+- Captures `worktreePath`, `worktreeGitDir`, `baseSha`, `changedFiles`, `untrackedFiles`, `diff`, and `patchPath` via `runHardenedWorktreeGit`. Retains `isolated-write` worktrees by default (`keepWorktree !== false`) until `cleanupSignal` aborts, `shouldCleanupWorktree(info)` returns `true`, or `cleanupWorktree()` is awaited.
 - Persists child state transitions (`running` → `closed` / `interrupted`) in `~/.kreeya/sessions/<child-id>/session.json`.
 
 ---
@@ -54,8 +54,8 @@ Exports `KreeyaDaemon`, `ManagedSession`, `defaultTurnHandler`, `resolveOrSynthe
 ### `ManagedSession`
 
 - `getState(): SessionState`
-- `runTurn(prompt, opts?): Promise<SessionTurnResponse>` — Freezes turn config snapshot, rebuilds history from the latest `compaction_created` boundary (stripping `> tool \`...\`` UI notices via `stripToolNoticeLines`), evaluates fail-closed `isRepoTrusted`, scans turn-boundary skills and instructions, executes `turnHandler` with LLM tools (`read_file`, `glob_files`, `grep_files`, `load_skill`, `git_status`, `git_diff`, `ask_user`, `spawn_subagent`, `message_subagent`, plus trusted-only `write_file`, `edit_file`, `git_commit`, `run_shell`, `apply_subagent_changes`), and persists `session.json` + `events.jsonl`.
-- `listSubagents(): SubagentSummary[]` / `getSubagent(subagentId)` / `interruptSubagent(subagentId, reason?)` / `applySubagentChanges(subagentId)`
+- `runTurn(prompt, opts?): Promise<SessionTurnResponse>` — Freezes turn config snapshot, rebuilds history from the latest `compaction_created` boundary (stripping `> tool \`...\`` UI notices via `stripToolNoticeLines`), evaluates fail-closed `isRepoTrusted`, scans turn-boundary skills and instructions, executes `turnHandler` with LLM tools (`read_file`, `glob_files`, `grep_files`, `load_skill`, `git_status`, `git_diff`, `ask_user`, `spawn_subagent`, `message_subagent`, plus trusted-only `write_file`, `edit_file`, `git_commit`, `run_shell`, `apply_subagent_changes`, `cleanup_subagent`), and persists `session.json` + `events.jsonl`.
+- `listSubagents(): SubagentSummary[]` / `getSubagent(subagentId)` / `interruptSubagent(subagentId, reason?)` / `applySubagentChanges(subagentId, opts?)` / `cleanupSubagent(subagentId)`
 - `interrupt(reason?)` / `runShell(command, intentSummary, approvedByUser?)`
 - `listSkills(refresh?)` / `enableSkill(skillId, expectedSha256)`
 - `runReviewCycle(spec, runners?)`
@@ -70,7 +70,7 @@ Exports `KreeyaIpcClient`, `dispatchCliInput`, `launchKreeyaTui`, `AgentsModalCo
 ### `KreeyaIpcClient`
 
 - `new KreeyaIpcClient(socketPath?)`
-- Methods: `ping()`, `createSession(repoRoot, sessionId?)`, `listSessions()`, `listSavedSessions(opts?)`, `getSession(sessionId)`, `resumeSession(sessionId, repoRoot?)`, `sendPrompt(sessionId, prompt, timeoutMs?)`, `interruptTurn(sessionId, reason?)`, `listSubagents(sessionId)`, `getSubagent(sessionId, subagentId)`, `interruptSubagent(sessionId, subagentId, reason?)`, `runShell(...)`, `listSkills(sessionId, refresh?)`, `listFiles(sessionId, pattern?)`, `enableSkill(sessionId, skillId, expectedSha256)`, `runCycle(params)`, `reloadConfig()`, `configPatch(scope, patch, repoRoot?)`, `authStatus()`, `setAuth(provider, token)`, `listModels(provider?, refresh?)`, `slash(sessionId, raw)`, `respondApproval(approvalId, decision)`, `respondQuestion(params)`, `listHistory(opts?)`, `searchHistory(query, limit?)`, `attach(sessionId, onPush)`, `closeSession(sessionId)`, `shutdown()`.
+- Methods: `ping()`, `createSession(repoRoot, sessionId?)`, `listSessions()`, `listSavedSessions(opts?)`, `getSession(sessionId)`, `resumeSession(sessionId, repoRoot?)`, `sendPrompt(sessionId, prompt, timeoutMs?)`, `interruptTurn(sessionId, reason?)`, `listSubagents(sessionId)`, `getSubagent(sessionId, subagentId)`, `interruptSubagent(sessionId, subagentId, reason?)`, `cleanupSubagent(sessionId, subagentId)`, `runShell(...)`, `listSkills(sessionId, refresh?)`, `listFiles(sessionId, pattern?)`, `enableSkill(sessionId, skillId, expectedSha256)`, `runCycle(params)`, `reloadConfig()`, `configPatch(scope, patch, repoRoot?)`, `authStatus()`, `setAuth(provider, token)`, `listModels(provider?, refresh?)`, `slash(sessionId, raw)`, `respondApproval(approvalId, decision)`, `respondQuestion(params)`, `listHistory(opts?)`, `searchHistory(query, limit?)`, `attach(sessionId, onPush)`, `closeSession(sessionId)`, `shutdown()`.
 
 ### CLI Flags (`kreeya`)
 

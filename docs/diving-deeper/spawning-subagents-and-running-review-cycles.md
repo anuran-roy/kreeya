@@ -11,17 +11,18 @@ Sub-agents run as isolated Cordis child contexts mounted beneath a parent sessio
 Two concurrent sessions never write to the same worktree directory. `spawnSubagent` enforces two explicit modes:
 
 - **`readonly`:** Mounts the parent worktree read-only (`readOnlyWorktree: true`, omitting `--allow-cwd` in `nono`) and strips `edit`, `writeFile`, `gitSnapshotCommit`, and `gitCommit` from `SessionToolsService`.
-- **`isolated-write`:** Provisions a dedicated linked git worktree under `~/.kreeya/scratch/<child-id>/worktree/`. When spawned through `ManagedSession`, `keepWorktree: true` retains the child worktree until the parent session closes so the main agent can inspect diffs, send follow-up turns, or merge changes.
+- **`isolated-write`:** Provisions a dedicated linked git worktree under `~/.kreeya/scratch/<child-id>/worktree/`. `spawnSubagent` retains the child worktree by default (`keepWorktree = true`) until explicitly signaled via `cleanupSignal`, a `shouldCleanupWorktree` policy hook, `cleanup_subagent`, `apply_subagent_changes({ cleanupAfterApply: true })`, or parent session `close()`.
 
 ### Supporting multi-turn delegation, model overrides, and change merging
 
-The main agent interacts with sub-agents through three LLM tools exposed in `packages/daemon/src/session.ts`:
+The main agent interacts with sub-agents through four LLM tools exposed in `packages/daemon/src/session.ts`:
 
 - **`spawn_subagent`:** Accepts `{ task, mode?, role?, model? }`. When `model` is omitted, the child inherits `parentConfig.preferences.model`. When `model` is set, the child runs on that model while keeping monotonic security attenuation intact. On completion, the tool returns `{ sessionId, mode, role, model, worktreePath, baseSha, changedFiles, untrackedFiles, diff, patchPath, interrupted, finalOutput }`.
 - **`message_subagent`:** Accepts `{ subagentId, message }` and resumes the existing sub-agent inside its retained worktree (`existingSessionId`, `baseSha`) with its accumulated `CanonicalMessage[]` history. Follow-up deltas stream into the same `/agents` entry.
-- **`apply_subagent_changes`:** Accepts `{ subagentId }` (gated on `/trust`) and merges the child's tracked diff (`git apply --3way`, idempotent via `--reverse --check`) and non-conflicting untracked files into the parent session's worktree while blocking `.git*` control files.
+- **`apply_subagent_changes`:** Accepts `{ subagentId, cleanupAfterApply? }` (gated on `/trust`) and merges the child's tracked diff (`git apply --3way`, idempotent via `--reverse --check`) and non-conflicting untracked files into the parent session's worktree while blocking `.git*` control files. Setting `cleanupAfterApply: true` deletes the child worktree after a conflict-free apply.
+- **`cleanup_subagent`:** Accepts `{ subagentId }` (gated on `/trust`) and explicitly aborts the child's `cleanupSignal` to remove its retained worktree once finished.
 
-`ManagedSession.create` rehydrates prior `subagent_spawn` and `subagent_complete` events from `events.jsonl` on `--resume` so `/agents` preserves sub-agent history across daemon restarts. `ManagedSession.runTurn` also strips TUI-only `> tool \`...\`` status lines (`stripToolNoticeLines`) when rebuilding assistant history from `events.jsonl` so models never learn to mimic tool calls as plain text.
+`ManagedSession.create` rehydrates prior `subagent_spawn` and `subagent_complete` events from `events.jsonl` on `--resume` — recovering `worktreeGitDir`, `baseSha`, and cleanup hooks for any surviving `isolated-write` worktrees on disk — so `/agents`, `apply_subagent_changes`, and `cleanup_subagent` keep working across restarts. `ManagedSession.runTurn` also strips TUI-only `> tool \`...\`` status lines (`stripToolNoticeLines`) when rebuilding assistant history from `events.jsonl` so models never learn to mimic tool calls as plain text.
 
 ### Propagating `/trust` and routing approvals to the root session
 

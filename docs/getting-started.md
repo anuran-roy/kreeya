@@ -88,7 +88,7 @@ When `classifierMode` is `"enforce"` and the classifier returns `low` risk, `Non
 All edits stay isolated inside the session worktree until you apply them back to your main repository:
 
 - Run `/diff` to inspect worktree changes, `/undo [n]` to restore a previous turn checkpoint (removing untracked files created after it), or `/apply` to merge tracked diffs (`git apply --3way`) and new untracked files into the main repository without reverting mid-session commits or overwriting conflicting files.
-- Run `/agents` at any time (including while a turn is busy) to list spawned sub-agents. Selecting a sub-agent opens a read-only live progress view with typing disabled; press `Esc` to interrupt a running sub-agent or return to the main session.
+- Run `/agents` at any time (including while a turn is busy) to list spawned sub-agents. Selecting a sub-agent opens a read-only live progress view with typing disabled; press `Esc` to interrupt a running sub-agent or return to the main session, or press `d` in the `/agents` list to clean up a finished sub-agent's worktree.
 
 ## Approving a repository skill
 
