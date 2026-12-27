@@ -36,9 +36,16 @@ import { applyWorktreeChanges, runHardenedGit } from '@kreeya/workspace'
 import { ManagedSession, resolveOrSynthesizeModelSpec, TurnHandler } from './session'
 import { ApprovalBrokerService } from './usability/approval-broker'
 import { AuthStoreService } from './usability/auth-store'
-import { CommandRegistry } from './usability/command-registry'
+import { CommandRegistryService, SlashCommandResult } from './usability/command-registry'
 import { HistoryStoreService } from './usability/history-store'
-import { CheckpointManager, CompactionManager, UsageLedgerService } from './usability/power-features'
+import {
+  CheckpointManager,
+  CompactionManager,
+  SessionCheckpointService,
+  SessionCompactionService,
+  UsageLedgerService,
+} from './usability/power-features'
+import { LoadedPluginsHandle, loadConfiguredPlugins } from './usability/plugin-loader'
 import { QuestionBrokerService } from './usability/question-broker'
 import {
   EmptySessionAutoPrunePlugin,
@@ -168,19 +175,19 @@ export class KreeyaDaemon {
   readonly approvalBroker: ApprovalBrokerService
   readonly questionBroker: QuestionBrokerService
   readonly usageLedger: UsageLedgerService
+  readonly commands: CommandRegistryService
   readonly llm: LlmService
   readonly kreeyaHome: string
   readonly socketPath: string
 
   private readonly sessions = new Map<string, ManagedSession>()
-  private readonly checkpoints = new Map<string, CheckpointManager>()
-  private readonly compactions = new Map<string, CompactionManager>()
   private readonly attachedClients = new Map<net.Socket, string>()
   private readonly turnHandler?: TurnHandler
   private server: net.Server | null = null
   /** dev/ino of the socket file this daemon bound, so stop() never unlinks another daemon's socket */
   private boundSocketId: { dev: number; ino: number } | null = null
   private embeddedClassifier: ClassifierDaemonHandle | null = null
+  private loadedPlugins: LoadedPluginsHandle | null = null
 
   constructor(private readonly opts: KreeyaDaemonOptions = {}) {
     this.kreeyaHome = opts.kreeyaHome ?? process.env.KREEYA_HOME ?? path.join(os.homedir(), '.kreeya')
@@ -193,38 +200,20 @@ export class KreeyaDaemon {
     this.config = new ConfigService(this.rootCtx, {
       kreeyaHome: this.kreeyaHome,
       repoRoot: opts.repoRoot,
-      onReload: (res) => this.handleConfigReload(res),
     })
 
     this.authStore = new AuthStoreService(this.rootCtx, this.kreeyaHome)
     this.historyStore = new HistoryStoreService(this.rootCtx, this.kreeyaHome)
     this.usageLedger = new UsageLedgerService(this.rootCtx)
+    this.commands = new CommandRegistryService(this.rootCtx, this.kreeyaHome)
     const hasAttachedClient = (sessionId: string) => {
       for (const sid of this.attachedClients.values()) {
         if (sid === sessionId) return true
       }
       return false
     }
-    this.approvalBroker = new ApprovalBrokerService(
-      this.rootCtx,
-      (approval) => {
-        this.pushToSessionClients(approval.sessionId, {
-          event: 'approval_request',
-          ...approval,
-        })
-      },
-      { hasAttachedClient },
-    )
-    this.questionBroker = new QuestionBrokerService(
-      this.rootCtx,
-      (question) => {
-        this.pushToSessionClients(question.sessionId, {
-          event: 'question_request',
-          ...question,
-        })
-      },
-      { hasAttachedClient },
-    )
+    this.approvalBroker = new ApprovalBrokerService(this.rootCtx, undefined, { hasAttachedClient })
+    this.questionBroker = new QuestionBrokerService(this.rootCtx, undefined, { hasAttachedClient })
     this.llm = new LlmService(this.rootCtx, (authRef) => this.authStore.resolveSecret(authRef))
     this.llm.registerAdapter(new OpenAICompatibleAdapter('openrouter', 'https://openrouter.ai/api/v1'))
     this.llm.registerAdapter(new OpenAICompatibleAdapter('openai'))
@@ -241,6 +230,38 @@ export class KreeyaDaemon {
       new ReviewWorkflowService(this.rootCtx, opts.reviewRunners)
     }
 
+    // Wire typed Cordis event listeners instead of manual constructor callbacks
+    this.rootCtx.on('config/reloaded', (res) => {
+      void this.handleConfigReload(res)
+    })
+    this.rootCtx.on('approval/requested', (approval) => {
+      this.pushToSessionClients(approval.sessionId, {
+        event: 'approval_request',
+        ...approval,
+      })
+    })
+    this.rootCtx.on('question/requested', (question) => {
+      this.pushToSessionClients(question.sessionId, {
+        event: 'question_request',
+        ...question,
+      })
+    })
+    this.rootCtx.on('subagent/updated', ({ rootSessionId, subagent }) => {
+      this.pushToSessionClients(rootSessionId, {
+        event: 'subagent_update',
+        rootSessionId,
+        subagent,
+      })
+    })
+    this.rootCtx.on('subagent/delta', ({ rootSessionId, subagentId, kind, text }) => {
+      this.pushToSessionClients(rootSessionId, {
+        event: 'subagent_delta',
+        rootSessionId,
+        subagentId,
+        kind,
+        text,
+      })
+    })
     this.rootCtx.on('control/alert', (sig) => {
       this.pushToAllClients({
         event: 'control_alert',
@@ -265,13 +286,13 @@ export class KreeyaDaemon {
         this.questionBroker.listPending(sid).length > 0,
       removeSession: (sid) => {
         this.sessions.delete(sid)
-        this.checkpoints.delete(sid)
-        this.compactions.delete(sid)
       },
     })
     this.rootCtx.on('session/renamed', ({ session }) => {
       this.pushToSessionClients(session.sessionId, this.buildUiStateSync(session))
     })
+
+    this.registerBuiltinCommands()
   }
 
   private writePush(socket: net.Socket, payload: DaemonPushEvent) {
@@ -329,6 +350,21 @@ export class KreeyaDaemon {
       this.config.startWatching()
     }
 
+    // Load allowlisted Cordis plugins declared in rootServices.plugins
+    this.loadedPlugins = await loadConfiguredPlugins(
+      this.rootCtx,
+      this.config.getSnapshot().config,
+      { kreeyaHome: this.kreeyaHome },
+    )
+    if (this.loadedPlugins.rejected.length > 0) {
+      for (const r of this.loadedPlugins.rejected) {
+        this.rootCtx.emit('control/alert', {
+          level: 'warning',
+          reason: `Rejected plugin "${r.specifier}": ${r.reason}`,
+        })
+      }
+    }
+
     if (this.opts.autoStartClassifier) {
       await this.ensureClassifierRunning()
     }
@@ -355,22 +391,6 @@ export class KreeyaDaemon {
           initialSnapshot: this.config.getSnapshot(),
           rehydratedState: state,
           turnHandler: this.turnHandler,
-          onSubagentUpdate: (subagent) => {
-            this.pushToSessionClients(state.sessionId, {
-              event: 'subagent_update',
-              rootSessionId: state.sessionId,
-              subagent,
-            })
-          },
-          onSubagentDelta: (subagentId, kind, text) => {
-            this.pushToSessionClients(state.sessionId, {
-              event: 'subagent_delta',
-              rootSessionId: state.sessionId,
-              subagentId,
-              kind,
-              text,
-            })
-          },
         })
         this.registerSessionHelpers(session)
       } catch {
@@ -441,18 +461,17 @@ export class KreeyaDaemon {
 
   private registerSessionHelpers(session: ManagedSession) {
     this.sessions.set(session.sessionId, session)
-    this.checkpoints.set(
+    new SessionCheckpointService(
+      session.sessionCtx,
       session.sessionId,
-      new CheckpointManager(
-        session.sessionId,
-        session.workspace.paths.worktreePath,
-        session.workspace.paths.worktreeGitDir,
-      ),
+      session.workspace.paths.worktreePath,
+      session.workspace.paths.worktreeGitDir,
     )
-    this.compactions.set(
-      session.sessionId,
-      new CompactionManager(session.workspace.paths.scratchRoot),
-    )
+    new SessionCompactionService(session.sessionCtx, session.workspace.paths.scratchRoot)
+  }
+
+  getLoadedPlugins(): LoadedPluginsHandle | null {
+    return this.loadedPlugins
   }
 
   async handleConfigReload(result: ConfigReloadResult): Promise<void> {
@@ -520,7 +539,6 @@ export class KreeyaDaemon {
   }
 
   async createSession(repoRoot: string, sessionId?: string): Promise<ManagedSession> {
-    let resolvedId = sessionId ?? ''
     const session = await ManagedSession.create({
       rootCtx: this.rootCtx,
       kreeyaHome: this.kreeyaHome,
@@ -528,26 +546,7 @@ export class KreeyaDaemon {
       sessionId,
       initialSnapshot: this.config.getSnapshot(),
       turnHandler: this.turnHandler,
-      onSubagentUpdate: (subagent) => {
-        const rootId = resolvedId || subagent.rootSessionId
-        this.pushToSessionClients(rootId, {
-          event: 'subagent_update',
-          rootSessionId: rootId,
-          subagent,
-        })
-      },
-      onSubagentDelta: (subagentId, kind, text) => {
-        const rootId = resolvedId || session.sessionId
-        this.pushToSessionClients(rootId, {
-          event: 'subagent_delta',
-          rootSessionId: rootId,
-          subagentId,
-          kind,
-          text,
-        })
-      },
     })
-    resolvedId = session.sessionId
     this.registerSessionHelpers(session)
     return session
   }
@@ -686,22 +685,6 @@ export class KreeyaDaemon {
           ? persistedState
           : { ...persistedState, worktreePath: undefined as unknown as string },
         turnHandler: this.turnHandler,
-        onSubagentUpdate: (subagent) => {
-          this.pushToSessionClients(persistedState.sessionId, {
-            event: 'subagent_update',
-            rootSessionId: persistedState.sessionId,
-            subagent,
-          })
-        },
-        onSubagentDelta: (subagentId, kind, text) => {
-          this.pushToSessionClients(persistedState.sessionId, {
-            event: 'subagent_delta',
-            rootSessionId: persistedState.sessionId,
-            subagentId,
-            kind,
-            text,
-          })
-        },
       })
       this.registerSessionHelpers(session)
     }
@@ -725,22 +708,29 @@ export class KreeyaDaemon {
   }
 
   getCheckpoints(sessionId: string): CheckpointManager | undefined {
-    return this.checkpoints.get(sessionId)
+    return this.sessions.get(sessionId)?.sessionCtx.checkpoint?.manager
   }
 
   getCompaction(sessionId: string): CompactionManager | undefined {
-    return this.compactions.get(sessionId)
+    return this.sessions.get(sessionId)?.sessionCtx.compaction?.manager
   }
 
-  private buildCommandRegistry(session: ManagedSession): CommandRegistry {
-    const registry = new CommandRegistry(this.kreeyaHome)
+  private registerBuiltinCommands(): void {
+    const reg = (
+      name: string,
+      fn: (args: string, session: ManagedSession, argv: string[]) => Promise<SlashCommandResult>,
+    ) => {
+      this.commands.register(this.rootCtx, name, (argv, rawSession) =>
+        fn(argv.join(' '), rawSession as ManagedSession, argv),
+      )
+    }
 
-    registry.register('help', async () => ({
+    reg('help', async () => ({
       kind: 'control',
-      output: `Available commands: ${registry.listNames().map((n) => `/${n}`).join(', ')}`,
+      output: `Available commands: ${this.commands.listNames().map((n) => `/${n}`).join(', ')}`,
     }))
 
-    registry.register('status', async () => {
+    reg('status', async (_args, session) => {
       const s = session.getState()
       const totals = this.usageLedger.getTotals(s.rootSessionId)
       return {
@@ -755,10 +745,10 @@ export class KreeyaDaemon {
       }
     })
 
-    registry.register('sessions', async (args) => {
-      const sub = (args[0] ?? '').toLowerCase()
+    reg('sessions', async (_args, session, argv) => {
+      const sub = (argv[0] ?? '').toLowerCase()
       if (sub === 'prune') {
-        const dryRun = args.includes('--dry-run')
+        const dryRun = argv.includes('--dry-run')
         const activeIds = new Set<string>([session.sessionId])
         for (const [sid, s] of this.sessions.entries()) {
           if (s.getState().status === 'running') activeIds.add(sid)
@@ -807,7 +797,7 @@ export class KreeyaDaemon {
       }
     })
 
-    registry.register('agents', async () => {
+    reg('agents', async (_args, session) => {
       const subagents = session.listSubagents()
       return {
         kind: 'control',
@@ -821,7 +811,7 @@ export class KreeyaDaemon {
       }
     })
 
-    registry.register('new', async () => {
+    reg('new', async (_args, session) => {
       const created = await this.createSession(session.workspace.paths.repoRoot)
       return {
         kind: 'control',
@@ -829,7 +819,7 @@ export class KreeyaDaemon {
       }
     })
 
-    registry.register('export', async (args) => {
+    reg('export', async (args, session) => {
       const state = session.getState()
       const events = await session.store.readEvents()
       const skippedTurns = new Set<number>()
@@ -905,7 +895,7 @@ export class KreeyaDaemon {
       }
     })
 
-    registry.register('resume', async (args) => {
+    reg('resume', async (args, session) => {
       if (!args) {
         return { kind: 'control', output: 'Usage: /resume <session-id>' }
       }
@@ -916,13 +906,13 @@ export class KreeyaDaemon {
       }
     })
 
-    registry.register('settings', async () => ({
+    reg('settings', async () => ({
       kind: 'control',
       openModal: 'settings',
       output: 'Opening settings modal...',
     }))
 
-    registry.register('theme', async (args) => {
+    reg('theme', async (args, session) => {
       if (!args || args === 'list') {
         const cur = this.config.getSnapshot().config.preferences.ui.theme
         return {
@@ -942,7 +932,7 @@ export class KreeyaDaemon {
       }
     })
 
-    registry.register('model', async (args) => {
+    reg('model', async (args, session) => {
       const prev = this.config.getSnapshot().config.preferences.model
       if (!args) {
         return { kind: 'control', output: `Current model: ${prev}` }
@@ -969,7 +959,7 @@ export class KreeyaDaemon {
       }
     })
 
-    registry.register('thinking', async (args) => {
+    reg('thinking', async (args, session) => {
       const level = args as 'off' | 'low' | 'medium' | 'high'
       if (!['off', 'low', 'medium', 'high'].includes(level)) {
         return { kind: 'control', output: 'Usage: /thinking <off|low|medium|high>' }
@@ -983,7 +973,7 @@ export class KreeyaDaemon {
       return { kind: 'control', output: `Thinking level set to "${level}".` }
     })
 
-    registry.register('login', async (args) => {
+    reg('login', async (args) => {
       const [provider, token] = args.split(/\s+/)
       if (!provider || !token) {
         return { kind: 'control', output: 'Usage: /login <provider> <token>' }
@@ -992,19 +982,19 @@ export class KreeyaDaemon {
       return { kind: 'control', output: `Stored credential for "${provider}" in mode 0600 auth.json.` }
     })
 
-    registry.register('logout', async (args) => {
+    reg('logout', async (args) => {
       if (!args) return { kind: 'control', output: 'Usage: /logout <provider>' }
       await this.authStore.deleteSecret(args)
       return { kind: 'control', output: `Removed credential for "${args}".` }
     })
 
-    registry.register('trust', async () => {
+    reg('trust', async (_args, session) => {
       const hash = await this.config.trustRepo(session.workspace.paths.repoRoot)
       await this.reloadConfig(session.workspace.paths.repoRoot)
       return { kind: 'control', output: `Trusted repo ${session.workspace.paths.repoRoot} (${hash.slice(0, 12)}).` }
     })
 
-    registry.register('cost', async () => {
+    reg('cost', async (_args, session) => {
       const totals = this.usageLedger.getTotals(session.getState().rootSessionId)
       return {
         kind: 'control',
@@ -1012,21 +1002,21 @@ export class KreeyaDaemon {
       }
     })
 
-    registry.register('diff', async () => {
-      const diff = (await this.checkpoints.get(session.sessionId)?.diff()) ?? ''
+    reg('diff', async (_args, session) => {
+      const diff = (await session.sessionCtx.checkpoint?.diff()) ?? ''
       return { kind: 'control', output: diff || '(no uncommitted changes)' }
     })
 
-    registry.register('undo', async (args) => {
+    reg('undo', async (args, session) => {
       const n = Math.max(1, Number.parseInt(args || '1', 10) || 1)
-      const restored = await this.checkpoints.get(session.sessionId)?.undo(n)
+      const restored = await session.sessionCtx.checkpoint?.undo(n)
       return {
         kind: 'control',
         output: restored ? `Restored checkpoint ${restored.ref} (${restored.sha.slice(0, 8)}).` : 'No checkpoints available.',
       }
     })
 
-    registry.register('compact', async (args) => {
+    reg('compact', async (args, session) => {
       const events = await session.store.readEvents()
       let lastCompactionIdx = -1
       let priorSummary: string | undefined
@@ -1088,9 +1078,7 @@ export class KreeyaDaemon {
 
       if (!summary) {
         summary =
-          this.compactions
-            .get(session.sessionId)
-            ?.summarizeMessages(msgs, args || undefined, priorSummary) ?? ''
+          session.sessionCtx.compaction?.summarizeMessages(msgs, args || undefined, priorSummary) ?? ''
       }
 
       await session.store.appendEvent({
@@ -1102,7 +1090,7 @@ export class KreeyaDaemon {
       return { kind: 'control', output: `${summary}\n\n(Compacted ${msgs.length} messages; future turns will start from this summary.)` }
     })
 
-    registry.register('apply', async () => {
+    reg('apply', async (_args, session) => {
       const repoRoot = session.workspace.paths.repoRoot
       const { appliedFiles, skippedFiles, conflicts } = await applyWorktreeChanges({
         sourceWorktreePath: session.workspace.paths.worktreePath,
@@ -1134,12 +1122,12 @@ export class KreeyaDaemon {
       }
     })
 
-    registry.register('reload', async () => {
+    reg('reload', async (_args, session) => {
       const res = await this.reloadConfig(session.workspace.paths.repoRoot)
       return { kind: 'control', output: `Reloaded config (gen=${res.snapshot.generation}).` }
     })
 
-    registry.register('tokens', async (args) => {
+    reg('tokens', async (args, session) => {
       const current = this.config.getSnapshot().config.preferences.ui.showTokenCounter
       let next: boolean
       if (!args || args === 'toggle') {
@@ -1163,7 +1151,7 @@ export class KreeyaDaemon {
       }
     })
 
-    registry.register('classifier', async (args) => {
+    reg('classifier', async (args, session) => {
       if (!args || args === 'status') {
         const cfg = this.config.getSnapshot().config.rootServices
         return { kind: 'control', output: `Classifier mode=${cfg.classifierMode}, socket=${cfg.classifierSocket}` }
@@ -1179,8 +1167,6 @@ export class KreeyaDaemon {
       await this.handleConfigReload(res)
       return { kind: 'control', output: `Classifier mode set to "${args}".` }
     })
-
-    return registry
   }
 
   private async handleRawIpc(line: string, socket?: net.Socket): Promise<IpcResponse> {
@@ -1244,16 +1230,6 @@ export class KreeyaDaemon {
             sessionId: s.sessionId,
             repoRoot: s.workspace.paths.repoRoot,
           })
-          const cp = await this.checkpoints.get(s.sessionId)?.createCheckpoint(s.getState().turnCount + 1)
-          if (cp) {
-            await s.store.appendEvent({
-              type: 'checkpoint_created',
-              turn: s.getState().turnCount + 1,
-              ref: cp.ref,
-              sha: cp.sha,
-              ts: new Date().toISOString(),
-            })
-          }
           const nextTurn = s.getState().turnCount + 1
           const res = await s.runTurn(req.prompt, {
             onStreamDelta: (kind, text) => {
@@ -1330,8 +1306,7 @@ export class KreeyaDaemon {
         case 'slash': {
           const s = this.sessions.get(req.sessionId)
           if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
-          const registry = this.buildCommandRegistry(s)
-          const res = await registry.dispatch(req.raw)
+          const res = await this.commands.execute(req.raw, s)
           if (res.kind === 'prompt_template' && res.expandedPrompt) {
             const turnRes = await s.runTurn(res.expandedPrompt)
             return { ok: true, data: { kind: 'prompt_template', output: turnRes.response, turn: turnRes } }
@@ -1503,8 +1478,6 @@ export class KreeyaDaemon {
           }
           await s.close()
           this.sessions.delete(req.sessionId)
-          this.checkpoints.delete(req.sessionId)
-          this.compactions.delete(req.sessionId)
           return { ok: true, data: { closed: req.sessionId } }
         }
 
@@ -1577,15 +1550,15 @@ export class KreeyaDaemon {
   }
 
   async stop(): Promise<void> {
-    this.approvalBroker.clearAll()
-    this.questionBroker.clearAll()
-    this.config.stopWatching()
-    this.sandbox.killAllActive()
     for (const sock of this.attachedClients.keys()) {
       sock.destroy()
     }
     this.attachedClients.clear()
     await this.rootCtx.parallel('daemon/stopping')
+    if (this.loadedPlugins) {
+      await this.loadedPlugins.disposeAll().catch(() => {})
+      this.loadedPlugins = null
+    }
     if (this.server) {
       await new Promise<void>((resolve) => {
         this.server!.close(() => resolve())
@@ -1596,6 +1569,9 @@ export class KreeyaDaemon {
       await this.embeddedClassifier.close().catch(() => {})
       this.embeddedClassifier = null
     }
+    // Cordis LIFO disposal tears down ApprovalBroker, QuestionBroker, Sandbox, ConfigService watcher,
+    // CommandRegistryService, and all mounted plugins registered via ctx.effect().
+    await this.rootCtx.fiber.dispose()
     await this.removeOwnSocket()
   }
 

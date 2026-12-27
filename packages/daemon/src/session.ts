@@ -41,6 +41,22 @@ import {
   WorkspaceService,
 } from '@kreeya/workspace'
 
+declare module 'cordis' {
+  interface Events {
+    'session/turn-starting'(payload: {
+      session: ManagedSession
+      turn: number
+    }): void | Promise<void>
+    'subagent/updated'(payload: { rootSessionId: string; subagent: SubagentSummary }): void
+    'subagent/delta'(payload: {
+      rootSessionId: string
+      subagentId: string
+      kind: 'text' | 'thinking'
+      text: string
+    }): void
+  }
+}
+
 export interface ToolDiffPayload {
   tool: 'edit_file' | 'write_file'
   filePath: string
@@ -1699,7 +1715,7 @@ export class ManagedSession {
   private readonly tailNotices: string[] = []
   private readonly turnHandler: TurnHandler
   private readonly kreeyaHome: string
-  private readonly unregisterBus: () => void
+  private readonly disposeSessionScope: () => boolean | Promise<void>
   private readonly onSubagentUpdate?: (subagent: SubagentSummary) => void
   private readonly onSubagentDelta?: (
     subagentId: string,
@@ -1722,7 +1738,7 @@ export class ManagedSession {
     turnConfigRef: { current: Readonly<KreeyaConfig> }
     turnHandler: TurnHandler
     kreeyaHome: string
-    unregisterBus: () => void
+    disposeSessionScope: () => boolean | Promise<void>
     onSubagentUpdate?: (subagent: SubagentSummary) => void
     onSubagentDelta?: (subagentId: string, kind: 'text' | 'thinking', text: string) => void
     shouldCleanupSubagentWorktree?: ManagedSessionOptions['shouldCleanupSubagentWorktree']
@@ -1740,7 +1756,7 @@ export class ManagedSession {
     this.turnConfigRef = params.turnConfigRef
     this.turnHandler = params.turnHandler
     this.kreeyaHome = params.kreeyaHome
-    this.unregisterBus = params.unregisterBus
+    this.disposeSessionScope = params.disposeSessionScope
     this.onSubagentUpdate = params.onSubagentUpdate
     this.onSubagentDelta = params.onSubagentDelta
     this.shouldCleanupSubagentWorktree = params.shouldCleanupSubagentWorktree
@@ -1748,7 +1764,7 @@ export class ManagedSession {
 
   static async create(opts: ManagedSessionOptions): Promise<ManagedSession> {
     const sessionId = opts.sessionId ?? opts.rehydratedState?.sessionId ?? `sess_${crypto.randomUUID().slice(0, 8)}`
-    const sessionCtx = opts.rootCtx
+    const baseSessionCtx = opts.rootCtx
       .extend()
       .isolate('execPolicy')
       .isolate('sessionStore')
@@ -1756,6 +1772,12 @@ export class ManagedSession {
       .isolate('sessionSkills')
       .isolate('sessionInstructions')
       .isolate('tools')
+      .isolate('checkpoint')
+      .isolate('compaction')
+    const sessionScope = baseSessionCtx.plugin(() => {})
+    await sessionScope
+    const sessionCtx = sessionScope.ctx
+    const disposeSessionScope = () => sessionScope.dispose()
 
     const workspace = await WorkspaceService.provision(sessionCtx, {
       kreeyaHome: opts.kreeyaHome,
@@ -1896,22 +1918,23 @@ export class ManagedSession {
     const tools = new SessionToolsService(sessionCtx, {
       readOnly: false,
       getTurnConfig: () => turnConfigRef.current,
-      onLazyInstructions: (entries) => {
-        if (!managedRef) return
-        for (const entry of entries) {
-          managedRef.tailNotices.push(formatInstructionTailUpdate(entry))
-          void store.appendEvent({
-            type: 'instruction_updated',
-            logicalPath: entry.logicalPath,
-            sha256: entry.sha256,
-            trust: entry.trust,
-            ts: new Date().toISOString(),
-          })
-        }
-      },
     })
 
-    const unregisterBus = opts.rootCtx.controlBus.register(sessionCtx, {
+    sessionCtx.on('instructions/discovered', (entries) => {
+      if (!managedRef) return
+      for (const entry of entries) {
+        managedRef.tailNotices.push(formatInstructionTailUpdate(entry))
+        void store.appendEvent({
+          type: 'instruction_updated',
+          logicalPath: entry.logicalPath,
+          sha256: entry.sha256,
+          trust: entry.trust,
+          ts: new Date().toISOString(),
+        })
+      }
+    })
+
+    opts.rootCtx.controlBus.register(sessionCtx, {
       sessionId,
       latchClosedSync(reason: string) {
         policy.latchClosedSync(reason)
@@ -1936,7 +1959,7 @@ export class ManagedSession {
       turnConfigRef,
       turnHandler: opts.turnHandler ?? defaultTurnHandler,
       kreeyaHome: opts.kreeyaHome,
-      unregisterBus,
+      disposeSessionScope,
       onSubagentUpdate: opts.onSubagentUpdate,
       onSubagentDelta: opts.onSubagentDelta,
       shouldCleanupSubagentWorktree: opts.shouldCleanupSubagentWorktree,
@@ -2033,6 +2056,25 @@ export class ManagedSession {
         }
       }
     }
+  }
+
+  private notifySubagentUpdate(summary: SubagentSummary) {
+    const snapshot = { ...summary }
+    this.onSubagentUpdate?.(snapshot)
+    this.sessionCtx.emit('subagent/updated', {
+      rootSessionId: this.state.rootSessionId,
+      subagent: snapshot,
+    })
+  }
+
+  private notifySubagentDelta(subagentId: string, kind: 'text' | 'thinking', text: string) {
+    this.onSubagentDelta?.(subagentId, kind, text)
+    this.sessionCtx.emit('subagent/delta', {
+      rootSessionId: this.state.rootSessionId,
+      subagentId,
+      kind,
+      text,
+    })
   }
 
   private setTurnConfig(cfg: Readonly<KreeyaConfig>) {
@@ -2145,6 +2187,7 @@ export class ManagedSession {
 
     const turn = this.state.turnCount
     await this.store.writeStateAtomic(this.getState())
+    await this.sessionCtx.parallel('session/turn-starting', { session: this, turn })
     await this.store.appendEvent({
       type: 'turn_start',
       turn,
@@ -2256,7 +2299,7 @@ export class ManagedSession {
                 cleanupController,
                 abort,
               })
-              this.onSubagentUpdate?.({ ...summary })
+              this.notifySubagentUpdate(summary)
             },
             onComplete: ({ sessionId: childId, interrupted, finalOutput }) => {
               const rec = this.subagents.get(childId)
@@ -2268,7 +2311,7 @@ export class ManagedSession {
               rec.summary.status = interrupted ? 'interrupted' : 'completed'
               rec.summary.updatedAt = new Date().toISOString()
               rec.summary.outputPreview = rec.output.replace(/\s+/g, ' ').trim().slice(-140)
-              this.onSubagentUpdate?.({ ...rec.summary })
+              this.notifySubagentUpdate(rec.summary)
             },
             runner: async (rt) => {
               const childOutput = await defaultTurnHandler({
@@ -2294,7 +2337,7 @@ export class ManagedSession {
                     rec.summary.updatedAt = new Date().toISOString()
                     rec.summary.outputPreview = rec.output.replace(/\s+/g, ' ').trim().slice(-140)
                   }
-                  this.onSubagentDelta?.(rt.sessionId, kind, text)
+                  this.notifySubagentDelta(rt.sessionId, kind, text)
                 },
               })
               const rec = this.subagents.get(rt.sessionId)
@@ -2333,7 +2376,7 @@ export class ManagedSession {
         const priorHistory = [...rec.history]
         const turnDivider = `\n\n---\n**Follow-up (turn ${nextTurn}):** ${message}\n\n`
         rec.output += turnDivider
-        this.onSubagentDelta?.(subagentId, 'text', turnDivider)
+        this.notifySubagentDelta(subagentId, 'text', turnDivider)
 
         return spawnSubagent(
           this.sessionCtx,
@@ -2363,7 +2406,7 @@ export class ManagedSession {
               rec.abort = abort
               rec.summary.status = 'running'
               rec.summary.updatedAt = new Date().toISOString()
-              this.onSubagentUpdate?.({ ...rec.summary })
+              this.notifySubagentUpdate(rec.summary)
             },
             onComplete: ({ interrupted, finalOutput }) => {
               rec.abort = undefined
@@ -2373,7 +2416,7 @@ export class ManagedSession {
                 rec.output += finalOutput
               }
               rec.summary.outputPreview = rec.output.replace(/\s+/g, ' ').trim().slice(-140)
-              this.onSubagentUpdate?.({ ...rec.summary })
+              this.notifySubagentUpdate(rec.summary)
             },
             runner: async (rt) => {
               const childOutput = await defaultTurnHandler({
@@ -2396,7 +2439,7 @@ export class ManagedSession {
                   else rec.output += text
                   rec.summary.updatedAt = new Date().toISOString()
                   rec.summary.outputPreview = rec.output.replace(/\s+/g, ' ').trim().slice(-140)
-                  this.onSubagentDelta?.(subagentId, kind, text)
+                  this.notifySubagentDelta(subagentId, kind, text)
                 },
               })
               rec.history.push({ role: 'user', content: message })
@@ -2485,7 +2528,7 @@ export class ManagedSession {
     rec.abort = undefined
     rec.summary.status = 'interrupted'
     rec.summary.updatedAt = new Date().toISOString()
-    this.onSubagentUpdate?.({ ...rec.summary })
+    this.notifySubagentUpdate(rec.summary)
     return true
   }
 
@@ -2717,7 +2760,7 @@ export class ManagedSession {
       rec.abort?.('parent session closed')
       await rec.cleanupWorktree?.().catch(() => {})
     }
-    this.unregisterBus()
+    await this.disposeSessionScope()
     this.state.status = 'closed'
     this.state.updatedAt = new Date().toISOString()
     await this.workspace.cleanup()

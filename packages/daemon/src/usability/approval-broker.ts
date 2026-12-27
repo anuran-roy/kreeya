@@ -7,6 +7,9 @@ declare module 'cordis' {
   interface Context {
     approvalBroker: ApprovalBrokerService
   }
+  interface Events {
+    'approval/requested'(approval: PendingApproval): void
+  }
 }
 
 export type ApprovalDecision = 'allow-once' | 'allow-session' | 'deny-once'
@@ -124,6 +127,9 @@ export class ApprovalBrokerService extends Service {
     },
   ) {
     super(ctx, 'approvalBroker')
+    this.ctx.effect(() => () => {
+      this.clearAll()
+    })
   }
 
   hasSessionGrant(
@@ -279,6 +285,7 @@ export class ApprovalBrokerService extends Service {
         },
       })
 
+      this.ctx.emit('approval/requested', info)
       this.onApprovalRequested?.(info)
     })
   }

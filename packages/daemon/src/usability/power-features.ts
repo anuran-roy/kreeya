@@ -8,6 +8,14 @@ import { runHardenedGit, runHardenedWorktreeGit } from '@kreeya/workspace'
 declare module 'cordis' {
   interface Context {
     usageLedger: UsageLedgerService
+    checkpoint: SessionCheckpointService
+    compaction: SessionCompactionService
+  }
+  interface Events {
+    'session/turn-starting'(payload: {
+      session: { sessionId: string }
+      turn: number
+    }): void | Promise<void>
   }
 }
 
@@ -183,5 +191,78 @@ export class CompactionManager {
       }
     }
     return parts.join('\n')
+  }
+}
+
+export class SessionCheckpointService extends Service {
+  readonly manager: CheckpointManager
+  readonly sessionId: string
+
+  constructor(
+    ctx: Context,
+    sessionId: string,
+    worktreePath: string,
+    worktreeGitDir?: string,
+  ) {
+    super(ctx, 'checkpoint')
+    this.sessionId = sessionId
+    this.manager = new CheckpointManager(sessionId, worktreePath, worktreeGitDir)
+    this.ctx.on('session/turn-starting', async ({ session, turn }) => {
+      if (session.sessionId !== this.sessionId) return
+      try {
+        const cp = await this.manager.createCheckpoint(turn)
+        const store = (
+          session as { store?: { appendEvent: (ev: Record<string, unknown>) => Promise<void> } }
+        ).store
+        if (store) {
+          await store.appendEvent({
+            type: 'checkpoint_created',
+            turn,
+            ref: cp.ref,
+            sha: cp.sha,
+            ts: new Date().toISOString(),
+          })
+        }
+      } catch {
+        // Best-effort checkpointing must not disrupt turn execution
+      }
+    })
+  }
+
+  hydrateFromGitRefs(): Promise<void> {
+    return this.manager.hydrateFromGitRefs()
+  }
+
+  createCheckpoint(turn: number): Promise<{ ref: string; sha: string }> {
+    return this.manager.createCheckpoint(turn)
+  }
+
+  diff(): Promise<string> {
+    return this.manager.diff()
+  }
+
+  undo(turns = 1): Promise<{ ref: string; sha: string } | null> {
+    return this.manager.undo(turns)
+  }
+}
+
+export class SessionCompactionService extends Service {
+  readonly manager: CompactionManager
+
+  constructor(ctx: Context, scratchRoot: string, spillThresholdBytes = 16 * 1024) {
+    super(ctx, 'compaction')
+    this.manager = new CompactionManager(scratchRoot, spillThresholdBytes)
+  }
+
+  spillToolOutputIfLarge(toolName: string, output: string): Promise<string> {
+    return this.manager.spillToolOutputIfLarge(toolName, output)
+  }
+
+  summarizeMessages(
+    messages: Array<{ role: string; text: string }>,
+    focus?: string,
+    priorSummary?: string,
+  ): string {
+    return this.manager.summarizeMessages(messages, focus, priorSummary)
   }
 }

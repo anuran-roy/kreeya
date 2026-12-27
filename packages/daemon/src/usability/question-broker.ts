@@ -5,6 +5,9 @@ declare module 'cordis' {
   interface Context {
     questionBroker: QuestionBrokerService
   }
+  interface Events {
+    'question/requested'(question: PendingQuestion): void
+  }
 }
 
 export interface PendingQuestion {
@@ -38,6 +41,9 @@ export class QuestionBrokerService extends Service {
     },
   ) {
     super(ctx, 'questionBroker')
+    this.ctx.effect(() => () => {
+      this.clearAll()
+    })
   }
 
   listPending(sessionId?: string): PendingQuestion[] {
@@ -125,6 +131,7 @@ export class QuestionBrokerService extends Service {
         },
       })
 
+      this.ctx.emit('question/requested', info)
       this.onQuestionRequested?.(info)
     })
   }

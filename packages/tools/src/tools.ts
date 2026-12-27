@@ -11,6 +11,9 @@ declare module 'cordis' {
   interface Context {
     tools: SessionToolsService
   }
+  interface Events {
+    'instructions/discovered'(entries: InstructionEntry[]): void
+  }
 }
 
 export interface ShellToolOutput {
@@ -106,6 +109,7 @@ export class SessionToolsService extends Service {
     if (!this.ctx.sessionInstructions) return
     const newly = await this.ctx.sessionInstructions.discoverSubdirectory(absPath)
     if (newly.length > 0) {
+      this.ctx.emit('instructions/discovered', newly)
       this.opts.onLazyInstructions?.(newly)
     }
   }

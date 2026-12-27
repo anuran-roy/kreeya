@@ -188,6 +188,9 @@ export class NonoCliSandbox extends Service {
       opts.supportsMemoryFlag ??
       (this.isLinux && this.probe.installed ? probeNonoSupportsMemoryFlag(this.nonoBin) : false)
     this.toolchainReadPaths = detectToolchainReadPaths()
+    this.ctx.effect(() => () => {
+      this.killAllActive()
+    })
   }
 
   activePidsForSession(sessionId: string): number[] {

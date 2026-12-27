@@ -11,6 +11,9 @@ declare module 'cordis' {
   interface Context {
     config: ConfigService
   }
+  interface Events {
+    'config/reloaded'(result: ConfigReloadResult): void
+  }
 }
 
 export interface ConfigSnapshot {
@@ -306,6 +309,7 @@ export class ConfigService extends Service {
       if (this.debounceTimer) clearTimeout(this.debounceTimer)
       this.debounceTimer = setTimeout(async () => {
         const result = await this.loadAndStage()
+        this.ctx.emit('config/reloaded', result)
         await this.opts.onReload?.(result)
       }, debounceMs)
     })
