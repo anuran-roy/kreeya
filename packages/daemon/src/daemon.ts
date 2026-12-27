@@ -40,6 +40,10 @@ import { CommandRegistry } from './usability/command-registry'
 import { HistoryStoreService } from './usability/history-store'
 import { CheckpointManager, CompactionManager, UsageLedgerService } from './usability/power-features'
 import { QuestionBrokerService } from './usability/question-broker'
+import {
+  EmptySessionAutoPrunePlugin,
+  SessionAutoNamingPlugin,
+} from './usability/session-lifecycle-plugins'
 
 const CONTROL_ONLY_SLASH_COMMANDS = new Set([
   '/settings',
@@ -244,6 +248,30 @@ export class KreeyaDaemon {
         reason: sig.reason,
       })
     })
+
+    // Register Cordis session lifecycle plugins (auto-naming after 2 turns & auto-pruning empty sessions)
+    this.rootCtx.plugin(SessionAutoNamingPlugin)
+    this.rootCtx.plugin(EmptySessionAutoPrunePlugin, {
+      getSession: (sid) => this.sessions.get(sid),
+      listSessions: () => [...this.sessions.entries()],
+      hasAttachedClients: (sid) => {
+        for (const attachedSid of this.attachedClients.values()) {
+          if (attachedSid === sid) return true
+        }
+        return false
+      },
+      hasPendingInteraction: (sid) =>
+        this.approvalBroker.listPending(sid).length > 0 ||
+        this.questionBroker.listPending(sid).length > 0,
+      removeSession: (sid) => {
+        this.sessions.delete(sid)
+        this.checkpoints.delete(sid)
+        this.compactions.delete(sid)
+      },
+    })
+    this.rootCtx.on('session/renamed', ({ session }) => {
+      this.pushToSessionClients(session.sessionId, this.buildUiStateSync(session))
+    })
   }
 
   private writePush(socket: net.Socket, payload: DaemonPushEvent) {
@@ -383,7 +411,7 @@ export class KreeyaDaemon {
         const detachedSessionId = this.attachedClients.get(socket)
         this.attachedClients.delete(socket)
         if (detachedSessionId) {
-          void this.maybeAutoPruneEmptySession(detachedSessionId)
+          this.rootCtx.emit('session/client-detached', { sessionId: detachedSessionId })
         }
       })
       socket.on('error', () => {
@@ -391,7 +419,7 @@ export class KreeyaDaemon {
         this.attachedClients.delete(socket)
         socket.destroy()
         if (detachedSessionId) {
-          void this.maybeAutoPruneEmptySession(detachedSessionId)
+          this.rootCtx.emit('session/client-detached', { sessionId: detachedSessionId })
         }
       })
     })
@@ -1548,30 +1576,6 @@ export class KreeyaDaemon {
     })
   }
 
-  /**
-   * Lifecycle hook: automatically prune a session (and its scratch worktree) when it exits
-   * with zero user messages, no active run, no other attached clients, and no pending modals.
-   */
-  private async maybeAutoPruneEmptySession(sessionId: string): Promise<void> {
-    const session = this.sessions.get(sessionId)
-    if (!session) return
-    if (session.getState().status === 'running') return
-    for (const sid of this.attachedClients.values()) {
-      if (sid === sessionId) return
-    }
-    if (
-      this.approvalBroker.listPending(sessionId).length > 0 ||
-      this.questionBroker.listPending(sessionId).length > 0
-    ) {
-      return
-    }
-    if (!(await session.isEmpty())) return
-    this.sessions.delete(sessionId)
-    this.checkpoints.delete(sessionId)
-    this.compactions.delete(sessionId)
-    await session.close().catch(() => {})
-  }
-
   async stop(): Promise<void> {
     this.approvalBroker.clearAll()
     this.questionBroker.clearAll()
@@ -1581,14 +1585,7 @@ export class KreeyaDaemon {
       sock.destroy()
     }
     this.attachedClients.clear()
-    for (const [sid, session] of [...this.sessions.entries()]) {
-      if (await session.isEmpty().catch(() => false)) {
-        this.sessions.delete(sid)
-        this.checkpoints.delete(sid)
-        this.compactions.delete(sid)
-        await session.close().catch(() => {})
-      }
-    }
+    await this.rootCtx.parallel('daemon/stopping')
     if (this.server) {
       await new Promise<void>((resolve) => {
         this.server!.close(() => resolve())
