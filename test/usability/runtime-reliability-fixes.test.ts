@@ -554,11 +554,21 @@ describe('Runtime reliability fixes: non-interactive approvals, retries, edit un
     await client.configPatch('global', { preferences: { model: 'openrouter/arch-test' } }, repo)
     await client.createSession(repo, 'arch-1')
 
-    await client.sendPrompt('arch-1', 'inspect big.txt and many.txt')
+    const pushedToolResults: Array<{ tool: string; output: string; isError: boolean }> = []
+    const conn = await client.attach('arch-1', (ev) => {
+      if (ev.event === 'tool_result') {
+        pushedToolResults.push({ tool: ev.tool, output: ev.output, isError: ev.isError })
+      }
+    })
 
-    // 1. Explicit truncation notices on read_file (64k) and grep_files (100 matches)
+    await client.sendPrompt('arch-1', 'inspect big.txt and many.txt')
+    conn.detach()
+
+    // 1. Explicit truncation notices on read_file (64k) and grep_files (100 matches) + live tool_result push events
     expect(turn1BigOutput).toContain('[truncated: showed first 64,000 of 70,000 chars]')
     expect(turn1GrepOutput).toContain('[truncated: showed first 100 of 120 matches')
+    expect(pushedToolResults.some((r) => r.tool === 'read_file' && r.output.includes('AAAA'))).toBe(true)
+    expect(pushedToolResults.some((r) => r.tool === 'grep_files' && r.output.includes('MATCH_LINE_0'))).toBe(true)
 
     // 2. Turn 2 replays persisted tool_call and tool_result events from events.jsonl — EXACTLY ONCE per call ID
     await client.sendPrompt('arch-1', 'what was in many.txt?')
@@ -590,6 +600,9 @@ describe('Runtime reliability fixes: non-interactive approvals, retries, edit un
     await client.slash('arch-1', `/export ${exportPath}`)
     const exportedMd = await fs.readFile(exportPath, 'utf8')
     expect(exportedMd).toContain('what was in many.txt?')
+    expect(exportedMd).toContain('### Tool Call: `read_file`')
+    expect(exportedMd).toContain('### Tool Result: `grep_files` (ok)')
+    expect(exportedMd).toContain('MATCH_LINE_0')
     expect(exportedMd).not.toContain('/settings')
     expect(exportedMd).not.toContain('Opening settings modal')
 

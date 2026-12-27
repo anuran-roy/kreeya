@@ -675,9 +675,17 @@ export class KreeyaDaemon {
           skippedTurns.add(ev.turn)
         }
       }
-      const messages = events.filter(
-        (e): e is Extract<typeof e, { type: 'user_message' | 'assistant_message' }> =>
-          (e.type === 'user_message' || e.type === 'assistant_message') &&
+      const exportable = events.filter(
+        (
+          e,
+        ): e is Extract<
+          typeof e,
+          { type: 'user_message' | 'assistant_message' | 'tool_call' | 'tool_result' }
+        > =>
+          (e.type === 'user_message' ||
+            e.type === 'assistant_message' ||
+            e.type === 'tool_call' ||
+            e.type === 'tool_result') &&
           !skippedTurns.has(e.turn),
       )
 
@@ -706,18 +714,31 @@ export class KreeyaDaemon {
         '---',
         '',
       ]
-      for (const msg of messages) {
-        mdLines.push(msg.type === 'user_message' ? '## User' : '## Assistant')
-        mdLines.push('')
-        mdLines.push(msg.text)
-        mdLines.push('')
+      for (const ev of exportable) {
+        if (ev.type === 'user_message') {
+          mdLines.push('## User', '', ev.text, '')
+        } else if (ev.type === 'assistant_message') {
+          mdLines.push('## Assistant', '', ev.text, '')
+        } else if (ev.type === 'tool_call') {
+          mdLines.push(`### Tool Call: \`${ev.tool}\``, '', '```json', JSON.stringify(ev.args, null, 2), '```', '')
+        } else if (ev.type === 'tool_result') {
+          const lang = /^---\s+a\//m.test(ev.output) && /^\+\+\+\s+b\//m.test(ev.output) ? 'diff' : ''
+          mdLines.push(
+            `### Tool Result: \`${ev.tool}\` (${ev.ok ? 'ok' : 'error'})`,
+            '',
+            `\`\`\`${lang}`,
+            ev.output,
+            '```',
+            '',
+          )
+        }
       }
 
       await fs.mkdir(path.dirname(targetPath), { recursive: true })
       await fs.writeFile(targetPath, mdLines.join('\n'), 'utf8')
       return {
         kind: 'control',
-        output: `Exported ${messages.length} messages to ${targetPath}`,
+        output: `Exported ${exportable.length} entries to ${targetPath}`,
       }
     })
 
@@ -1084,6 +1105,14 @@ export class KreeyaDaemon {
             onToolDiff: (payload) => {
               this.pushToSessionClients(s.sessionId, {
                 event: 'tool_diff',
+                sessionId: s.sessionId,
+                turn: nextTurn,
+                ...payload,
+              })
+            },
+            onToolResult: (payload) => {
+              this.pushToSessionClients(s.sessionId, {
+                event: 'tool_result',
                 sessionId: s.sessionId,
                 turn: nextTurn,
                 ...payload,

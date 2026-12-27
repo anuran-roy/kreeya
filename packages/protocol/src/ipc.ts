@@ -255,6 +255,15 @@ export type DaemonPushEvent =
       removedLines: number
     }
   | {
+      event: 'tool_result'
+      sessionId: string
+      turn: number
+      tool: string
+      target?: string
+      output: string
+      isError: boolean
+    }
+  | {
       event: 'subagent_update'
       rootSessionId: string
       subagent: SubagentSummary

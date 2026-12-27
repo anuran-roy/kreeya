@@ -49,6 +49,13 @@ export interface ToolDiffPayload {
   removedLines: number
 }
 
+export interface ToolResultPayload {
+  tool: string
+  target?: string
+  output: string
+  isError: boolean
+}
+
 export interface TurnContext {
   sessionId: string
   rootSessionId: string
@@ -66,6 +73,7 @@ export interface TurnContext {
   signal: AbortSignal
   onStreamDelta?: (kind: 'text' | 'thinking', text: string) => void
   onToolDiff?: (payload: ToolDiffPayload) => void
+  onToolResult?: (payload: ToolResultPayload) => void
   spawnChild?: (spec: SubagentSpec) => Promise<SubagentResult>
   messageChild?: (subagentId: string, message: string) => Promise<SubagentResult>
   applyChildChanges?: (
@@ -1282,6 +1290,12 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
         const notice = `\n> tool \`${tc.name}\`${enrichedTarget ? ` (${enrichedTarget})` : ''}: ${result.isError ? `error — ${result.output}` : 'ok'}\n\n`
         fullReply += notice
         turnCtx.onStreamDelta?.('text', notice)
+        turnCtx.onToolResult?.({
+          tool: tc.name,
+          target: enrichedTarget || undefined,
+          output: result.output,
+          isError: result.isError,
+        })
 
         messages.push({
           role: 'tool_result',
@@ -1792,6 +1806,7 @@ export class ManagedSession {
     opts?: {
       onStreamDelta?: (kind: 'text' | 'thinking', text: string) => void
       onToolDiff?: (payload: ToolDiffPayload) => void
+      onToolResult?: (payload: ToolResultPayload) => void
     },
   ): Promise<SessionTurnResponse> {
     if (this.draining) {
@@ -1870,6 +1885,7 @@ export class ManagedSession {
       signal: abortController.signal,
       onStreamDelta: opts?.onStreamDelta,
       onToolDiff: opts?.onToolDiff,
+      onToolResult: opts?.onToolResult,
       spawnChild: async (spec) => {
         const cleanupController = new AbortController()
         const res = await spawnSubagent(

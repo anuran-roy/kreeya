@@ -1129,6 +1129,14 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     fullNode: Renderable
     truncated: boolean
   }> = []
+  const toolResultEntries: Array<{
+    header: TextRenderable
+    bodyNode: TextRenderable
+    tool: string
+    target?: string
+    lineCount: number
+    isError: boolean
+  }> = []
   const queuedMessages: string[] = []
   const appendTranscript = (
     role: 'system' | 'user' | 'assistant' | 'error',
@@ -1188,6 +1196,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     }
     thinkingNodes.length = 0
     diffEntries.length = 0
+    toolResultEntries.length = 0
     queuedMessages.length = 0
     appState.transcript.length = 0
     streamingTurn = null
@@ -1438,6 +1447,60 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         previewNode,
         fullNode,
         truncated,
+      })
+      renderer.requestRender()
+    } else if (ev.event === 'tool_result') {
+      // Skip non-error edit_file/write_file because tool_diff already renders the colored diff
+      if (!ev.isError && (ev.tool === 'edit_file' || ev.tool === 'write_file')) {
+        return
+      }
+      if (streamingNode) {
+        streamingNode.streaming = false
+        streamingNode.content = streamingBuffer
+        streamingNode = null
+        streamingBuffer = ''
+      }
+      thinkingNode = null
+      thinkingBuffer = ''
+      lastStreamKind = null
+      if (welcomeEntry.visible) welcomeEntry.visible = false
+
+      const lineCount = ev.output ? ev.output.split('\n').length : 0
+      const expanded = activeUiPrefs.showThinking || ev.isError
+      const targetStr = ev.target ? ` (${ev.target})` : ''
+      const summary = ev.isError ? 'error' : `${lineCount} line${lineCount === 1 ? '' : 's'}`
+      const hint = expanded ? ' · Ctrl+O hide result' : ' · Ctrl+O show result'
+
+      const header = new TextRenderable(renderer, {
+        id: `transcript-toolres-header-${++entrySeq}`,
+        width: '100%',
+        flexShrink: 0,
+        content: `▸ result \`${ev.tool}\`${targetStr}: ${summary}${hint}`,
+        fg: ev.isError ? activeTheme.colors.danger : activeTheme.colors.textMuted,
+      })
+      const displayOutput =
+        ev.output.length > 4000
+          ? `${ev.output.slice(0, 4000)}\n… [${ev.output.length - 4000} more chars]`
+          : ev.output
+      const bodyNode = new TextRenderable(renderer, {
+        id: `transcript-toolres-body-${++entrySeq}`,
+        width: '100%',
+        flexShrink: 0,
+        content: `${displayOutput}\n`,
+        fg: ev.isError ? activeTheme.colors.danger : activeTheme.colors.thinkingText,
+        visible: expanded,
+      })
+
+      transcriptNodes.push(header, bodyNode)
+      transcriptBox.add(header)
+      transcriptBox.add(bodyNode)
+      toolResultEntries.push({
+        header,
+        bodyNode,
+        tool: ev.tool,
+        target: ev.target,
+        lineCount,
+        isError: ev.isError,
       })
       renderer.requestRender()
     } else if (ev.event === 'ui_config_updated') {
@@ -1859,12 +1922,21 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
               : ' · Ctrl+O expand full diff'
             entry.header.content = `✎ ${entry.tool} ${entry.filePath} (+${entry.addedLines} -${entry.removedLines})${hint}`
           }
+          for (const entry of toolResultEntries) {
+            entry.bodyNode.visible = nextShowThinking
+            const targetStr = entry.target ? ` (${entry.target})` : ''
+            const summary = entry.isError
+              ? 'error'
+              : `${entry.lineCount} line${entry.lineCount === 1 ? '' : 's'}`
+            const hint = nextShowThinking ? ' · Ctrl+O hide result' : ' · Ctrl+O show result'
+            entry.header.content = `▸ result \`${entry.tool}\`${targetStr}: ${summary}${hint}`
+          }
           if (busy) {
             renderLoaderFrame()
           } else {
             appendTranscript(
               'system',
-              `Thinking & full diffs: ${nextShowThinking ? 'ON' : 'OFF'} (Ctrl+O)`,
+              `Thinking, diffs & tool results: ${nextShowThinking ? 'ON' : 'OFF'} (Ctrl+O)`,
             )
           }
           void opts.client
