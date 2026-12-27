@@ -4,6 +4,28 @@ export const MIN_TERMINAL_WIDTH = 60
 export const MIN_TERMINAL_HEIGHT = 14
 export const MAX_CONTENT_WIDTH = 120
 
+export interface EscLayer {
+  id: string
+  zIndex: number
+  visible: boolean
+  onEscape: () => void | Promise<void>
+}
+
+/**
+ * Selects the single visible component with the largest z-index (the frontmost component).
+ * Ties break in favor of the later-registered layer (matching painter's order).
+ */
+export function resolveFrontmostEscLayer(layers: readonly EscLayer[]): EscLayer | null {
+  let winner: EscLayer | null = null
+  for (const layer of layers) {
+    if (!layer.visible) continue
+    if (!winner || layer.zIndex >= winner.zIndex) {
+      winner = layer
+    }
+  }
+  return winner
+}
+
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
 
 /**

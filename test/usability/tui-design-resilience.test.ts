@@ -11,6 +11,7 @@ import {
   renderApprovalModalContent,
   renderTooSmallScreen,
   renderWelcomeEmptyState,
+  resolveFrontmostEscLayer,
   truncateToWidth,
 } from '@kreeya/cli'
 
@@ -107,5 +108,47 @@ describe('TUI Design Resilience: Unicode/RTL width, resize gates, accessible sym
     expect(parseCliArgs(['--help']).showHelp).toBe(true)
     expect(parseCliArgs(['--version']).showVersion).toBe(true)
     expect(parseCliArgs(['--no-color']).noColor).toBe(true)
+  })
+
+  it('routes Esc strictly to the visible component with the largest z-index (frontmost)', () => {
+    const fired: string[] = []
+    const mk = (id: string, zIndex: number, visible: boolean) => ({
+      id,
+      zIndex,
+      visible,
+      onEscape: () => {
+        fired.push(id)
+      },
+    })
+
+    // Nested stack: activeTurn (0) < subagentInspect (1) < settings (100) < approval (110) < modelPicker (120) < apiKey (130)
+    const layers = [
+      mk('activeTurn', 0, true),
+      mk('subagentInspect', 1, true),
+      mk('settings', 100, true),
+      mk('approval', 110, true),
+      mk('modelPicker', 120, true),
+      mk('apiKey', 130, true),
+      mk('tooSmall', 200, false),
+    ]
+    const winner1 = resolveFrontmostEscLayer(layers)
+    expect(winner1?.id).toBe('apiKey')
+    winner1?.onEscape()
+    expect(fired).toEqual(['apiKey'])
+
+    // Once apiKey closes, modelPicker (120) wins over approval (110) and settings (100)
+    layers[5].visible = false
+    const winner2 = resolveFrontmostEscLayer(layers)
+    expect(winner2?.id).toBe('modelPicker')
+
+    // Once modals close, subagentInspect (1) wins over activeTurn (0)
+    layers[4].visible = false
+    layers[3].visible = false
+    layers[2].visible = false
+    const winner3 = resolveFrontmostEscLayer(layers)
+    expect(winner3?.id).toBe('subagentInspect')
+
+    // When nothing is visible, returns null
+    expect(resolveFrontmostEscLayer([mk('a', 100, false), mk('b', 120, false)])).toBeNull()
   })
 })

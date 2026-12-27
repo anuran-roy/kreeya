@@ -26,6 +26,7 @@ import { copyToClipboard } from './tui/clipboard'
 import { HistoryEntry, PromptHistoryNavigator } from './tui/history-navigator'
 import {
   ApprovalModalData,
+  EscLayer,
   formatResponsiveFooterBar,
   formatResponsiveTopBar,
   formatUsdCost,
@@ -33,6 +34,7 @@ import {
   renderApprovalModalContent,
   renderTooSmallScreen,
   renderWelcomeEmptyState,
+  resolveFrontmostEscLayer,
 } from './tui/layout'
 import {
   buildColoredDiffStyledText,
@@ -1811,6 +1813,133 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     }
   })
 
+  const getEscLayers = (): EscLayer[] => [
+    {
+      id: 'activeTurn',
+      zIndex: 0,
+      visible: busy,
+      onEscape: () => {
+        appendTranscript('system', 'Interrupting active turn…')
+        void opts.client
+          .interruptTurn(appState.session.sessionId, 'user pressed Esc')
+          .catch(() => {})
+      },
+    },
+    {
+      id: 'subagentInspect',
+      zIndex: subagentInspectBox.zIndex || 1,
+      visible: subagentInspectBox.visible && Boolean(subagentInspectCtrl),
+      onEscape: () => {
+        if (!subagentInspectCtrl) return
+        const action = subagentInspectCtrl.handleEscape()
+        if (action === 'interrupt') {
+          refreshChrome()
+          void opts.client
+            .interruptSubagent(
+              appState.session.sessionId,
+              subagentInspectCtrl.summary.sessionId,
+              'user pressed Esc',
+            )
+            .catch(() => {})
+        } else {
+          closeSubagentInspectView()
+        }
+      },
+    },
+    {
+      id: 'suggest',
+      zIndex: suggestBox.zIndex || 10,
+      visible: autoSuggest.isOpen && suggestBox.visible,
+      onEscape: () => {
+        autoSuggest.dismiss()
+        suggestBox.visible = false
+        renderer.requestRender()
+      },
+    },
+    {
+      id: 'settings',
+      zIndex: settingsModalBox.zIndex,
+      visible: settingsModalBox.visible && Boolean(settingsCtrl),
+      onEscape: async () => {
+        await closeSettingsModal(true)
+      },
+    },
+    {
+      id: 'approval',
+      zIndex: approvalModalBox.zIndex,
+      visible: approvalModalBox.visible && Boolean(pendingApproval),
+      onEscape: async () => {
+        if (!pendingApproval) return
+        const current = pendingApproval
+        pendingApproval = null
+        approvalModalBox.visible = false
+        if (!subagentInspectBox.visible) {
+          promptInput.focus()
+        }
+        await opts.client.respondApproval(current.approvalId, 'deny-once').catch(() => {})
+        appendTranscript('system', `Approval ${current.approvalId}: deny-once`)
+        refreshChrome()
+        renderer.requestRender()
+      },
+    },
+    {
+      id: 'question',
+      zIndex: questionModalBox.zIndex,
+      visible: questionModalBox.visible && Boolean(questionCtrl),
+      onEscape: async () => {
+        if (!questionCtrl) return
+        if (questionCtrl.otherInputActive) {
+          questionCtrl.otherInputActive = false
+          questionOtherInput.blur()
+          refreshChrome()
+          renderer.requestRender()
+          return
+        }
+        await finishQuestionModal(questionCtrl.cancel())
+      },
+    },
+    {
+      id: 'modelPicker',
+      zIndex: modelPickerBox.zIndex,
+      visible: modelPickerBox.visible && Boolean(modelPickerCtrl),
+      onEscape: () => {
+        closeModelPickerModal()
+      },
+    },
+    {
+      id: 'sessions',
+      zIndex: sessionsModalBox.zIndex,
+      visible: sessionsModalBox.visible && Boolean(sessionsCtrl),
+      onEscape: () => {
+        closeSessionsModal()
+      },
+    },
+    {
+      id: 'agents',
+      zIndex: agentsModalBox.zIndex,
+      visible: agentsModalBox.visible && Boolean(agentsCtrl),
+      onEscape: () => {
+        closeAgentsModal()
+      },
+    },
+    {
+      id: 'apiKey',
+      zIndex: apiKeyModalBox.zIndex,
+      visible: apiKeyModalBox.visible && Boolean(apiKeyCtrl),
+      onEscape: () => {
+        closeApiKeyModal()
+      },
+    },
+    {
+      id: 'tooSmall',
+      zIndex: tooSmallOverlay.zIndex,
+      visible: tooSmallOverlay.visible,
+      onEscape: () => {
+        // Frontmost resize gate absorbs Esc
+      },
+    },
+  ]
+
   renderer.keyInput.on(
     'keypress',
     async (key: { name?: string; ctrl?: boolean; shift?: boolean; sequence?: string }) => {
@@ -1824,27 +1953,23 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         return
       }
 
+      // Esc is active ONLY for the visible component with the largest z-index (frontmost)
+      if (key.name === 'escape') {
+        const frontmost = resolveFrontmostEscLayer(getEscLayers())
+        if (frontmost) {
+          await frontmost.onEscape()
+        }
+        return
+      }
+
       // Nested API Key Dialog (zIndex 130)
       if (apiKeyModalBox.visible && apiKeyCtrl) {
-        if (key.name === 'escape') {
-          closeApiKeyModal()
-        }
         return
       }
 
       // AI Question Dialog with "Other…" textbox (zIndex 115)
       if (questionModalBox.visible && questionCtrl) {
         if (questionCtrl.otherInputActive) {
-          if (key.name === 'escape') {
-            questionCtrl.otherInputActive = false
-            questionOtherInput.blur()
-            refreshChrome()
-            renderer.requestRender()
-          }
-          return
-        }
-        if (key.name === 'escape') {
-          await finishQuestionModal(questionCtrl.cancel())
           return
         }
         if (key.name === 'up') {
