@@ -242,7 +242,8 @@ export class SessionToolsService extends Service {
     if (this.opts.readOnly) {
       throw new Error('Mutating git tools are stripped in readonly mode')
     }
-    await this.runWtGit(worktreePath, ['add', '-A', '--', '.', ':!node_modules'])
+    await this.runWtGit(worktreePath, ['add', '-A', '--', '.'])
+    await this.runWtGit(worktreePath, ['reset', '-q', '--', 'node_modules']).catch(() => {})
     const { stdout: treeSha } = await this.runWtGit(worktreePath, ['write-tree'])
     const { stdout: parentSha } = await this.runWtGit(worktreePath, ['rev-parse', 'HEAD'])
     const { stdout: commitSha } = await this.runWtGit(
@@ -264,7 +265,8 @@ export class SessionToolsService extends Service {
     if (this.opts.readOnly) {
       throw new Error('Mutating git tools are stripped in readonly mode')
     }
-    await this.runWtGit(cwd, ['add', '-A', '--', '.', ':!node_modules'])
+    await this.runWtGit(cwd, ['add', '-A', '--', '.'])
+    await this.runWtGit(cwd, ['reset', '-q', '--', 'node_modules']).catch(() => {})
     await this.runWtGit(cwd, ['commit', '-m', message], {
       GIT_AUTHOR_NAME: 'kreeya',
       GIT_AUTHOR_EMAIL: 'kreeya@local',

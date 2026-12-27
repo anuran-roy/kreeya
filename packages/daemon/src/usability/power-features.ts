@@ -104,7 +104,8 @@ export class CheckpointManager {
     const idxEnv = { GIT_INDEX_FILE: tmpIndex }
     try {
       await this.git(['read-tree', 'HEAD'], idxEnv)
-      await this.git(['add', '-A', '--', '.', ':!node_modules'], idxEnv)
+      await this.git(['add', '-A', '--', '.'], idxEnv)
+      await this.git(['reset', '-q', '--', 'node_modules'], idxEnv).catch(() => {})
       const { stdout: treeSha } = await this.git(['write-tree'], idxEnv)
       const { stdout: parentSha } = await this.git(['rev-parse', 'HEAD'])
       const { stdout: commitSha } = await this.git(
