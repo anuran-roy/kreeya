@@ -172,6 +172,7 @@ export type SessionEvent =
       mode: 'readonly' | 'isolated-write'
       role?: 'coder' | 'reviewer'
       task: string
+      baseSha?: string
       ts: string
     }
   | {

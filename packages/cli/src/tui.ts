@@ -2316,9 +2316,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
                 appState.session.sessionId,
                 selected.sessionId,
               )
-              agentsCtrl.statusMessage = res.cleaned
-                ? `Cleaned up worktree for ${selected.sessionId}.`
-                : `Worktree for ${selected.sessionId} already cleaned.`
+              agentsCtrl.statusMessage = res.warning
+                ? res.warning
+                : res.cleaned
+                  ? `Cleaned up worktree for ${selected.sessionId}.`
+                  : `Worktree for ${selected.sessionId} already cleaned.`
             } catch (err) {
               agentsCtrl.statusMessage = (err as Error).message
             }
@@ -2478,6 +2480,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     }
     if (text === '/quit' || text === '/exit') {
       shutdownTui()
+      return
+    }
+    // First-run UX: if no model is selected yet and user types a chat prompt, open Model Picker
+    if (activeModel === 'default' && !text.startsWith('/') && !text.startsWith('!')) {
+      appendTranscript('system', 'Select a provider & model first (opening /models)...')
+      openModelPickerModal(false)
       return
     }
 

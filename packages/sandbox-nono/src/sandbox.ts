@@ -1,4 +1,4 @@
-import { ChildProcess, spawn } from 'node:child_process'
+import { ChildProcess, execFileSync, spawn } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 import { Context, Service } from 'cordis'
@@ -16,6 +16,7 @@ export interface NonoShellSpec {
   worktreeDir: string // Working directory (RW for root/isolated-write; RO for readonly sub-agent)
   readOnlyWorktree?: boolean
   parentGitDir: string // <repo>/.git (mounted READ-ONLY)
+  extraReadPaths?: string[] // Additional host paths mounted READ-ONLY (e.g. repo node_modules)
   allowDomains: string[]
   memoryLimitMb: number
   timeoutMs: number
@@ -34,11 +35,12 @@ export interface ExecResult {
 export interface NonoCliSandboxOptions {
   nonoBin?: string
   supportsDenyFlag?: boolean
+  supportsMemoryFlag?: boolean
 }
 
 export function buildNonoArgs(
   spec: NonoShellSpec,
-  opts: { isLinux: boolean; supportsDenyFlag: boolean },
+  opts: { isLinux: boolean; supportsDenyFlag: boolean; supportsMemoryFlag?: boolean },
 ): string[] {
   const args: string[] = [
     'run',
@@ -49,6 +51,10 @@ export function buildNonoArgs(
     '--read',
     spec.parentGitDir,
   ]
+
+  for (const roPath of spec.extraReadPaths ?? []) {
+    args.push('--read', roPath)
+  }
 
   if (spec.readOnlyWorktree) {
     args.push('--read', spec.worktreeDir)
@@ -68,7 +74,7 @@ export function buildNonoArgs(
     args.push('--block-net')
   }
 
-  if (opts.isLinux) {
+  if (opts.isLinux && opts.supportsMemoryFlag) {
     args.push('--memory', `${spec.memoryLimitMb}M`)
   }
 
@@ -79,11 +85,25 @@ export function buildNonoArgs(
   return args
 }
 
+function probeNonoSupportsMemoryFlag(nonoBin: string): boolean {
+  try {
+    const out = execFileSync(nonoBin, ['run', '--help'], {
+      encoding: 'utf8',
+      timeout: 2_000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    return /(^|\s)--memory(\s|=|,|$)/m.test(out)
+  } catch {
+    return false
+  }
+}
+
 export class NonoCliSandbox extends Service {
   private readonly isLinux = process.platform === 'linux'
   private readonly activeBySession = new Map<string, Set<number>>()
   private readonly nonoBin: string
   private readonly supportsDenyFlag: boolean
+  private readonly supportsMemoryFlag: boolean
 
   constructor(ctx: Context, opts: NonoCliSandboxOptions = {}) {
     super(ctx, 'sandbox')
@@ -92,6 +112,8 @@ export class NonoCliSandbox extends Service {
     }
     this.nonoBin = opts.nonoBin ?? 'nono'
     this.supportsDenyFlag = opts.supportsDenyFlag ?? false
+    this.supportsMemoryFlag =
+      opts.supportsMemoryFlag ?? (this.isLinux ? probeNonoSupportsMemoryFlag(this.nonoBin) : false)
   }
 
   activePidsForSession(sessionId: string): number[] {
@@ -128,6 +150,7 @@ export class NonoCliSandbox extends Service {
     const args = buildNonoArgs(spec, {
       isLinux: this.isLinux,
       supportsDenyFlag: this.supportsDenyFlag,
+      supportsMemoryFlag: this.supportsMemoryFlag,
     })
 
     const env: NodeJS.ProcessEnv = {

@@ -149,8 +149,9 @@ export class KreeyaIpcClient {
   cleanupSubagent(
     sessionId: string,
     subagentId: string,
-  ): Promise<{ subagentId: string; cleaned: boolean }> {
-    return this.request({ op: 'cleanup_subagent', sessionId, subagentId }, 10_000)
+    force = false,
+  ): Promise<{ subagentId: string; cleaned: boolean; warning?: string }> {
+    return this.request({ op: 'cleanup_subagent', sessionId, subagentId, force }, 10_000)
   }
 
   runShell(

@@ -299,6 +299,7 @@ export class SessionToolsService extends Service {
       worktreeDir: this.ctx.workspace.paths.worktreePath,
       readOnlyWorktree: this.opts.readOnly,
       parentGitDir: this.ctx.workspace.paths.parentGitDir,
+      extraReadPaths: this.ctx.workspace.paths.extraReadPaths,
       allowDomains: cfg.security.allowDomains,
       memoryLimitMb: cfg.security.memoryLimitMb,
       timeoutMs: cfg.security.timeoutMs,

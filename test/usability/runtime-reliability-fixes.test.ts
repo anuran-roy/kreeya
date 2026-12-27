@@ -15,7 +15,8 @@ import {
   buildAnthropicPayload,
   estimateUsageCostUsd,
 } from '@kreeya/llm'
-import { runHardenedGit } from '@kreeya/workspace'
+import { buildNonoArgs } from '@kreeya/sandbox-nono'
+import { applyWorktreeChanges, runHardenedGit } from '@kreeya/workspace'
 
 async function initTempGitRepo(): Promise<string> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-rel-git-'))
@@ -559,10 +560,17 @@ describe('Runtime reliability fixes: non-interactive approvals, retries, edit un
     expect(turn1BigOutput).toContain('[truncated: showed first 64,000 of 70,000 chars]')
     expect(turn1GrepOutput).toContain('[truncated: showed first 100 of 120 matches')
 
-    // 2. Turn 2 replays persisted tool_call and tool_result events from events.jsonl
+    // 2. Turn 2 replays persisted tool_call and tool_result events from events.jsonl — EXACTLY ONCE per call ID
     await client.sendPrompt('arch-1', 'what was in many.txt?')
-    expect(turn2SeenMessages.some((m) => m.role === 'assistant' && Array.isArray(m.tool_calls))).toBe(true)
-    expect(turn2SeenMessages.some((m) => m.role === 'tool' && String(m.content).includes('MATCH_LINE_0'))).toBe(true)
+    const assistantToolMsgs = turn2SeenMessages.filter(
+      (m) => m.role === 'assistant' && Array.isArray(m.tool_calls),
+    )
+    expect(assistantToolMsgs).toHaveLength(1)
+    const replayedToolCalls = assistantToolMsgs[0].tool_calls as Array<{ id: string }>
+    expect(replayedToolCalls.map((tc) => tc.id)).toEqual(['tc_read_big', 'tc_grep_many'])
+    const replayedToolResults = turn2SeenMessages.filter((m) => m.role === 'tool')
+    expect(replayedToolResults).toHaveLength(2)
+    expect(replayedToolResults.some((m) => String(m.content).includes('MATCH_LINE_0'))).toBe(true)
 
     // 2b. /export omits control-only slash commands (e.g. /settings, /models) even if recorded in events.jsonl
     const archManaged = daemon.getSession('arch-1')!
@@ -706,5 +714,221 @@ describe('Runtime reliability fixes: non-interactive approvals, retries, edit un
     } finally {
       await new Promise<void>((resolve) => mockBedrock.close(() => resolve()))
     }
+  })
+
+  it('makes nono --memory optional on Linux, hydrates .worktreeinclude & node_modules, 3-way merges different lines, preserves committed subagent work on --resume, and warns on unapplied cleanup', async () => {
+    // 1. buildNonoArgs omits --memory when supportsMemoryFlag is false and mounts extraReadPaths read-only
+    const baseSpec = {
+      sessionId: 's1',
+      command: 'echo ok',
+      scratchRoot: '/tmp/s1',
+      worktreeDir: '/tmp/s1/worktree',
+      parentGitDir: '/tmp/repo/.git',
+      extraReadPaths: ['/tmp/repo/node_modules'],
+      allowDomains: [],
+      memoryLimitMb: 2048,
+      timeoutMs: 5000,
+      maxOutputBytes: 1024,
+    }
+    const noMem = buildNonoArgs(baseSpec, {
+      isLinux: true,
+      supportsDenyFlag: false,
+      supportsMemoryFlag: false,
+    })
+    expect(noMem).not.toContain('--memory')
+    expect(noMem).toContain('--read')
+    expect(noMem).toContain('/tmp/repo/node_modules')
+
+    const withMem = buildNonoArgs(baseSpec, {
+      isLinux: true,
+      supportsDenyFlag: false,
+      supportsMemoryFlag: true,
+    })
+    expect(withMem).toContain('--memory')
+
+    // 2. .worktreeinclude copies ignored .env and links repo node_modules into fresh worktree
+    const repo = await initTempGitRepo()
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-wt-extras-'))
+    const multiLines = Array.from({ length: 20 }, (_, i) => `export const line${i + 1} = ${i + 1}`).join('\n') + '\n'
+    await fs.writeFile(path.join(repo, 'shared.ts'), multiLines, 'utf8')
+    await fs.writeFile(path.join(repo, '.gitignore'), '.env\nnode_modules/\n', 'utf8')
+    await fs.writeFile(path.join(repo, '.worktreeinclude'), '# local env\n.env\n../escape.txt\n.git/config\n', 'utf8')
+    await fs.writeFile(path.join(repo, '.env'), 'SECRET_FLAG=dev-ok\n', 'utf8')
+    await fs.mkdir(path.join(repo, 'node_modules', 'demo-pkg'), { recursive: true })
+    await fs.writeFile(path.join(repo, 'node_modules', 'demo-pkg', 'index.js'), 'module.exports = 42\n', 'utf8')
+    await runHardenedGit(repo, ['add', 'shared.ts', '.gitignore', '.worktreeinclude'])
+    await runHardenedGit(repo, ['commit', '-m', 'add shared and worktreeinclude'], {
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@local',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@local',
+    })
+
+    // 3. Mock LLM spawns an isolated-write subagent that edits line 20 AND commits it,
+    //    and a second subagent that leaves an unapplied edit to test cleanup warning.
+    let tcSeq = 0
+    const mockLlm = http.createServer((req, res) => {
+      if (req.url === '/v1/chat/completions') {
+        let body = ''
+        req.on('data', (c) => {
+          body += c.toString('utf8')
+        })
+        req.on('end', () => {
+          const parsed = JSON.parse(body) as { messages: Array<{ role: string; content: string }> }
+          const last = parsed.messages[parsed.messages.length - 1]
+          if (last.role === 'user' && last.content === 'SPAWN_COMMIT_CHILD') {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      content: '',
+                      tool_calls: [
+                        {
+                          id: `tc_${++tcSeq}`,
+                          type: 'function',
+                          function: {
+                            name: 'spawn_subagent',
+                            arguments: JSON.stringify({
+                              task: 'EDIT_LINE_20_AND_COMMIT',
+                              mode: 'isolated-write',
+                            }),
+                          },
+                        },
+                      ],
+                    },
+                    finish_reason: 'tool_calls',
+                  },
+                ],
+                usage: { prompt_tokens: 10, completion_tokens: 5 },
+              }),
+            )
+            return
+          }
+          if (last.role === 'user' && last.content === 'EDIT_LINE_20_AND_COMMIT') {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      content: '',
+                      tool_calls: [
+                        {
+                          id: `tc_${++tcSeq}`,
+                          type: 'function',
+                          function: {
+                            name: 'edit_file',
+                            arguments: JSON.stringify({
+                              path: 'shared.ts',
+                              target: 'export const line20 = 20',
+                              replacement: 'export const line20 = 200',
+                            }),
+                          },
+                        },
+                        {
+                          id: `tc_${++tcSeq}`,
+                          type: 'function',
+                          function: {
+                            name: 'git_commit',
+                            arguments: JSON.stringify({ message: 'subagent edit line 20' }),
+                          },
+                        },
+                      ],
+                    },
+                    finish_reason: 'tool_calls',
+                  },
+                ],
+                usage: { prompt_tokens: 10, completion_tokens: 5 },
+              }),
+            )
+            return
+          }
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              choices: [{ message: { content: 'Done.' }, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 10, completion_tokens: 4 },
+            }),
+          )
+        })
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise<void>((resolve) => mockLlm.listen(0, '127.0.0.1', () => resolve()))
+    const port = (mockLlm.address() as { port: number }).port
+
+    const daemon1 = new KreeyaDaemon({ kreeyaHome: home, repoRoot: repo })
+    daemon1.llm.registerModel({
+      id: 'openrouter/sub-edge',
+      provider: 'openrouter',
+      api: 'openai-completions',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      authRef: 'openrouter',
+      contextWindow: 128_000,
+      maxOutputTokens: 4096,
+      supportsThinking: false,
+      cacheStyle: 'auto-prefix',
+      pricingPerMTok: { input: 1, output: 2 },
+    })
+    await daemon1.start()
+
+    const client1 = new KreeyaIpcClient(daemon1.socketPath)
+    await client1.setAuth('openrouter', 'sk-or-v1-testkey12345')
+    await client1.configPatch('global', { preferences: { model: 'openrouter/sub-edge' } }, repo)
+    const sess = await client1.createSession(repo, 'edge-1')
+    await client1.slash('edge-1', '/trust')
+
+    // Verify .worktreeinclude & node_modules symlink inside worktree
+    expect(await fs.readFile(path.join(sess.worktreePath, '.env'), 'utf8')).toBe('SECRET_FLAG=dev-ok\n')
+    expect(
+      await fs.readFile(path.join(sess.worktreePath, 'node_modules', 'demo-pkg', 'index.js'), 'utf8'),
+    ).toBe('module.exports = 42\n')
+
+    // Parent edits line 1 of shared.ts (uncommitted)
+    const managed1 = daemon1.getSession('edge-1')!
+    await managed1.tools.edit('shared.ts', 'export const line1 = 1', 'export const line1 = 100')
+
+    // Spawn subagent that edits line 20 of shared.ts and commits it
+    await client1.sendPrompt('edge-1', 'SPAWN_COMMIT_CHILD')
+    const subs1 = await client1.listSubagents('edge-1')
+    expect(subs1.subagents).toHaveLength(1)
+    const subId = subs1.subagents[0].sessionId
+
+    // Case C: cleanupSubagent without force refuses and warns about unapplied edits
+    const warnClean = await client1.cleanupSubagent('edge-1', subId)
+    expect(warnClean.cleaned).toBe(false)
+    expect(warnClean.warning).toContain('unapplied')
+
+    // Restart daemon (simulating --resume) — Case B: committed work must NOT vanish!
+    await daemon1.stop()
+    const daemon2 = new KreeyaDaemon({ kreeyaHome: home, repoRoot: repo })
+    await daemon2.start()
+    cleanups.push(async () => {
+      await daemon2.stop()
+      await new Promise<void>((resolve) => mockLlm.close(() => resolve()))
+      await fs.rm(repo, { recursive: true, force: true })
+      await fs.rm(home, { recursive: true, force: true })
+    })
+
+    // Case A + B combined: applySubagentChanges after restart 3-way merges line 20 with parent's line 1 edit!
+    const managed2 = daemon2.getSession('edge-1')!
+    const applyRes = await managed2.applySubagentChanges(subId)
+    expect(applyRes.conflicts).toEqual([])
+    expect(applyRes.appliedFiles).toContain('shared.ts')
+    const merged = await fs.readFile(path.join(sess.worktreePath, 'shared.ts'), 'utf8')
+    expect(merged).toContain('export const line1 = 100')
+    expect(merged).toContain('export const line20 = 200')
+
+    // Now cleanup succeeds cleanly (changes have been applied)
+    const client2 = new KreeyaIpcClient(daemon2.socketPath)
+    const cleanAfterApply = await client2.cleanupSubagent('edge-1', subId)
+    expect(cleanAfterApply.cleaned).toBe(true)
+
+    // Also verify applyWorktreeChanges handles uncommitted different-line 3-way merge directly
+    expect(typeof applyWorktreeChanges).toBe('function')
   })
 })

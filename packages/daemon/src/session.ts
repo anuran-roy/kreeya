@@ -77,7 +77,10 @@ export interface TurnContext {
     conflicts: string[]
     cleanedUp: boolean
   }>
-  cleanupChild?: (subagentId: string) => Promise<{ subagentId: string; cleaned: boolean }>
+  cleanupChild?: (
+    subagentId: string,
+    opts?: { force?: boolean },
+  ) => Promise<{ subagentId: string; cleaned: boolean; warning?: string }>
 }
 
 export type TurnHandler = (ctx: TurnContext) => Promise<string>
@@ -351,13 +354,17 @@ function buildLlmToolsForSession(
       defs.push({
         name: 'cleanup_subagent',
         description:
-          'Explicitly signal cleanup and deletion of a finished sub-agent worktree once you have reviewed or applied its changes.',
+          'Explicitly signal cleanup and deletion of a finished sub-agent worktree once you have reviewed or applied its changes. Refuses with a warning if unapplied edits exist unless force=true.',
         inputSchema: {
           type: 'object',
           properties: {
             subagentId: {
               type: 'string',
               description: 'The sessionId of the finished sub-agent whose worktree to clean up.',
+            },
+            force: {
+              type: 'boolean',
+              description: 'Set true to discard unapplied edits and delete the worktree anyway (default false).',
             },
           },
           required: ['subagentId'],
@@ -460,7 +467,10 @@ async function executeLlmToolCall(
       conflicts: string[]
       cleanedUp: boolean
     }>
-    cleanupChild?: (subagentId: string) => Promise<{ subagentId: string; cleaned: boolean }>
+    cleanupChild?: (
+      subagentId: string,
+      opts?: { force?: boolean },
+    ) => Promise<{ subagentId: string; cleaned: boolean; warning?: string }>
   },
 ): Promise<{ output: string; isError: boolean }> {
   try {
@@ -719,10 +729,10 @@ async function executeLlmToolCall(
         if (!subagentId) {
           return { output: 'cleanup_subagent requires a non-empty subagentId.', isError: true }
         }
-        const res = await extraCtx.cleanupChild(subagentId)
+        const res = await extraCtx.cleanupChild(subagentId, { force: input.force === true })
         return {
           output: JSON.stringify(res),
-          isError: false,
+          isError: Boolean(res.warning),
         }
       }
       default:
@@ -1162,18 +1172,6 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
         })
       }
       if (roundText) assistantBlocks.push({ type: 'text', text: roundText })
-      // Persist tool_call events before executing so history replays real tool invocations
-      for (const tc of roundToolCalls) {
-        await sessionCtx.sessionStore?.appendEvent({
-          type: 'tool_call',
-          turn: turnCtx.turn,
-          callId: tc.id,
-          tool: tc.name,
-          args: tc.input,
-          ts: new Date().toISOString(),
-        })
-      }
-
       for (const tc of roundToolCalls) {
         assistantBlocks.push({ type: 'tool_call', id: tc.id, name: tc.name, input: tc.input })
       }
@@ -1184,7 +1182,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
         model: spec.id,
       })
 
-      // Persist tool_call events before executing so history replays real tool invocations
+      // Persist tool_call events once before executing so history replays real tool invocations
       for (const tc of roundToolCalls) {
         await sessionCtx.sessionStore?.appendEvent({
           type: 'tool_call',
@@ -1332,6 +1330,7 @@ export interface SubagentRecord {
   worktreePath: string
   worktreeGitDir?: string
   baseSha?: string
+  changesApplied: boolean
   worktreeCleaned: boolean
   cleanupController: AbortController
   cleanupWorktree?: () => Promise<void>
@@ -1649,11 +1648,9 @@ export class ManagedSession {
             try {
               const { stdout: gd } = await runHardenedGit(wtPath, ['rev-parse', '--git-dir'])
               worktreeGitDir = path.resolve(wtPath, gd.trim())
-              const { stdout: sha } = await runHardenedWorktreeGit(worktreeGitDir, wtPath, [
-                'rev-parse',
-                'HEAD',
-              ])
-              baseSha = sha.trim()
+              // Preserve the original starting baseSha from subagent_spawn (NEVER child HEAD,
+              // which would hide commits made by the subagent before daemon restart).
+              baseSha = ev.baseSha ?? this.workspace.paths.baseSha
               const scratchDir = path.join(this.kreeyaHome, 'scratch', ev.childId)
               const repoRoot = this.workspace.paths.repoRoot
               cleanupWorktree = async () => {
@@ -1692,6 +1689,7 @@ export class ManagedSession {
           worktreePath: wtPath,
           worktreeGitDir,
           baseSha,
+          changesApplied: false,
           worktreeCleaned,
           cleanupController: new AbortController(),
           cleanupWorktree,
@@ -1929,6 +1927,7 @@ export class ManagedSession {
                 worktreePath: childWt,
                 worktreeGitDir: childWtGitDir,
                 baseSha: childBaseSha,
+                changesApplied: false,
                 worktreeCleaned: false,
                 cleanupController,
                 abort,
@@ -2089,7 +2088,7 @@ export class ManagedSession {
         )
       },
       applyChildChanges: (subagentId, opts) => this.applySubagentChanges(subagentId, opts),
-      cleanupChild: (subagentId) => this.cleanupSubagent(subagentId),
+      cleanupChild: (subagentId, opts) => this.cleanupSubagent(subagentId, opts),
     })
 
     this.activeTurnPromise = runPromise
@@ -2247,7 +2246,10 @@ export class ManagedSession {
     }
   }
 
-  async cleanupSubagent(subagentId: string): Promise<{ subagentId: string; cleaned: boolean }> {
+  async cleanupSubagent(
+    subagentId: string,
+    opts?: { force?: boolean },
+  ): Promise<{ subagentId: string; cleaned: boolean; warning?: string }> {
     const rec = this.subagents.get(subagentId)
     if (!rec) {
       throw new Error(`Unknown subagent: ${subagentId}`)
@@ -2258,6 +2260,47 @@ export class ManagedSession {
     if (rec.worktreeCleaned) {
       return { subagentId, cleaned: false }
     }
+
+    // Warn and refuse if unapplied edits exist unless force=true
+    if (
+      !opts?.force &&
+      !rec.changesApplied &&
+      rec.summary.mode === 'isolated-write' &&
+      rec.worktreeGitDir &&
+      rec.baseSha
+    ) {
+      try {
+        const [{ stdout: trackedOut }, { stdout: untrackedOut }] = await Promise.all([
+          runHardenedWorktreeGit(rec.worktreeGitDir, rec.worktreePath, [
+            'diff',
+            '--name-only',
+            rec.baseSha,
+          ]),
+          runHardenedWorktreeGit(rec.worktreeGitDir, rec.worktreePath, [
+            'ls-files',
+            '--others',
+            '--exclude-standard',
+          ]),
+        ])
+        const unapplied = [
+          ...trackedOut.split('\n').map((l) => l.trim()).filter(Boolean),
+          ...untrackedOut
+            .split('\n')
+            .map((l) => l.trim())
+            .filter((l) => Boolean(l) && l !== 'node_modules' && !l.startsWith('node_modules/')),
+        ]
+        if (unapplied.length > 0) {
+          return {
+            subagentId,
+            cleaned: false,
+            warning: `Subagent ${subagentId} has ${unapplied.length} unapplied file(s) (${unapplied.slice(0, 5).join(', ')}). Run apply_subagent_changes first or pass force=true to discard them.`,
+          }
+        }
+      } catch {
+        // Proceed if git inspection fails on an already-removed worktree
+      }
+    }
+
     if (!rec.cleanupController.signal.aborted) {
       rec.cleanupController.abort('cleanup_subagent')
     }
@@ -2293,9 +2336,13 @@ export class ManagedSession {
       patchPrefix: `subagent-apply-${subagentId}`,
     })
 
+    if (conflicts.length === 0) {
+      rec.changesApplied = true
+    }
+
     let cleanedUp = false
     if (opts?.cleanupAfterApply && conflicts.length === 0) {
-      const cleanRes = await this.cleanupSubagent(subagentId)
+      const cleanRes = await this.cleanupSubagent(subagentId, { force: true })
       cleanedUp = cleanRes.cleaned
     }
 

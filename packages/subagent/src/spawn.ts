@@ -306,6 +306,7 @@ export async function spawnSubagent(
       mode: spec.mode,
       role: spec.role,
       task: spec.task,
+      baseSha: opts?.baseSha ?? provisionedWorkspace?.paths.baseSha,
       ts: new Date().toISOString(),
     })
 

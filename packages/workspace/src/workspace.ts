@@ -82,15 +82,15 @@ export async function applyWorktreeChanges(opts: {
   const skippedFiles: string[] = []
   const conflicts: string[] = []
 
-  const runSrcGit = (args: string[]) =>
+  const runSrcGit = (args: string[], env?: NodeJS.ProcessEnv) =>
     opts.sourceWorktreeGitDir
-      ? runHardenedWorktreeGit(opts.sourceWorktreeGitDir, opts.sourceWorktreePath, args)
-      : runHardenedGit(opts.sourceWorktreePath, args)
+      ? runHardenedWorktreeGit(opts.sourceWorktreeGitDir, opts.sourceWorktreePath, args, env)
+      : runHardenedGit(opts.sourceWorktreePath, args, env)
 
-  const runTargetGit = (args: string[]) =>
+  const runTargetGit = (args: string[], env?: NodeJS.ProcessEnv) =>
     opts.targetGitDir
-      ? runHardenedWorktreeGit(opts.targetGitDir, opts.targetDir, args)
-      : runHardenedGit(opts.targetDir, args)
+      ? runHardenedWorktreeGit(opts.targetGitDir, opts.targetDir, args, env)
+      : runHardenedGit(opts.targetDir, args, env)
 
   // 1. Inspect new untracked files first; refuse to overwrite differing files or touch git control files
   const { stdout: untrackedOut } = await runSrcGit([
@@ -101,6 +101,9 @@ export async function applyWorktreeChanges(opts: {
   const untrackedToCopy: Array<{ rel: string; src: string; dst: string }> = []
   for (const rel of untrackedOut.split('\n').map((l) => l.trim()).filter(Boolean)) {
     const normRel = rel.replace(/\\/g, '/')
+    if (normRel === 'node_modules' || normRel.startsWith('node_modules/')) {
+      continue
+    }
     if (
       normRel === '.git' ||
       normRel.startsWith('.git/') ||
@@ -111,6 +114,10 @@ export async function applyWorktreeChanges(opts: {
       continue
     }
     const src = path.join(opts.sourceWorktreePath, rel)
+    const lstat = await fs.lstat(src).catch(() => null)
+    if (!lstat || lstat.isSymbolicLink() || lstat.isDirectory()) {
+      continue
+    }
     const dst = path.join(opts.targetDir, rel)
     const existing = await fs.readFile(dst).catch(() => null)
     if (existing !== null) {
@@ -129,9 +136,31 @@ export async function applyWorktreeChanges(opts: {
     return { appliedFiles, skippedFiles, conflicts }
   }
 
-  // 2. Diff tracked changes against baseSha (NEVER current target HEAD) and apply via --3way idempotently
+  // 2. Write tracked changes to a temporary tree in the shared object store so git apply --3way
+  //    and git merge-file have both ancestor and target blobs available for true 3-way merges.
   const diffBase = opts.baseSha || (await runTargetGit(['rev-parse', 'HEAD'])).stdout.trim()
-  const { stdout: patch } = await runSrcGit(['diff', '--binary', diffBase])
+  const tmpIndex = path.join(opts.scratchDir, `apply-idx-${crypto.randomUUID().slice(0, 8)}`)
+  let diffTreeRef: string | null = null
+  let diffArgs = ['diff', '--binary', diffBase, '--', '.', ':!node_modules']
+  let nameArgs = ['diff', '--name-only', diffBase, '--', '.', ':!node_modules']
+  try {
+    const idxEnv = { GIT_INDEX_FILE: tmpIndex }
+    await runSrcGit(['read-tree', 'HEAD'], idxEnv)
+    await runSrcGit(['add', '-u'], idxEnv)
+    const { stdout: treeShaRaw } = await runSrcGit(['write-tree'], idxEnv)
+    const treeSha = treeShaRaw.trim()
+    if (treeSha) {
+      diffTreeRef = treeSha
+      diffArgs = ['diff', '--binary', diffBase, treeSha, '--', '.', ':!node_modules']
+      nameArgs = ['diff', '--name-only', diffBase, treeSha, '--', '.', ':!node_modules']
+    }
+  } catch {
+    // Fall back to working-tree diff if temp tree creation fails
+  } finally {
+    await fs.rm(tmpIndex, { force: true }).catch(() => {})
+  }
+
+  const { stdout: patch } = await runSrcGit(diffArgs)
   if (patch.trim()) {
     const tmpPatch = path.join(
       opts.scratchDir,
@@ -143,14 +172,59 @@ export async function applyWorktreeChanges(opts: {
         .then(() => true)
         .catch(() => false)
 
-      const { stdout: statOut } = await runSrcGit(['diff', '--name-only', diffBase])
-      const touched = statOut.split('\n').map((l) => l.trim()).filter(Boolean)
+      const { stdout: statOut } = await runSrcGit(nameArgs)
+      const touched = statOut
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => Boolean(l) && l !== 'node_modules' && !l.startsWith('node_modules/'))
 
       if (alreadyApplied) {
         skippedFiles.push(...touched)
       } else {
-        await runTargetGit(['apply', '--3way', '--whitespace=nowarn', tmpPatch])
-        appliedFiles.push(...touched)
+        const appliedCleanly = await runTargetGit([
+          'apply',
+          '--3way',
+          '--whitespace=nowarn',
+          tmpPatch,
+        ])
+          .then(() => true)
+          .catch(() => false)
+
+        if (appliedCleanly) {
+          appliedFiles.push(...touched)
+        } else if (diffTreeRef) {
+          // Target working tree has uncommitted edits on the same file(s):
+          // perform a true 3-way merge via `git merge-file` per file.
+          for (const rel of touched) {
+            const targetFile = path.join(opts.targetDir, rel)
+            const baseTmp = path.join(opts.scratchDir, `merge-base-${crypto.randomUUID().slice(0, 8)}`)
+            const theirsTmp = path.join(opts.scratchDir, `merge-theirs-${crypto.randomUUID().slice(0, 8)}`)
+            try {
+              const [{ stdout: baseContent }, { stdout: theirsContent }] = await Promise.all([
+                runSrcGit(['show', `${diffBase}:${rel}`]),
+                runSrcGit(['show', `${diffTreeRef}:${rel}`]),
+              ])
+              await fs.writeFile(baseTmp, baseContent, 'utf8')
+              await fs.writeFile(theirsTmp, theirsContent, 'utf8')
+              const oursBackup = await fs.readFile(targetFile, 'utf8')
+              try {
+                await runTargetGit(['merge-file', targetFile, baseTmp, theirsTmp])
+                appliedFiles.push(rel)
+              } catch {
+                // Overlapping conflict: restore targetFile cleanly and report conflict
+                await fs.writeFile(targetFile, oursBackup, 'utf8')
+                conflicts.push(`${rel} (overlapping 3-way merge conflict)`)
+              }
+            } catch {
+              conflicts.push(`${rel} (failed to 3-way merge)`)
+            } finally {
+              await fs.rm(baseTmp, { force: true }).catch(() => {})
+              await fs.rm(theirsTmp, { force: true }).catch(() => {})
+            }
+          }
+        } else {
+          throw new Error('Failed to apply patch cleanly')
+        }
       }
     } finally {
       await fs.rm(tmpPatch, { force: true }).catch(() => {})
@@ -177,11 +251,70 @@ export interface SessionWorkspacePaths {
   parentGitDir: string
   worktreeGitDir: string
   baseSha: string
+  extraReadPaths: string[]
   scratchRoot: string
   worktreePath: string
   tmpDir: string
   cacheDir: string
   readOnly: boolean
+}
+
+/**
+ * Copies ignored/local files listed in `<repoRoot>/.worktreeinclude` (e.g. `.env`, `.npmrc`)
+ * into a freshly provisioned worktree, rejecting path traversal, escaping symlinks, and `.git*`.
+ */
+async function hydrateWorktreeExtras(repoRoot: string, worktreePath: string): Promise<string[]> {
+  const extraReadPaths: string[] = []
+  const canonicalRepo = await fs.realpath(repoRoot).catch(() => path.resolve(repoRoot))
+
+  // 1. Copy files listed in .worktreeinclude
+  const includeFile = path.join(repoRoot, '.worktreeinclude')
+  const rawInclude = await fs.readFile(includeFile, 'utf8').catch(() => null)
+  if (rawInclude) {
+    for (const rawLine of rawInclude.split('\n')) {
+      const line = rawLine.trim()
+      if (!line || line.startsWith('#')) continue
+      if (path.isAbsolute(line) || line.includes('..')) continue
+      const norm = line.replace(/\\/g, '/').replace(/^\.\//, '')
+      if (
+        norm === '.git' ||
+        norm.startsWith('.git/') ||
+        norm === '.gitattributes' ||
+        norm === '.gitmodules'
+      ) {
+        continue
+      }
+      const src = path.resolve(repoRoot, norm)
+      const realSrc = await fs.realpath(src).catch(() => null)
+      if (!realSrc) continue
+      if (realSrc !== canonicalRepo && !realSrc.startsWith(`${canonicalRepo}${path.sep}`)) {
+        continue
+      }
+      const dst = path.resolve(worktreePath, norm)
+      const dstExists = await fs.lstat(dst).then(() => true).catch(() => false)
+      if (dstExists) continue
+      await fs.mkdir(path.dirname(dst), { recursive: true })
+      await fs.cp(realSrc, dst, { recursive: true }).catch(() => {})
+    }
+  }
+
+  // 2. Link host repo node_modules into the worktree and mount it read-only in nono
+  const repoNodeModules = path.join(repoRoot, 'node_modules')
+  const wtNodeModules = path.join(worktreePath, 'node_modules')
+  const hasRepoNodeModules = await fs
+    .stat(repoNodeModules)
+    .then((s) => s.isDirectory())
+    .catch(() => false)
+  if (hasRepoNodeModules) {
+    const realNodeModules = await fs.realpath(repoNodeModules).catch(() => repoNodeModules)
+    extraReadPaths.push(realNodeModules)
+    const wtHasNodeModules = await fs.lstat(wtNodeModules).then(() => true).catch(() => false)
+    if (!wtHasNodeModules) {
+      await fs.symlink(realNodeModules, wtNodeModules, 'dir').catch(() => {})
+    }
+  }
+
+  return extraReadPaths
 }
 
 export interface ChildWorktreeHandle {
@@ -226,15 +359,23 @@ export class WorkspaceService extends Service {
 
     let worktreePath: string
     const readOnly = opts.mode === 'readonly'
+    let extraReadPaths: string[] = []
 
     if (readOnly) {
       worktreePath = opts.existingWorktreePath ?? opts.repoRoot
+      const repoNodeModules = path.join(opts.repoRoot, 'node_modules')
+      const hasNm = await fs.stat(repoNodeModules).then((s) => s.isDirectory()).catch(() => false)
+      if (hasNm) {
+        extraReadPaths.push(await fs.realpath(repoNodeModules).catch(() => repoNodeModules))
+      }
     } else if (opts.existingWorktreePath) {
       worktreePath = opts.existingWorktreePath
+      extraReadPaths = await hydrateWorktreeExtras(opts.repoRoot, worktreePath)
     } else {
       worktreePath = path.join(scratchRoot, 'worktree')
       const ref = opts.baseRef ?? (await resolveBaseRef(opts.repoRoot))
       await runHardenedGit(opts.repoRoot, ['worktree', 'add', '--detach', worktreePath, ref])
+      extraReadPaths = await hydrateWorktreeExtras(opts.repoRoot, worktreePath)
     }
 
     const { stdout: wtGitDirRaw } = await runHardenedGit(worktreePath, ['rev-parse', '--git-dir'])
@@ -251,6 +392,7 @@ export class WorkspaceService extends Service {
       parentGitDir,
       worktreeGitDir,
       baseSha,
+      extraReadPaths,
       scratchRoot,
       worktreePath,
       tmpDir,

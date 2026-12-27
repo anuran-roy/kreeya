@@ -1131,7 +1131,7 @@ export class KreeyaDaemon {
         case 'cleanup_subagent': {
           const s = this.sessions.get(req.sessionId)
           if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
-          const result = await s.cleanupSubagent(req.subagentId)
+          const result = await s.cleanupSubagent(req.subagentId, { force: req.force })
           return { ok: true, data: result }
         }
 
