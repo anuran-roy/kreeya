@@ -32,7 +32,7 @@ import {
 import { NonoCliSandbox } from '@kreeya/sandbox-nono'
 import { rehydrateAllSessions } from '@kreeya/session-store'
 import { ReviewCycleRunners, ReviewWorkflowService } from '@kreeya/workflow-review'
-import { applyWorktreeChanges } from '@kreeya/workspace'
+import { applyWorktreeChanges, runHardenedGit } from '@kreeya/workspace'
 import { ManagedSession, resolveOrSynthesizeModelSpec, TurnHandler } from './session'
 import { ApprovalBrokerService } from './usability/approval-broker'
 import { AuthStoreService } from './usability/auth-store'
@@ -72,6 +72,74 @@ export function isControlOnlySlashCommand(text: string): boolean {
   if (!trimmed.startsWith('/')) return false
   const cmd = trimmed.split(/\s+/, 1)[0].toLowerCase()
   return CONTROL_ONLY_SLASH_COMMANDS.has(cmd)
+}
+
+export interface PruneEmptySessionsResult {
+  pruned: Array<{ sessionId: string; repoRoot: string }>
+  skipped: number
+  dryRun: boolean
+}
+
+/**
+ * Removes saved sessions with 0 turns and 0 recorded events along with their scratch worktrees,
+ * pruning stale git worktree metadata on any repos that still exist.
+ */
+export async function pruneEmptySessionsOnDisk(opts: {
+  kreeyaHome?: string
+  dryRun?: boolean
+  excludeSessionIds?: Iterable<string>
+} = {}): Promise<PruneEmptySessionsResult> {
+  const kreeyaHome =
+    opts.kreeyaHome ?? process.env.KREEYA_HOME ?? path.join(os.homedir(), '.kreeya')
+  const dryRun = opts.dryRun === true
+  const excluded = new Set(opts.excludeSessionIds ?? [])
+  const sessionsDir = path.join(kreeyaHome, 'sessions')
+  const pruned: Array<{ sessionId: string; repoRoot: string }> = []
+  let skipped = 0
+  const reposToPrune = new Set<string>()
+
+  const persisted = await rehydrateAllSessions(sessionsDir).catch(() => [])
+  for (const { state, events } of persisted) {
+    if (excluded.has(state.sessionId) || state.status === 'running') {
+      skipped += 1
+      continue
+    }
+    if ((state.turnCount ?? 0) !== 0 || events.length > 0) {
+      skipped += 1
+      continue
+    }
+
+    pruned.push({ sessionId: state.sessionId, repoRoot: state.repoRoot })
+    if (!dryRun) {
+      const repoExists = await fs
+        .stat(state.repoRoot)
+        .then((s) => s.isDirectory())
+        .catch(() => false)
+      if (repoExists) {
+        reposToPrune.add(state.repoRoot)
+        await runHardenedGit(state.repoRoot, [
+          'worktree',
+          'remove',
+          '--force',
+          state.worktreePath,
+        ]).catch(() => {})
+      }
+      await fs
+        .rm(path.join(kreeyaHome, 'scratch', state.sessionId), { recursive: true, force: true })
+        .catch(() => {})
+      await fs
+        .rm(path.join(sessionsDir, state.sessionId), { recursive: true, force: true })
+        .catch(() => {})
+    }
+  }
+
+  if (!dryRun) {
+    for (const repoRoot of reposToPrune) {
+      await runHardenedGit(repoRoot, ['worktree', 'prune']).catch(() => {})
+    }
+  }
+
+  return { pruned, skipped, dryRun }
 }
 
 export interface KreeyaDaemonOptions {
@@ -648,7 +716,43 @@ export class KreeyaDaemon {
       }
     })
 
-    registry.register('sessions', async () => {
+    registry.register('sessions', async (args) => {
+      const sub = (args[0] ?? '').toLowerCase()
+      if (sub === 'prune') {
+        const dryRun = args.includes('--dry-run')
+        const activeIds = new Set<string>([session.sessionId])
+        for (const [sid, s] of this.sessions.entries()) {
+          if (s.getState().status === 'running') activeIds.add(sid)
+        }
+        const res = await pruneEmptySessionsOnDisk({
+          kreeyaHome: this.kreeyaHome,
+          dryRun,
+          excludeSessionIds: activeIds,
+        })
+        if (!dryRun) {
+          for (const item of res.pruned) {
+            this.sessions.delete(item.sessionId)
+          }
+        }
+        if (res.pruned.length === 0) {
+          return {
+            kind: 'control',
+            output: dryRun
+              ? 'No empty sessions would be pruned.'
+              : 'No empty sessions to prune.',
+          }
+        }
+        const header = dryRun
+          ? `Would prune ${res.pruned.length} empty session(s):`
+          : `Pruned ${res.pruned.length} empty session(s):`
+        return {
+          kind: 'control',
+          output: [
+            header,
+            ...res.pruned.map((p) => `  ${p.sessionId}  (${p.repoRoot})`),
+          ].join('\n'),
+        }
+      }
       const { sessions } = await this.listSavedSessions({
         repoRoot: session.workspace.paths.repoRoot,
       })

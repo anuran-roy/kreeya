@@ -32,7 +32,7 @@ export const HELP_TEXT = [
   '  /undo [turns]                Revert worktree to a prior turn checkpoint',
   '  /compact [focus]             Summarize and compact conversation history',
   '  /apply                       Apply worktree changes back to the main repository',
-  '  /sessions                    Open dialog of recent sessions to resume',
+  '  /sessions [prune [--dry-run]] Open recent sessions dialog, or prune empty sessions',
   '  /agents                      Open dialog to inspect or interrupt subagents',
   '  /new                         Start a brand-new session in the current repo',
   '  /resume <session-id>         Resume a saved session by ID',

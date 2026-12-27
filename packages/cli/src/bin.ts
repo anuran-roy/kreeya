@@ -1,12 +1,14 @@
 #!/usr/bin/env bun
 import fs from 'node:fs'
 import path from 'node:path'
-import { KreeyaDaemon } from '@kreeya/daemon'
+import { KreeyaDaemon, pruneEmptySessionsOnDisk } from '@kreeya/daemon'
 import { dispatchCliInput } from './commands'
 import { KreeyaIpcClient } from './ipc-client'
 import { launchKreeyaTui } from './tui'
 
 export interface CliArgs {
+  command?: 'prune'
+  dryRun: boolean
   repoRoot: string
   socketPath?: string
   sessionId?: string
@@ -24,6 +26,8 @@ export function formatResumeHint(sessionId: string): string {
 }
 
 export function parseCliArgs(argv: string[]): CliArgs {
+  let command: 'prune' | undefined
+  let dryRun = false
   let repoRoot = process.cwd()
   let socketPath: string | undefined
   let sessionId: string | undefined
@@ -37,7 +41,11 @@ export function parseCliArgs(argv: string[]): CliArgs {
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
-    if (arg === '-h' || arg === '--help') {
+    if (arg === 'prune' && !command && i === 0) {
+      command = 'prune'
+    } else if (arg === '--dry-run') {
+      dryRun = true
+    } else if (arg === '-h' || arg === '--help') {
       showHelp = true
     } else if (arg === '-v' || arg === '--version') {
       showVersion = true
@@ -61,6 +69,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
   }
 
   return {
+    command,
+    dryRun,
     repoRoot,
     socketPath,
     sessionId,
@@ -109,7 +119,10 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
   if (args.showHelp) {
     process.stdout.write(
       [
-        'Usage: kreeya [options]',
+        'Usage: kreeya [options] | kreeya prune [--dry-run]',
+        '',
+        'Commands:',
+        '  prune [--dry-run]     Remove empty sessions (0 turns, 0 events) and their worktrees',
         '',
         'Options:',
         '  -r, --resume <id>     Resume a previous session by ID (restores transcript & state)',
@@ -128,6 +141,23 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
   }
   if (args.noColor) {
     process.env.NO_COLOR = '1'
+  }
+
+  if (args.command === 'prune') {
+    const res = await pruneEmptySessionsOnDisk({ dryRun: args.dryRun })
+    if (res.pruned.length === 0) {
+      process.stdout.write(
+        args.dryRun ? 'No empty sessions would be pruned.\n' : 'No empty sessions to prune.\n',
+      )
+      return
+    }
+    const header = args.dryRun
+      ? `Would prune ${res.pruned.length} empty session(s):`
+      : `Pruned ${res.pruned.length} empty session(s):`
+    process.stdout.write(
+      `${[header, ...res.pruned.map((p) => `  ${p.sessionId}  (${p.repoRoot})`)].join('\n')}\n`,
+    )
+    return
   }
 
   if (!args.resumeSessionId && !args.sessionId) {
