@@ -44,6 +44,12 @@ export const HELP_TEXT = [
   '  /redraw                      Clear and redraw the entire terminal window (Ctrl+L)',
   '  /help                        Show this help message',
   '  /quit                        Exit kreeya TUI',
+  '',
+  'session tabs:',
+  '  Ctrl+T                       Open a new tab with a fresh session',
+  '  Alt+N / Alt+P                Next / previous tab (Ctrl+Tab where the terminal supports it)',
+  '  Alt+1..9                     Jump to tab N',
+  '  Alt+W                        Close the current tab (interrupts its running turn)',
 ].join('\n')
 
 export async function dispatchCliInput(

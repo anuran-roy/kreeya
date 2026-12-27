@@ -6,6 +6,7 @@ import { KreeyaDaemon, pruneEmptySessionsOnDisk } from '@kreeya/daemon'
 import { dispatchCliInput } from './commands'
 import { KreeyaIpcClient } from './ipc-client'
 import { launchKreeyaTui } from './tui'
+import { KREEYA_TERMINAL_TITLE } from './tui/tui-tabs'
 
 export interface CliArgs {
   command?: 'prune'
@@ -112,6 +113,12 @@ function isInsideGitRepo(dir: string): boolean {
 }
 
 export async function runCli(argv: string[] = process.argv.slice(2)): Promise<void> {
+  // Name the process "kreeya" instead of the runtime ("bun") for ps/terminal tab detection.
+  try {
+    process.title = KREEYA_TERMINAL_TITLE
+  } catch {
+    // Ignore platforms that restrict process.title.
+  }
   const args = parseCliArgs(argv)
   if (args.showVersion) {
     process.stdout.write('kreeya 0.1.0\n')
