@@ -10,7 +10,7 @@ import {
   KreeyaIpcClient,
   SubagentInspectController,
 } from '@kreeya/cli'
-import { KreeyaDaemon } from '@kreeya/daemon'
+import { KreeyaDaemon, stripToolNoticeLines } from '@kreeya/daemon'
 import { DaemonPushEvent, SubagentSummary } from '@kreeya/protocol'
 import { runHardenedGit } from '@kreeya/workspace'
 
@@ -99,6 +99,12 @@ describe('/agents dialog and read-only subagent progress view', () => {
     const suggest = new AutoSuggestEngine()
     suggest.update('/ag', { pendingSkills: [], history: [] })
     expect(suggest.suggestions.some((s) => s.value === '/agents')).toBe(true)
+
+    // stripToolNoticeLines strips UI-only `> tool ...` lines so LLMs never mimic them as plain text
+    const cleaned = stripToolNoticeLines(
+      'Checking state.\n> tool `spawn_subagent` (sub_123): ok\n\n> tool `git_status`: ok\n\nDone.',
+    )
+    expect(cleaned).toBe('Checking state.\n\nDone.')
   })
 
   it('streams live subagent_update + subagent_delta events over IPC, supports list/get, and interrupts individual subagents cleanly', async () => {

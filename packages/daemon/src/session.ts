@@ -655,6 +655,18 @@ async function executeLlmToolCall(
   }
 }
 
+/**
+ * Strips TUI-only `> tool \`...\`: ...` status lines before feeding prior assistant
+ * messages back into LLM conversation history so models never learn to mimic tool
+ * calls as plain text instead of emitting real structured tool_call blocks.
+ */
+export function stripToolNoticeLines(text: string): string {
+  return text
+    .replace(/^> tool `[^`\n]+`[^\n]*$/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
 export function extractAtFileMentions(prompt: string): string[] {
   const matches = new Set<string>()
   const re = /(?:^|\s)@([A-Za-z0-9_./~-]+)/g
@@ -923,7 +935,34 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
           }
         }
 
-        const notice = `\n> tool \`${tc.name}\`${targetPreview ? ` (${targetPreview})` : ''}: ${result.isError ? `error — ${result.output}` : 'ok'}\n\n`
+        let enrichedTarget = targetPreview
+        if (
+          !result.isError &&
+          (tc.name === 'spawn_subagent' ||
+            tc.name === 'message_subagent' ||
+            tc.name === 'apply_subagent_changes')
+        ) {
+          try {
+            const parsed = JSON.parse(result.output) as {
+              sessionId?: string
+              changedFiles?: string[]
+              untrackedFiles?: string[]
+              appliedFiles?: string[]
+            }
+            if (parsed.sessionId) {
+              const count =
+                (parsed.changedFiles?.length ?? 0) + (parsed.untrackedFiles?.length ?? 0)
+              enrichedTarget =
+                count > 0 ? `${parsed.sessionId} · ${count} changed` : parsed.sessionId
+            } else if (parsed.appliedFiles) {
+              enrichedTarget = `${String(tc.input.subagentId ?? '')} · ${parsed.appliedFiles.length} applied`
+            }
+          } catch {
+            // Keep default targetPreview
+          }
+        }
+
+        const notice = `\n> tool \`${tc.name}\`${enrichedTarget ? ` (${enrichedTarget})` : ''}: ${result.isError ? `error — ${result.output}` : 'ok'}\n\n`
         fullReply += notice
         turnCtx.onStreamDelta?.('text', notice)
 
@@ -1241,7 +1280,60 @@ export class ManagedSession {
       onSubagentDelta: opts.onSubagentDelta,
     })
 
+    if (opts.rehydratedState) {
+      await managedRef.rehydrateSubagentsFromEvents()
+    }
+
     return managedRef
+  }
+
+  private async rehydrateSubagentsFromEvents(): Promise<void> {
+    const events = await this.store.readEvents().catch(() => [])
+    for (const ev of events) {
+      if (ev.type === 'subagent_spawn') {
+        const wtPath =
+          ev.mode === 'isolated-write'
+            ? path.join(this.kreeyaHome, 'scratch', ev.childId, 'worktree')
+            : this.workspace.paths.worktreePath
+        const summary: SubagentSummary = {
+          sessionId: ev.childId,
+          parentSessionId: this.sessionId,
+          rootSessionId: this.state.rootSessionId,
+          depth: this.state.depth + 1,
+          mode: ev.mode,
+          role: ev.role,
+          task: ev.task,
+          status: 'interrupted',
+          startedAt: ev.ts,
+          updatedAt: ev.ts,
+          outputPreview: '',
+        }
+        this.subagents.set(ev.childId, {
+          summary,
+          output: '',
+          thinking: '',
+          history: [{ role: 'user', content: ev.task }],
+          turnCount: 1,
+          model: this.turnConfigRef.current.preferences.model,
+          worktreePath: wtPath,
+        })
+      } else if (ev.type === 'subagent_complete') {
+        const rec = this.subagents.get(ev.childId)
+        if (!rec) continue
+        rec.summary.status = ev.ok ? 'completed' : 'interrupted'
+        rec.summary.updatedAt = ev.ts
+        rec.summary.outputPreview = ev.summary.slice(0, 140)
+        if (ev.summary) {
+          rec.output = ev.summary
+          rec.history.push({
+            role: 'assistant',
+            provider: 'kreeya',
+            model: rec.model,
+            content: [{ type: 'text', text: ev.summary }],
+          })
+        }
+      }
+    }
   }
 
   private setTurnConfig(cfg: Readonly<KreeyaConfig>) {
@@ -1359,12 +1451,15 @@ export class ManagedSession {
       if (ev.type === 'user_message') {
         history.push({ role: 'user', content: ev.text })
       } else if (ev.type === 'assistant_message') {
-        history.push({
-          role: 'assistant',
-          provider: 'kreeya',
-          model: this.turnConfigRef.current.preferences.model,
-          content: [{ type: 'text', text: ev.text }],
-        })
+        const cleaned = stripToolNoticeLines(ev.text)
+        if (cleaned) {
+          history.push({
+            role: 'assistant',
+            provider: 'kreeya',
+            model: this.turnConfigRef.current.preferences.model,
+            content: [{ type: 'text', text: cleaned }],
+          })
+        }
       }
     }
 
