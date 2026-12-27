@@ -12,6 +12,7 @@ import {
   renderTooSmallScreen,
   renderWelcomeEmptyState,
   resolveFrontmostEscLayer,
+  resolveFrontmostLayer,
   truncateToWidth,
 } from '@kreeya/cli'
 
@@ -150,5 +151,17 @@ describe('TUI Design Resilience: Unicode/RTL width, resize gates, accessible sym
 
     // When nothing is visible, returns null
     expect(resolveFrontmostEscLayer([mk('a', 100, false), mk('b', 120, false)])).toBeNull()
+
+    // Generic resolveFrontmostLayer routes ANY key (Enter, arrows, Ctrl+M, etc.) strictly to max z-index
+    const keyLog: string[] = []
+    const uiLayers = [
+      { id: 'mainWorkspace', zIndex: 0, visible: true, onKey: (k: { name?: string }) => keyLog.push(`main:${k.name}`) },
+      { id: 'settings', zIndex: 100, visible: true, onKey: (k: { name?: string }) => keyLog.push(`settings:${k.name}`) },
+      { id: 'approval', zIndex: 110, visible: true, onKey: (k: { name?: string }) => keyLog.push(`approval:${k.name}`) },
+      { id: 'agents', zIndex: 120, visible: true, onKey: (k: { name?: string }) => keyLog.push(`agents:${k.name}`) },
+    ]
+    resolveFrontmostLayer(uiLayers)?.onKey({ name: 'return' })
+    resolveFrontmostLayer(uiLayers)?.onKey({ name: 'down' })
+    expect(keyLog).toEqual(['agents:return', 'agents:down'])
   })
 })

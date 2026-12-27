@@ -26,7 +26,6 @@ import { copyToClipboard } from './tui/clipboard'
 import { HistoryEntry, PromptHistoryNavigator } from './tui/history-navigator'
 import {
   ApprovalModalData,
-  EscLayer,
   formatResponsiveFooterBar,
   formatResponsiveTopBar,
   formatUsdCost,
@@ -34,7 +33,9 @@ import {
   renderApprovalModalContent,
   renderTooSmallScreen,
   renderWelcomeEmptyState,
-  resolveFrontmostEscLayer,
+  resolveFrontmostLayer,
+  UiKeyEvent,
+  UiLayer,
 } from './tui/layout'
 import {
   buildColoredDiffStyledText,
@@ -1779,7 +1780,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   })
 
   modelSearchInput.on(InputRenderableEvents.ENTER, () => {
-    if (!modelPickerCtrl || !modelPickerBox.visible) return
+    if (!isFrontmostLayer('modelPicker')) return
     if (Date.now() - modelPickerOpenedAt < 60) return
     void commitModelPickerSelection()
   })
@@ -1791,19 +1792,19 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   })
 
   sessionsSearchInput.on(InputRenderableEvents.ENTER, () => {
-    if (!sessionsCtrl || !sessionsModalBox.visible) return
+    if (!isFrontmostLayer('sessions')) return
     if (Date.now() - sessionsOpenedAt < 60) return
     void commitSessionPickerSelection()
   })
 
   apiKeyInput.on(InputRenderableEvents.ENTER, () => {
-    if (!apiKeyCtrl || !apiKeyModalBox.visible) return
+    if (!isFrontmostLayer('apiKey')) return
     if (Date.now() - apiKeyOpenedAt < 60) return
     void submitApiKeyModal()
   })
 
   questionOtherInput.on(InputRenderableEvents.ENTER, () => {
-    if (!questionCtrl || !questionModalBox.visible || !questionCtrl.otherInputActive) return
+    if (!isFrontmostLayer('question') || !questionCtrl?.otherInputActive) return
     const res = questionCtrl.submitOtherText(questionOtherInput.value)
     if (res.action === 'submit') {
       void finishQuestionModal(res.submission)
@@ -1813,36 +1814,83 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     }
   })
 
-  const getEscLayers = (): EscLayer[] => [
+  const getUiLayers = (): UiLayer[] => [
     {
-      id: 'activeTurn',
+      id: 'mainWorkspace',
       zIndex: 0,
-      visible: busy,
-      onEscape: () => {
-        appendTranscript('system', 'Interrupting active turn…')
-        void opts.client
-          .interruptTurn(appState.session.sessionId, 'user pressed Esc')
-          .catch(() => {})
-      },
-    },
-    {
-      id: 'subagentInspect',
-      zIndex: subagentInspectBox.zIndex || 1,
-      visible: subagentInspectBox.visible && Boolean(subagentInspectCtrl),
-      onEscape: () => {
-        if (!subagentInspectCtrl) return
-        const action = subagentInspectCtrl.handleEscape()
-        if (action === 'interrupt') {
-          refreshChrome()
+      visible: true,
+      onKey: async (key) => {
+        if (key.ctrl && key.name === 'm') {
+          openModelPickerModal(false)
+          return
+        }
+        if (key.ctrl && key.name === 'l') {
+          await redrawTerminal()
+          return
+        }
+        if (key.ctrl && (key.name === ',' || key.sequence === ',')) {
+          openSettingsModal()
+          return
+        }
+        if (key.ctrl && key.name === 'o') {
+          const nextShowThinking = !activeUiPrefs.showThinking
+          activeUiPrefs = { ...activeUiPrefs, showThinking: nextShowThinking }
+          for (const node of thinkingNodes) {
+            node.visible = nextShowThinking
+          }
+          for (const entry of diffEntries) {
+            if (!entry.truncated) continue
+            entry.fullNode.visible = nextShowThinking
+            if (entry.previewNode) {
+              entry.previewNode.visible = !nextShowThinking
+            }
+            const hint = nextShowThinking
+              ? ' · Ctrl+O collapse diff'
+              : ' · Ctrl+O expand full diff'
+            entry.header.content = `✎ ${entry.tool} ${entry.filePath} (+${entry.addedLines} -${entry.removedLines})${hint}`
+          }
+          if (busy) {
+            renderLoaderFrame()
+          } else {
+            appendTranscript(
+              'system',
+              `Thinking & full diffs: ${nextShowThinking ? 'ON' : 'OFF'} (Ctrl+O)`,
+            )
+          }
           void opts.client
-            .interruptSubagent(
-              appState.session.sessionId,
-              subagentInspectCtrl.summary.sessionId,
-              'user pressed Esc',
+            .configPatch(
+              'global',
+              { preferences: { ui: { showThinking: nextShowThinking } } },
+              appState.session.repoRoot,
             )
             .catch(() => {})
-        } else {
-          closeSubagentInspectView()
+          renderer.requestRender()
+          return
+        }
+        if (key.name === 'escape' && busy) {
+          appendTranscript('system', 'Interrupting active turn…')
+          void opts.client
+            .interruptTurn(appState.session.sessionId, 'user pressed Esc')
+            .catch(() => {})
+          return
+        }
+        const pageStep = Math.max(4, Math.floor((termHeight - 8) / 2))
+        if (key.name === 'pageup' || (key.ctrl && key.name === 'u')) {
+          transcriptBox.scrollBy(-pageStep)
+          renderer.requestRender()
+          return
+        }
+        if (key.name === 'pagedown' || (key.ctrl && key.name === 'd')) {
+          transcriptBox.scrollBy(pageStep)
+          renderer.requestRender()
+          return
+        }
+        if (key.name === 'up') {
+          const prev = historyNav.previous(promptInput.value, 0)
+          if (prev !== null) promptInput.value = prev
+        } else if (key.name === 'down') {
+          const next = historyNav.next(promptInput.value, promptInput.value.length)
+          if (next !== null) promptInput.value = next
         }
       },
     },
@@ -1850,282 +1898,39 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       id: 'suggest',
       zIndex: suggestBox.zIndex || 10,
       visible: autoSuggest.isOpen && suggestBox.visible,
-      onEscape: () => {
-        autoSuggest.dismiss()
-        suggestBox.visible = false
-        renderer.requestRender()
-      },
-    },
-    {
-      id: 'settings',
-      zIndex: settingsModalBox.zIndex,
-      visible: settingsModalBox.visible && Boolean(settingsCtrl),
-      onEscape: async () => {
-        await closeSettingsModal(true)
-      },
-    },
-    {
-      id: 'approval',
-      zIndex: approvalModalBox.zIndex,
-      visible: approvalModalBox.visible && Boolean(pendingApproval),
-      onEscape: async () => {
-        if (!pendingApproval) return
-        const current = pendingApproval
-        pendingApproval = null
-        approvalModalBox.visible = false
-        if (!subagentInspectBox.visible) {
-          promptInput.focus()
-        }
-        await opts.client.respondApproval(current.approvalId, 'deny-once').catch(() => {})
-        appendTranscript('system', `Approval ${current.approvalId}: deny-once`)
-        refreshChrome()
-        renderer.requestRender()
-      },
-    },
-    {
-      id: 'question',
-      zIndex: questionModalBox.zIndex,
-      visible: questionModalBox.visible && Boolean(questionCtrl),
-      onEscape: async () => {
-        if (!questionCtrl) return
-        if (questionCtrl.otherInputActive) {
-          questionCtrl.otherInputActive = false
-          questionOtherInput.blur()
-          refreshChrome()
-          renderer.requestRender()
-          return
-        }
-        await finishQuestionModal(questionCtrl.cancel())
-      },
-    },
-    {
-      id: 'modelPicker',
-      zIndex: modelPickerBox.zIndex,
-      visible: modelPickerBox.visible && Boolean(modelPickerCtrl),
-      onEscape: () => {
-        closeModelPickerModal()
-      },
-    },
-    {
-      id: 'sessions',
-      zIndex: sessionsModalBox.zIndex,
-      visible: sessionsModalBox.visible && Boolean(sessionsCtrl),
-      onEscape: () => {
-        closeSessionsModal()
-      },
-    },
-    {
-      id: 'agents',
-      zIndex: agentsModalBox.zIndex,
-      visible: agentsModalBox.visible && Boolean(agentsCtrl),
-      onEscape: () => {
-        closeAgentsModal()
-      },
-    },
-    {
-      id: 'apiKey',
-      zIndex: apiKeyModalBox.zIndex,
-      visible: apiKeyModalBox.visible && Boolean(apiKeyCtrl),
-      onEscape: () => {
-        closeApiKeyModal()
-      },
-    },
-    {
-      id: 'tooSmall',
-      zIndex: tooSmallOverlay.zIndex,
-      visible: tooSmallOverlay.visible,
-      onEscape: () => {
-        // Frontmost resize gate absorbs Esc
-      },
-    },
-  ]
-
-  renderer.keyInput.on(
-    'keypress',
-    async (key: { name?: string; ctrl?: boolean; shift?: boolean; sequence?: string }) => {
-      // Ctrl+C copies active text selection if present; otherwise exits cleanly
-      if (key.ctrl && key.name === 'c') {
-        if (renderer.hasSelection) {
-          const copied = await copyCurrentSelection(true)
-          if (copied) return
-        }
-        shutdownTui()
-        return
-      }
-
-      // Esc is active ONLY for the visible component with the largest z-index (frontmost)
-      if (key.name === 'escape') {
-        const frontmost = resolveFrontmostEscLayer(getEscLayers())
-        if (frontmost) {
-          await frontmost.onEscape()
-        }
-        return
-      }
-
-      // Nested API Key Dialog (zIndex 130)
-      if (apiKeyModalBox.visible && apiKeyCtrl) {
-        return
-      }
-
-      // AI Question Dialog with "Other…" textbox (zIndex 115)
-      if (questionModalBox.visible && questionCtrl) {
-        if (questionCtrl.otherInputActive) {
-          return
-        }
-        if (key.name === 'up') {
-          questionCtrl.moveSelection(-1)
-          refreshChrome()
-          return
-        }
-        if (key.name === 'down') {
-          questionCtrl.moveSelection(1)
-          refreshChrome()
-          return
-        }
-        if (key.sequence && /^[1-9]$/.test(key.sequence)) {
-          if (questionCtrl.selectByNumber(Number(key.sequence))) {
-            refreshChrome()
-          }
-          return
-        }
-        if (key.name === 'space' && questionCtrl.multiSelect) {
-          const { focusOtherInput } = questionCtrl.toggleCurrentMultiSelect()
-          refreshChrome()
-          if (focusOtherInput) {
-            questionOtherInput.focus()
-          }
-          renderer.requestRender()
-          return
-        }
-        if (key.name === 'return' || key.name === 'enter') {
-          const res = questionCtrl.confirmSelection()
-          if (res.action === 'focus_other_input') {
-            refreshChrome()
-            questionOtherInput.focus()
-            renderer.requestRender()
-          } else if (res.action === 'submit') {
-            await finishQuestionModal(res.submission)
-          } else {
-            refreshChrome()
-          }
-          return
-        }
-        return
-      }
-
-      // Approval Modal takes top keyboard priority
-      if (pendingApproval) {
-        const lower = (key.sequence ?? key.name ?? '').toLowerCase()
-        let decision: 'allow-once' | 'allow-session' | 'deny-once' | null = null
-        if (lower === 'y') decision = 'allow-once'
-        else if (lower === 's') decision = 'allow-session'
-        else if (lower === 'n' || key.name === 'escape') decision = 'deny-once'
-
-        if (decision) {
-          const current = pendingApproval
-          pendingApproval = null
-          approvalModalBox.visible = false
-          promptInput.focus()
-          await opts.client.respondApproval(current.approvalId, decision).catch(() => {})
-          appendTranscript('system', `Approval ${current.approvalId}: ${decision}`)
-          refreshChrome()
-          renderer.requestRender()
-        }
-        return
-      }
-
-      // Nested Searchable Model Picker Modal (zIndex 120)
-      if (modelPickerBox.visible && modelPickerCtrl) {
-        const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
-        if (key.name === 'escape') {
-          closeModelPickerModal()
-          return
-        }
-        if (key.name === 'up') {
-          modelPickerCtrl.moveSelection(-1, maxVisibleRows)
-          refreshChrome()
-          return
-        }
-        if (key.name === 'down') {
-          modelPickerCtrl.moveSelection(1, maxVisibleRows)
-          refreshChrome()
-          return
-        }
+      onKey: (key) => {
         if (key.name === 'tab') {
-          modelPickerCtrl.cycleProviderFilter(key.shift ? -1 : 1)
-          refreshChrome()
-          return
-        }
-        if (key.ctrl && key.name === 't') {
-          modelPickerCtrl.cycleConfigScope(1)
-          refreshChrome()
-          return
-        }
-        if (key.ctrl && key.name === 'r') {
-          const targetProvider =
-            modelPickerCtrl.providerFilter === 'all' ? undefined : modelPickerCtrl.providerFilter
-          await loadLiveModelsIntoPicker(targetProvider)
-          return
-        }
-        return
-      }
-
-      // Searchable Sessions Dialog (zIndex 120)
-      if (sessionsModalBox.visible && sessionsCtrl) {
-        const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
-        if (key.name === 'escape') {
-          closeSessionsModal()
-          return
-        }
-        if (key.name === 'up') {
-          sessionsCtrl.moveSelection(-1, maxVisibleRows)
-          refreshChrome()
-          return
-        }
-        if (key.name === 'down') {
-          sessionsCtrl.moveSelection(1, maxVisibleRows)
-          refreshChrome()
-          return
-        }
-        if (key.ctrl && key.name === 'n') {
-          closeSessionsModal()
-          await startNewSession().catch((err) => {
-            appendTranscript('error', (err as Error).message)
-          })
-          return
-        }
-        return
-      }
-
-      // Subagents Dialog (/agents, zIndex 120)
-      if (agentsModalBox.visible && agentsCtrl) {
-        const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.74) - 8)
-        if (key.name === 'escape') {
-          closeAgentsModal()
-          return
-        }
-        if (key.name === 'up') {
-          agentsCtrl.moveSelection(-1, maxVisibleRows)
-          refreshChrome()
-          return
-        }
-        if (key.name === 'down') {
-          agentsCtrl.moveSelection(1, maxVisibleRows)
-          refreshChrome()
-          return
-        }
-        if (key.name === 'return' || key.name === 'enter') {
-          const selected = agentsCtrl.getSelected()
-          if (selected) {
-            await openSubagentInspectView(selected.sessionId)
+          const accepted = autoSuggest.acceptSelected()
+          if (accepted !== null) {
+            promptInput.value = accepted
+            suggestBox.visible = false
+            renderer.requestRender()
           }
           return
         }
-        return
-      }
-
-      // Read-only Subagent Progress View: block all typing; only Esc (interrupt/exit) and scrolling allowed
-      if (subagentInspectBox.visible && subagentInspectCtrl) {
+        if (key.name === 'up') {
+          autoSuggest.moveSelection(-1)
+          renderSuggestPopup()
+          return
+        }
+        if (key.name === 'down') {
+          autoSuggest.moveSelection(1)
+          renderSuggestPopup()
+          return
+        }
+        if (key.name === 'escape') {
+          autoSuggest.dismiss()
+          suggestBox.visible = false
+          renderer.requestRender()
+        }
+      },
+    },
+    {
+      id: 'subagentInspect',
+      zIndex: subagentInspectBox.zIndex || 20,
+      visible: subagentInspectBox.visible && Boolean(subagentInspectCtrl),
+      onKey: (key) => {
+        if (!subagentInspectCtrl) return
         const step = Math.max(4, Math.floor((termHeight - 6) / 2))
         if (key.name === 'escape') {
           const action = subagentInspectCtrl.handleEscape()
@@ -2161,39 +1966,24 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         if (key.name === 'down') {
           subagentInspectScroll.scrollBy(1)
           renderer.requestRender()
+        }
+      },
+    },
+    {
+      id: 'settings',
+      zIndex: settingsModalBox.zIndex,
+      visible: settingsModalBox.visible && Boolean(settingsCtrl),
+      onKey: async (key) => {
+        if (!settingsCtrl) return
+        if (key.name === 'escape' || (key.ctrl && (key.name === ',' || key.sequence === ','))) {
+          await closeSettingsModal(true)
           return
         }
-        return
-      }
-
-      // Ctrl+M: open searchable Model Picker directly
-      if (key.ctrl && key.name === 'm') {
-        openModelPickerModal(settingsModalBox.visible)
-        return
-      }
-
-      // Ctrl+L: full terminal redraw
-      if (key.ctrl && key.name === 'l') {
-        await redrawTerminal()
-        return
-      }
-      // Ctrl+,: toggle Settings Dialog
-      if (key.ctrl && (key.name === ',' || key.sequence === ',')) {
-        if (settingsModalBox.visible) {
-          await closeSettingsModal(true)
-        } else {
-          openSettingsModal()
+        if (key.ctrl && key.name === 'm') {
+          openModelPickerModal(true)
+          return
         }
-        return
-      }
-
-      // Settings Dialog keyboard navigation
-      if (settingsModalBox.visible && settingsCtrl) {
         const rows = settingsCtrl.getRows(getModalViewData())
-        if (key.name === 'escape') {
-          await closeSettingsModal(true)
-          return
-        }
         if (key.name === 'tab') {
           settingsCtrl.nextTab(1)
           refreshChrome()
@@ -2329,102 +2119,227 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           }
           refreshChrome()
         }
-        return
-      }
+      },
+    },
+    {
+      id: 'approval',
+      zIndex: approvalModalBox.zIndex,
+      visible: approvalModalBox.visible && Boolean(pendingApproval),
+      onKey: async (key) => {
+        if (!pendingApproval) return
+        const lower = (key.sequence ?? key.name ?? '').toLowerCase()
+        let decision: 'allow-once' | 'allow-session' | 'deny-once' | null = null
+        if (lower === 'y') decision = 'allow-once'
+        else if (lower === 's') decision = 'allow-session'
+        else if (lower === 'n' || key.name === 'escape') decision = 'deny-once'
 
-      // Prompt auto-suggest & history navigation
-      if (autoSuggest.isOpen) {
-        if (key.name === 'tab') {
-          const accepted = autoSuggest.acceptSelected()
-          if (accepted !== null) {
-            promptInput.value = accepted
-            suggestBox.visible = false
+        if (decision) {
+          const current = pendingApproval
+          pendingApproval = null
+          approvalModalBox.visible = false
+          if (!subagentInspectBox.visible) {
+            promptInput.focus()
           }
-          return
+          await opts.client.respondApproval(current.approvalId, decision).catch(() => {})
+          appendTranscript('system', `Approval ${current.approvalId}: ${decision}`)
+          refreshChrome()
+          renderer.requestRender()
         }
-        if (key.name === 'up') {
-          autoSuggest.moveSelection(-1)
-          renderSuggestPopup()
-          return
-        }
-        if (key.name === 'down') {
-          autoSuggest.moveSelection(1)
-          renderSuggestPopup()
+      },
+    },
+    {
+      id: 'question',
+      zIndex: questionModalBox.zIndex,
+      visible: questionModalBox.visible && Boolean(questionCtrl),
+      onKey: async (key) => {
+        if (!questionCtrl) return
+        if (questionCtrl.otherInputActive) {
+          if (key.name === 'escape') {
+            questionCtrl.otherInputActive = false
+            questionOtherInput.blur()
+            refreshChrome()
+            renderer.requestRender()
+          }
           return
         }
         if (key.name === 'escape') {
-          autoSuggest.dismiss()
-          suggestBox.visible = false
+          await finishQuestionModal(questionCtrl.cancel())
           return
         }
-      }
-
-      // Ctrl+O: toggle showing thinking blocks and full diffs live (and retroactively)
-      if (key.ctrl && key.name === 'o') {
-        const nextShowThinking = !activeUiPrefs.showThinking
-        activeUiPrefs = { ...activeUiPrefs, showThinking: nextShowThinking }
-        for (const node of thinkingNodes) {
-          node.visible = nextShowThinking
+        if (key.name === 'up') {
+          questionCtrl.moveSelection(-1)
+          refreshChrome()
+          return
         }
-        for (const entry of diffEntries) {
-          if (!entry.truncated) continue
-          entry.fullNode.visible = nextShowThinking
-          if (entry.previewNode) {
-            entry.previewNode.visible = !nextShowThinking
+        if (key.name === 'down') {
+          questionCtrl.moveSelection(1)
+          refreshChrome()
+          return
+        }
+        if (key.sequence && /^[1-9]$/.test(key.sequence)) {
+          if (questionCtrl.selectByNumber(Number(key.sequence))) {
+            refreshChrome()
           }
-          const hint = nextShowThinking ? ' · Ctrl+O collapse diff' : ' · Ctrl+O expand full diff'
-          entry.header.content = `✎ ${entry.tool} ${entry.filePath} (+${entry.addedLines} -${entry.removedLines})${hint}`
+          return
         }
-        if (busy) {
-          renderLoaderFrame()
-        } else {
-          appendTranscript(
-            'system',
-            `Thinking & full diffs: ${nextShowThinking ? 'ON' : 'OFF'} (Ctrl+O)`,
-          )
+        if (key.name === 'space' && questionCtrl.multiSelect) {
+          const { focusOtherInput } = questionCtrl.toggleCurrentMultiSelect()
+          refreshChrome()
+          if (focusOtherInput) {
+            questionOtherInput.focus()
+          }
+          renderer.requestRender()
+          return
         }
-        void opts.client
-          .configPatch(
-            'global',
-            { preferences: { ui: { showThinking: nextShowThinking } } },
-            appState.session.repoRoot,
-          )
-          .catch(() => {})
-        renderer.requestRender()
-        return
-      }
-
-      // Esc while busy: interrupt active turn cleanly
-      if (key.name === 'escape' && busy) {
-        appendTranscript('system', 'Interrupting active turn…')
-        void opts.client
-          .interruptTurn(appState.session.sessionId, 'user pressed Esc')
-          .catch(() => {})
-        return
-      }
-
-      // PageUp / PageDown / Ctrl+U / Ctrl+D scroll the transcript cleanly
-      const pageStep = Math.max(4, Math.floor((termHeight - 8) / 2))
-      if (key.name === 'pageup' || (key.ctrl && key.name === 'u')) {
-        transcriptBox.scrollBy(-pageStep)
-        renderer.requestRender()
-        return
-      }
-      if (key.name === 'pagedown' || (key.ctrl && key.name === 'd')) {
-        transcriptBox.scrollBy(pageStep)
-        renderer.requestRender()
-        return
-      }
-
-      if (key.name === 'up') {
-        const prev = historyNav.previous(promptInput.value, 0)
-        if (prev !== null) promptInput.value = prev
-      } else if (key.name === 'down') {
-        const next = historyNav.next(promptInput.value, promptInput.value.length)
-        if (next !== null) promptInput.value = next
-      }
+        if (key.name === 'return' || key.name === 'enter') {
+          const res = questionCtrl.confirmSelection()
+          if (res.action === 'focus_other_input') {
+            refreshChrome()
+            questionOtherInput.focus()
+            renderer.requestRender()
+          } else if (res.action === 'submit') {
+            await finishQuestionModal(res.submission)
+          } else {
+            refreshChrome()
+          }
+        }
+      },
     },
-  )
+    {
+      id: 'modelPicker',
+      zIndex: modelPickerBox.zIndex,
+      visible: modelPickerBox.visible && Boolean(modelPickerCtrl),
+      onKey: async (key) => {
+        if (!modelPickerCtrl) return
+        const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
+        if (key.name === 'escape') {
+          closeModelPickerModal()
+          return
+        }
+        if (key.name === 'up') {
+          modelPickerCtrl.moveSelection(-1, maxVisibleRows)
+          refreshChrome()
+          return
+        }
+        if (key.name === 'down') {
+          modelPickerCtrl.moveSelection(1, maxVisibleRows)
+          refreshChrome()
+          return
+        }
+        if (key.name === 'tab') {
+          modelPickerCtrl.cycleProviderFilter(key.shift ? -1 : 1)
+          refreshChrome()
+          return
+        }
+        if (key.ctrl && key.name === 't') {
+          modelPickerCtrl.cycleConfigScope(1)
+          refreshChrome()
+          return
+        }
+        if (key.ctrl && key.name === 'r') {
+          const targetProvider =
+            modelPickerCtrl.providerFilter === 'all' ? undefined : modelPickerCtrl.providerFilter
+          await loadLiveModelsIntoPicker(targetProvider)
+        }
+      },
+    },
+    {
+      id: 'sessions',
+      zIndex: sessionsModalBox.zIndex,
+      visible: sessionsModalBox.visible && Boolean(sessionsCtrl),
+      onKey: async (key) => {
+        if (!sessionsCtrl) return
+        const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
+        if (key.name === 'escape') {
+          closeSessionsModal()
+          return
+        }
+        if (key.name === 'up') {
+          sessionsCtrl.moveSelection(-1, maxVisibleRows)
+          refreshChrome()
+          return
+        }
+        if (key.name === 'down') {
+          sessionsCtrl.moveSelection(1, maxVisibleRows)
+          refreshChrome()
+          return
+        }
+        if (key.ctrl && key.name === 'n') {
+          closeSessionsModal()
+          await startNewSession().catch((err) => {
+            appendTranscript('error', (err as Error).message)
+          })
+        }
+      },
+    },
+    {
+      id: 'agents',
+      zIndex: agentsModalBox.zIndex,
+      visible: agentsModalBox.visible && Boolean(agentsCtrl),
+      onKey: async (key) => {
+        if (!agentsCtrl) return
+        const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.74) - 8)
+        if (key.name === 'escape') {
+          closeAgentsModal()
+          return
+        }
+        if (key.name === 'up') {
+          agentsCtrl.moveSelection(-1, maxVisibleRows)
+          refreshChrome()
+          return
+        }
+        if (key.name === 'down') {
+          agentsCtrl.moveSelection(1, maxVisibleRows)
+          refreshChrome()
+          return
+        }
+        if (key.name === 'return' || key.name === 'enter') {
+          const selected = agentsCtrl.getSelected()
+          if (selected) {
+            await openSubagentInspectView(selected.sessionId)
+          }
+        }
+      },
+    },
+    {
+      id: 'apiKey',
+      zIndex: apiKeyModalBox.zIndex,
+      visible: apiKeyModalBox.visible && Boolean(apiKeyCtrl),
+      onKey: (key) => {
+        if (key.name === 'escape') {
+          closeApiKeyModal()
+        }
+      },
+    },
+    {
+      id: 'tooSmall',
+      zIndex: tooSmallOverlay.zIndex,
+      visible: tooSmallOverlay.visible,
+      onKey: () => {
+        // Frontmost resize gate absorbs all non-Ctrl+C keys
+      },
+    },
+  ]
+
+  const isFrontmostLayer = (id: string): boolean => resolveFrontmostLayer(getUiLayers())?.id === id
+
+  renderer.keyInput.on('keypress', async (key: UiKeyEvent) => {
+    // Ctrl+C copies active text selection if present; otherwise exits cleanly
+    if (key.ctrl && key.name === 'c') {
+      if (renderer.hasSelection) {
+        const copied = await copyCurrentSelection(true)
+        if (copied) return
+      }
+      shutdownTui()
+      return
+    }
+
+    // ALL keys are strictly routed ONLY to the frontmost visible component (largest z-index)
+    const frontmost = resolveFrontmostLayer(getUiLayers())
+    if (frontmost) {
+      await frontmost.onKey(key)
+    }
+  })
 
   const executePrompt = async (text: string) => {
     appendTranscript('user', text)
@@ -2490,6 +2405,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   }
 
   promptInput.on(InputRenderableEvents.ENTER, async (submitted: string) => {
+    const front = resolveFrontmostLayer(getUiLayers())
+    if (front && front.id !== 'mainWorkspace' && front.id !== 'suggest') return
     const text = (submitted ?? promptInput.value).trim()
     if (!text) return
     promptInput.value = ''

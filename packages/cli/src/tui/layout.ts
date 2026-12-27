@@ -4,6 +4,20 @@ export const MIN_TERMINAL_WIDTH = 60
 export const MIN_TERMINAL_HEIGHT = 14
 export const MAX_CONTENT_WIDTH = 120
 
+export interface UiKeyEvent {
+  name?: string
+  ctrl?: boolean
+  shift?: boolean
+  sequence?: string
+}
+
+export interface UiLayer {
+  id: string
+  zIndex: number
+  visible: boolean
+  onKey: (key: UiKeyEvent) => void | Promise<void>
+}
+
 export interface EscLayer {
   id: string
   zIndex: number
@@ -15,8 +29,10 @@ export interface EscLayer {
  * Selects the single visible component with the largest z-index (the frontmost component).
  * Ties break in favor of the later-registered layer (matching painter's order).
  */
-export function resolveFrontmostEscLayer(layers: readonly EscLayer[]): EscLayer | null {
-  let winner: EscLayer | null = null
+export function resolveFrontmostLayer<T extends { zIndex: number; visible: boolean }>(
+  layers: readonly T[],
+): T | null {
+  let winner: T | null = null
   for (const layer of layers) {
     if (!layer.visible) continue
     if (!winner || layer.zIndex >= winner.zIndex) {
@@ -24,6 +40,10 @@ export function resolveFrontmostEscLayer(layers: readonly EscLayer[]): EscLayer 
     }
   }
   return winner
+}
+
+export function resolveFrontmostEscLayer(layers: readonly EscLayer[]): EscLayer | null {
+  return resolveFrontmostLayer(layers)
 }
 
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
