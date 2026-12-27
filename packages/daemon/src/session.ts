@@ -2430,6 +2430,11 @@ export class ManagedSession {
       this.state.updatedAt = new Date().toISOString()
       await this.store.writeStateAtomic(this.getState())
 
+      // Auto-generate a concise session name after turn 2 using the active LLM
+      if (this.state.mode === 'root' && this.state.turnCount === 2 && !this.state.name) {
+        await this.maybeGenerateSessionName(activeModelId).catch(() => {})
+      }
+
       return {
         sessionId: this.sessionId,
         turn,
@@ -2681,6 +2686,61 @@ export class ManagedSession {
       conflicts,
       cleanedUp,
     }
+  }
+
+  private async maybeGenerateSessionName(activeModelId: string): Promise<void> {
+    if (!this.sessionCtx.llm || this.state.name) return
+    const spec = resolveOrSynthesizeModelSpec(
+      this.sessionCtx,
+      activeModelId,
+      this.turnConfigRef.current,
+    )
+    if (!spec) return
+    const events = await this.store.readEvents().catch(() => [])
+    const snippetLines: string[] = []
+    for (const ev of events) {
+      if (ev.type === 'user_message' && ev.text.trim()) {
+        snippetLines.push(`User: ${ev.text.trim().slice(0, 300)}`)
+      } else if (ev.type === 'assistant_message' && ev.text.trim()) {
+        snippetLines.push(`Assistant: ${ev.text.trim().slice(0, 200)}`)
+      }
+      if (snippetLines.length >= 6) break
+    }
+    if (snippetLines.length === 0) return
+
+    let rawTitle = ''
+    for await (const ev of this.sessionCtx.llm.stream(
+      {
+        model: spec,
+        systemPrefix:
+          'Generate a concise 3 to 6 word title for this coding session. Output ONLY the plain title with no quotes, markdown, or trailing punctuation.',
+        messages: [
+          {
+            role: 'user',
+            content: `Name this session based on its opening turns:\n\n${snippetLines.join('\n')}`,
+          },
+        ],
+        tools: [],
+        temperature: 0.2,
+        thinkingLevel: 'off',
+        signal: AbortSignal.timeout(15_000),
+      },
+      { maxRetries: 1 },
+    )) {
+      if (ev.type === 'text_delta') rawTitle += ev.text
+    }
+
+    const cleaned = rawTitle
+      .split('\n')[0]
+      .replace(/^["'`#*\s-]+|["'`.\s]+$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 60)
+    if (!cleaned) return
+
+    this.state.name = cleaned
+    this.state.updatedAt = new Date().toISOString()
+    await this.store.writeStateAtomic(this.getState())
   }
 
   async isEmpty(): Promise<boolean> {

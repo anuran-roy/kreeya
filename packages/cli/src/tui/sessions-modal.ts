@@ -52,7 +52,7 @@ export class SessionsModalController {
     const tokens = q.split(/\s+/).filter(Boolean)
     return this.entries.filter((s) => {
       const repoName = path.basename(s.repoRoot)
-      const haystack = `${s.sessionId} ${s.status} ${repoName} ${s.repoRoot} ${s.lastPrompt}`.toLowerCase()
+      const haystack = `${s.sessionId} ${s.name ?? ''} ${s.status} ${repoName} ${s.repoRoot} ${s.lastPrompt}`.toLowerCase()
       return tokens.every((tok) => haystack.includes(tok))
     })
   }
@@ -128,7 +128,11 @@ export class SessionsModalController {
         const idCol = padEndToWidth(truncateToWidth(s.sessionId, 20), 21)
         const metaCol = padEndToWidth(`${badge} ${turns} ${rel}`, 22)
         const previewBudget = Math.max(10, innerWidth - 46)
-        const rawPreview = s.lastPrompt ? `"${s.lastPrompt.replace(/\s+/g, ' ')}"` : `(${repoName})`
+        const rawPreview = s.name
+          ? s.name
+          : s.lastPrompt
+            ? `"${s.lastPrompt.replace(/\s+/g, ' ')}"`
+            : `(${repoName})`
         const preview = truncateToWidth(rawPreview, previewBudget)
         lines.push(`${cursor} ${idCol} ${metaCol} ${preview}`)
       }

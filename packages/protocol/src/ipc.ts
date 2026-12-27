@@ -13,6 +13,7 @@ export type PendingSkillSummary = z.infer<typeof PendingSkillSummarySchema>
 
 export const SavedSessionSummarySchema = z.object({
   sessionId: z.string(),
+  name: z.string().optional(),
   repoRoot: z.string(),
   status: SessionStateSchema.shape.status,
   turnCount: z.number().int().nonnegative(),
@@ -184,6 +185,7 @@ export type DaemonPushEvent =
   | {
       event: 'ui_state_sync'
       sessionId: string
+      sessionName?: string
       generation: number
       preferences: Record<string, unknown>
       securitySummary: {

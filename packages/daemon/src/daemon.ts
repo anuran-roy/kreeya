@@ -272,6 +272,7 @@ export class KreeyaDaemon {
     return {
       event: 'ui_state_sync',
       sessionId: session.sessionId,
+      sessionName: state.name,
       generation: snap.generation,
       preferences: snap.config.preferences as unknown as Record<string, unknown>,
       securitySummary: {
@@ -567,6 +568,7 @@ export class KreeyaDaemon {
         }
         byId.set(state.sessionId, {
           sessionId: state.sessionId,
+          name: state.name,
           repoRoot: state.repoRoot,
           status: state.status,
           turnCount: state.turnCount,
@@ -595,6 +597,7 @@ export class KreeyaDaemon {
       }
       byId.set(st.sessionId, {
         sessionId: st.sessionId,
+        name: st.name,
         repoRoot: st.repoRoot,
         status: st.status,
         turnCount: st.turnCount,
@@ -715,7 +718,7 @@ export class KreeyaDaemon {
       return {
         kind: 'control',
         output: [
-          `Session: ${s.sessionId} (${s.mode}, status=${s.status})`,
+          `Session: ${s.sessionId}${s.name ? ` — "${s.name}"` : ''} (${s.mode}, status=${s.status})`,
           `Worktree: ${s.worktreePath}`,
           `Config gen: ${s.configGeneration} | Turns: ${s.turnCount}`,
           `Breaker: consecutive=${s.breaker.consecutiveBlocks}, session=${s.breaker.sessionBlocks}`,

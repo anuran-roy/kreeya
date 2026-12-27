@@ -129,6 +129,7 @@ export type ReviewVerdict = z.infer<typeof ReviewVerdictSchema>
 
 export const SessionStateSchema = z.object({
   sessionId: z.string(),
+  name: z.string().optional(),
   parentSessionId: z.string().nullable(),
   rootSessionId: z.string(),
   depth: z.number().int().min(0),
