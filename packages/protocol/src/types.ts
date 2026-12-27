@@ -67,7 +67,7 @@ export const KreeyaConfigSchema = z.object({
         .number()
         .int()
         .refine((n) => n === -1 || n >= 1, 'maxToolCalls must be -1 (unlimited) or >= 1')
-        .default(50),
+        .default(200),
       drainGraceMs: z.number().int().positive().default(15_000),
       allowGlobalClaudeMdFallback: z.boolean().default(false),
       ui: UiPreferencesSchema.default({}),

@@ -214,9 +214,9 @@ export class SettingsModalController {
             id: 'maxToolCalls',
             label: 'Max Tool Calls',
             value:
-              (data.maxToolCalls ?? 50) === -1
+              (data.maxToolCalls ?? 200) === -1
                 ? 'unlimited (-1)'
-                : String(data.maxToolCalls ?? 50),
+                : String(data.maxToolCalls ?? 200),
             hint: '←/→ or Enter cycle (-1 = no limit)',
           },
         ]

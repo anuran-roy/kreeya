@@ -162,7 +162,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let activeUiPrefs = UiPreferencesSchema.parse({})
   let activeModel = 'default'
   let activeThinking: 'off' | 'low' | 'medium' | 'high' = 'off'
-  let activeMaxToolCalls = 50
+  let activeMaxToolCalls = 200
   let activeClassifierMode: 'off' | 'shadow' | 'enforce' = 'enforce'
   let activeNetBlocked = false
   let activeNonoInstalled: boolean | undefined = undefined

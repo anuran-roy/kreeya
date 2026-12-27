@@ -1181,8 +1181,12 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     ...turnCtx.history,
     { role: 'user', content: expandedUserPrompt },
   ]
-  const configuredMaxToolCalls = config.preferences.maxToolCalls ?? 50
+  const configuredMaxToolCalls = config.preferences.maxToolCalls ?? 200
   const maxToolRounds = configuredMaxToolCalls === -1 ? Number.POSITIVE_INFINITY : configuredMaxToolCalls
+  const warnBeforeCapRounds = Number.isFinite(maxToolRounds)
+    ? Math.max(1, Math.min(5, Math.floor(maxToolRounds * 0.1)))
+    : 0
+  let sentCapWarning = false
   const MAX_TOKEN_CONTINUATIONS = 3
   let tokenContinuations = 0
   let hitRoundLimit = false
@@ -1604,6 +1608,17 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
             ok: !result.isError,
             output: result.output,
             ts: new Date().toISOString(),
+          })
+        }
+      }
+
+      if (Number.isFinite(maxToolRounds) && !sentCapWarning) {
+        const remaining = maxToolRounds - (round + 1)
+        if (remaining > 0 && remaining <= warnBeforeCapRounds) {
+          sentCapWarning = true
+          messages.push({
+            role: 'user',
+            content: `[tool-budget-warning] You have ${remaining} tool-call round${remaining === 1 ? '' : 's'} remaining in this turn (limit: ${maxToolRounds}). Wrap up your edits/verification and summarize progress cleanly before the cut.`,
           })
         }
       }
