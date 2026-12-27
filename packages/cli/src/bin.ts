@@ -74,6 +74,32 @@ export function parseCliArgs(argv: string[]): CliArgs {
   }
 }
 
+export function isFailedPromptOutput(output: string): boolean {
+  const trimmed = output.trim()
+  if (!trimmed) return false
+  return (
+    trimmed.startsWith('Authentication required for ') ||
+    trimmed.startsWith('LLM request failed (') ||
+    trimmed.includes('No LLM model selected yet') ||
+    trimmed.startsWith('[policy:deny]') ||
+    trimmed.startsWith('[policy:no-approval-channel]') ||
+    trimmed.startsWith('[policy:denied-by-user]') ||
+    trimmed.startsWith('[policy:approval-timeout]') ||
+    trimmed.startsWith('[policy:untrusted-repo]') ||
+    trimmed.startsWith('Error:')
+  )
+}
+
+function isInsideGitRepo(dir: string): boolean {
+  let cur = path.resolve(dir)
+  while (true) {
+    if (fs.existsSync(path.join(cur, '.git'))) return true
+    const parent = path.dirname(cur)
+    if (parent === cur) return false
+    cur = parent
+  }
+}
+
 export async function runCli(argv: string[] = process.argv.slice(2)): Promise<void> {
   const args = parseCliArgs(argv)
   if (args.showVersion) {
@@ -102,6 +128,17 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
   }
   if (args.noColor) {
     process.env.NO_COLOR = '1'
+  }
+
+  if (!args.resumeSessionId && !args.sessionId) {
+    if (!fs.existsSync(args.repoRoot) || !fs.statSync(args.repoRoot).isDirectory()) {
+      throw new Error(`Directory not found: "${args.repoRoot}"`)
+    }
+    if (!isInsideGitRepo(args.repoRoot)) {
+      throw new Error(
+        `"${args.repoRoot}" is not a git repository. Run kreeya inside a git repository or initialize one with "git init".`,
+      )
+    }
   }
 
   const client = new KreeyaIpcClient(args.socketPath)
@@ -174,6 +211,9 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
       if (res.output) {
         process.stdout.write(`${res.output}\n`)
       }
+      if (isFailedPromptOutput(res.output)) {
+        process.exitCode = 1
+      }
       return
     }
 
@@ -209,7 +249,8 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
 
 if (import.meta.main) {
   runCli().catch((err) => {
-    console.error(err)
+    const msg = err instanceof Error ? err.message : String(err)
+    process.stderr.write(`Error: ${msg}\n`)
     process.exit(1)
   })
 }

@@ -558,10 +558,19 @@ export class WorkspaceService extends Service {
     await fs.mkdir(tmpDir, { recursive: true, mode: 0o700 })
     await fs.mkdir(cacheDir, { recursive: true, mode: 0o700 })
 
-    const { stdout: gitCommonRaw } = await runHardenedGit(opts.repoRoot, [
-      'rev-parse',
-      '--git-common-dir',
-    ])
+    let gitCommonRaw: string
+    try {
+      const res = await runHardenedGit(opts.repoRoot, ['rev-parse', '--git-common-dir'])
+      gitCommonRaw = res.stdout
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (/not a git repository/i.test(msg) || /ENOENT/i.test(msg)) {
+        throw new Error(
+          `"${opts.repoRoot}" is not a git repository. Run kreeya inside a git repository or initialize one with "git init".`,
+        )
+      }
+      throw err
+    }
     const parentGitDir = path.resolve(opts.repoRoot, gitCommonRaw.trim())
 
     let worktreePath: string
