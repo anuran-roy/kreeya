@@ -14,7 +14,20 @@
 
 A linked git worktree stores a `.git` file pointing back to `<repo>/.git/worktrees/<name>`. Granting write access to `<repo>/.git` lets a sandboxed process overwrite `.git/hooks/pre-commit` or `.git/config` and gain host execution the next time `git` runs outside the sandbox.
 
-`NonoCliSandbox` mounts `<repo>/.git` read-only (`--read <parentGitDir>`) and injects `GIT_OPTIONAL_LOCKS=0` so `git status`, `git diff`, and `git log` succeed without creating `index.lock`. Mutating git operations (`commit`, `snapshot`) run in `kreeyad` with `-c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.ext.allow=never`.
+`NonoCliSandbox` mounts `<repo>/.git` read-only (`--read <parentGitDir>`) and injects `GIT_OPTIONAL_LOCKS=0` so `git status`, `git diff`, and `git log` succeed without creating `index.lock`.
+
+### Pinning host-side git and blocking git control file writes
+
+A model with `write_file` access inside a worktree could otherwise overwrite `.git` (redirecting `gitdir:` to a crafted config with a malicious `filter.*.clean`) and `.gitattributes`, triggering host-side code execution when `kreeyad` runs `git add -A` for checkpoints or commits.
+
+`kreeya` closes this path in two independent layers:
+
+- **Tool write guard:** `SessionToolsService` rejects writes and edits targeting `.git`, `.git/*`, `.gitattributes`, and `.gitmodules` before touching disk.
+- **Pinned host git:** `WorkspaceService.provision` records the immutable `worktreeGitDir` (under `<parentGitDir>/worktrees/<id>`, outside the model-writable worktree) and starting `baseSha`. Host git calls (`CheckpointManager`, `SessionToolsService`, `/apply`, and `apply_subagent_changes`) execute via `runHardenedWorktreeGit(worktreeGitDir, worktreePath, args)` with `--git-dir <worktreeGitDir> --work-tree <worktreePath>`, `-c core.hooksPath=/dev/null`, `-c core.fsmonitor=false`, `-c core.attributesFile=/dev/null`, `-c protocol.ext.allow=never`, and `GIT_CONFIG_NOSYSTEM=1`.
+
+### Applying worktree changes without losing main-branch commits
+
+`/apply` diffs the session worktree against its starting `baseSha` instead of the main repository's current `HEAD`, so commits made on the main branch mid-session are never reverted. It checks untracked collisions first (refusing to overwrite differing files in `repoRoot`), skips already-applied patches idempotently via `git apply --reverse --check`, and applies tracked changes with `git apply --3way --whitespace=nowarn`.
 
 ### Isolating `$HOME` without colliding with `nono` state
 

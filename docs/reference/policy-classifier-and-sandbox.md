@@ -38,7 +38,7 @@ Exports `startClassifierDaemon`, `LlamaServerScorer`, `HeuristicRiskScorer`, and
 
 - **`RiskScorer`**: `{ readonly modelId: string; warmup(): Promise<void>; score(req, signal): Promise<ClassifierVerdict>; health(): Promise<boolean> }`
 - **`LlamaServerScorer(modelId, baseUrl, apiKey?)`**: Calls `/health` and `/v1/chat/completions` with strict `json_schema`, `temperature: 0`, `max_tokens: 128`, rejects commands `> MAX_COMMAND_CHARS`, and upgrades `low` verdicts with `confidence < 0.7` to `high`.
-- **`HeuristicRiskScorer(modelId = 'heuristic-guard-v1')`**: Stateless deterministic scorer honoring `MAX_COMMAND_CHARS` and `sandboxEnvelope`.
+- **`HeuristicRiskScorer(modelId = 'heuristic-guard-v1')`**: Stateless deterministic scorer honoring `MAX_COMMAND_CHARS` and `sandboxEnvelope`; flags recursive deletes (`rm -rf <any-path>`), inline interpreters (`python -c`, `node -e`, `ruby -e`, `perl -e`), obfuscation, credential/control-path access, and network egress as `high` risk.
 
 ### `startClassifierDaemon(opts?: ClassifierDaemonOptions)`
 

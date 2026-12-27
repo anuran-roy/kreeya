@@ -11,7 +11,21 @@ Sub-agents run as isolated Cordis child contexts mounted beneath a parent sessio
 Two concurrent sessions never write to the same worktree directory. `spawnSubagent` enforces two explicit modes:
 
 - **`readonly`:** Mounts the parent worktree read-only (`readOnlyWorktree: true`, omitting `--allow-cwd` in `nono`) and strips `edit`, `writeFile`, `gitSnapshotCommit`, and `gitCommit` from `SessionToolsService`.
-- **`isolated-write`:** Provisions a dedicated linked git worktree under `~/.kreeya/scratch/<child-id>/worktree/`.
+- **`isolated-write`:** Provisions a dedicated linked git worktree under `~/.kreeya/scratch/<child-id>/worktree/`. When spawned through `ManagedSession`, `keepWorktree: true` retains the child worktree until the parent session closes so the main agent can inspect diffs, send follow-up turns, or merge changes.
+
+### Supporting multi-turn delegation, model overrides, and change merging
+
+The main agent interacts with sub-agents through three LLM tools exposed in `packages/daemon/src/session.ts`:
+
+- **`spawn_subagent`:** Accepts `{ task, mode?, role?, model? }`. When `model` is omitted, the child inherits `parentConfig.preferences.model`. When `model` is set, the child runs on that model while keeping monotonic security attenuation intact. On completion, the tool returns `{ sessionId, mode, role, model, worktreePath, baseSha, changedFiles, untrackedFiles, diff, patchPath, interrupted, finalOutput }`.
+- **`message_subagent`:** Accepts `{ subagentId, message }` and resumes the existing sub-agent inside its retained worktree (`existingSessionId`, `baseSha`) with its accumulated `CanonicalMessage[]` history. Follow-up deltas stream into the same `/agents` entry.
+- **`apply_subagent_changes`:** Accepts `{ subagentId }` (gated on `/trust`) and merges the child's tracked diff (`git apply --3way`, idempotent via `--reverse --check`) and non-conflicting untracked files into the parent session's worktree while blocking `.git*` control files.
+
+`ManagedSession.create` rehydrates prior `subagent_spawn` and `subagent_complete` events from `events.jsonl` on `--resume` so `/agents` preserves sub-agent history across daemon restarts. `ManagedSession.runTurn` also strips TUI-only `> tool \`...\`` status lines (`stripToolNoticeLines`) when rebuilding assistant history from `events.jsonl` so models never learn to mimic tool calls as plain text.
+
+### Propagating `/trust` and routing approvals to the root session
+
+Every child runner receives the parent's `isRepoTrusted` flag explicitly (fail-closed `=== true`), preventing untrusted repositories from bypassing `/trust` by spawning a `readonly` sub-agent. Child `run_shell` approvals and `ask_user` elicitations target `rootSessionId` so they surface in the user's attached TUI without hanging.
 
 ### Bounding recursion, concurrency, and root circuit breakers
 

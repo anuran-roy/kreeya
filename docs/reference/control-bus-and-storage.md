@@ -47,16 +47,17 @@ Scans `sessionsRoot` and returns `Array<{ state: SessionState; events: SessionEv
 
 ## `@kreeya/workspace`
 
-Exports `WorkspaceService`, `runHardenedGit`, and `HARDENED_GIT_FLAGS` (`packages/workspace/src/workspace.ts`).
+Exports `WorkspaceService`, `runHardenedGit`, `runHardenedWorktreeGit`, and `HARDENED_GIT_FLAGS` (`packages/workspace/src/workspace.ts`).
 
 ### Constants & Functions
 
-- **`HARDENED_GIT_FLAGS`**: `['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.ext.allow=never']`
-- **`runHardenedGit(cwd, args, env?)`**: Runs `git` via `execFile` with `HARDENED_GIT_FLAGS`.
+- **`HARDENED_GIT_FLAGS`**: `['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.attributesFile=/dev/null', '-c', 'protocol.ext.allow=never']`
+- **`runHardenedGit(cwd, args, env?)`**: Runs `git` via `execFile` with `HARDENED_GIT_FLAGS` and `GIT_CONFIG_NOSYSTEM=1`.
+- **`runHardenedWorktreeGit(worktreeGitDir, worktreePath, args, env?)`**: Pins host-side git to `--git-dir <worktreeGitDir> --work-tree <worktreePath>` outside the model-writable worktree so tampering with `.git` or `.gitattributes` inside the worktree cannot redirect git config or clean/smudge filters.
 
 ### `WorkspaceService` (Cordis Service `'workspace'`)
 
-- `static provision(ctx, { kreeyaHome, sessionId, repoRoot, mode, baseRef?, existingWorktreePath? }): Promise<WorkspaceService>` — Creates `~/.kreeya/scratch/<sessionId>/{tmp,cache}` (mode `0700`) and adds a detached linked git worktree for `root` and `isolated-write` modes.
-- `paths: SessionWorkspacePaths` — `{ sessionId, repoRoot, parentGitDir, scratchRoot, worktreePath, tmpDir, cacheDir, readOnly }`.
+- `static provision(ctx, { kreeyaHome, sessionId, repoRoot, mode, baseRef?, existingWorktreePath? }): Promise<WorkspaceService>` — Creates `~/.kreeya/scratch/<sessionId>/{tmp,cache}` (mode `0700`), adds a detached linked git worktree for `root` and `isolated-write` modes, and resolves `worktreeGitDir` and `baseSha`.
+- `paths: SessionWorkspacePaths` — `{ sessionId, repoRoot, parentGitDir, worktreeGitDir, baseSha, scratchRoot, worktreePath, tmpDir, cacheDir, readOnly }`.
 - `createChildWorktree(baseRef?): Promise<ChildWorktreeHandle>` — Creates an isolated linked worktree (capturing dirty edits via `git stash create` when needed) with a `cleanup()` callback.
 - `cleanup(): Promise<void>` — Removes the linked worktree and scratchpad directory.

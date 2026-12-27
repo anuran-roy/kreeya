@@ -50,10 +50,10 @@ Exports `SessionToolsService` (`packages/tools/src/tools.ts`).
 - `new SessionToolsService(ctx, { readOnly, getTurnConfig, onLazyInstructions? })`
 - `availableToolNames: string[]` — Omits `edit`, `writeFile`, `gitSnapshotCommit`, and `gitCommit` when `readOnly` is true.
 - `read(filePath: string): Promise<string>` — Worktree-bounded read; triggers lazy instruction discovery.
-- `edit(filePath: string, target: string, replacement: string): Promise<void>` — Worktree-bounded replacement (blocked in `readOnly` mode; rejects escaping symlinks).
-- `writeFile(filePath: string, content: string): Promise<void>` — Worktree-bounded write (blocked in `readOnly` mode; resolves nearest existing ancestor `realpath`).
+- `edit(filePath: string, target: string, replacement: string): Promise<void>` — Worktree-bounded literal replacement using `() => replacement` (preserving `$&`/`$$` verbatim; blocked in `readOnly` mode; rejects escaping symlinks and `.git`, `.git/*`, `.gitattributes`, `.gitmodules`).
+- `writeFile(filePath: string, content: string): Promise<void>` — Worktree-bounded write (blocked in `readOnly` mode; resolves nearest existing ancestor `realpath`; rejects `.git`, `.git/*`, `.gitattributes`, and `.gitmodules`).
 - `glob(pattern: string): Promise<string[]>` — Walks worktree excluding `.git` and `node_modules`.
 - `grep(pattern: string, subPath?: string): Promise<GrepMatch[]>` — Regex search with `realpath` confinement inside `worktreeRoot`.
 - `load_skill(skillId: string): Promise<string>` — Delegates to `ctx.sessionSkills.readApprovedSkill`.
-- `gitHeadSha(cwd?)`, `gitStatus(cwd?)`, `gitDiff(baseSha, headSha, cwd?)`, `gitSnapshotCommit(worktreePath, refName)`, `gitCommit(message, cwd?)` — All executed via `runHardenedGit`.
+- `gitHeadSha(cwd?)`, `gitStatus(cwd?)`, `gitDiff(baseSha, headSha, cwd?)`, `gitSnapshotCommit(worktreePath, refName)`, `gitCommit(message, cwd?)` — Executed via `runHardenedWorktreeGit` when `worktreeGitDir` is present (falling back to `runHardenedGit`).
 - `shell(req, opts?): Promise<ShellToolOutput>` — Evaluates `ctx.execPolicy.evaluate()` then spawns `ctx.sandbox.run()`.

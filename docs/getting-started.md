@@ -50,11 +50,15 @@ Inside any git repository, start the interactive OpenTUI client:
 kreeya
 ```
 
-`kreeya` creates a root session under `~/.kreeya/sessions/<session-id>/` and provisions a linked git worktree under `~/.kreeya/scratch/<session-id>/worktree/`. The OpenTUI layout splits into three regions:
+`kreeya` creates a root session under `~/.kreeya/sessions/<session-id>/` and provisions a linked git worktree under `~/.kreeya/scratch/<session-id>/worktree/`. The OpenTUI layout stacks five regions vertically:
 
-- **Header bar:** Displays the session ID, active config generation, turn count, circuit breaker counts, skill counts, and session status.
-- **Transcript pane:** Streams prompts, responses, policy decisions, and skill/instruction updates.
-- **Harness state sidebar:** Shows the active `nono` boundary, breaker counters, approved skills, and pending skills waiting for human review.
+- **Top status strip:** Displays the session ID, network boundary (`nono:block-net`), active classifier mode, skill counts, and live busy state.
+- **Transcript pane:** Streams interleaved thinking blocks (toggleable with `Ctrl+O`), markdown responses, and colored unified diffs from `edit_file` and `write_file`.
+- **Inline loader and auto-suggest popup:** Shows turn progress and completes slash commands, `@file` paths, and prompt history.
+- **Prompt box:** Accepts prompts, `@file` mentions, `!cmd` shell requests, and host slash commands (`/settings`, `/models`, `/sessions`, `/agents`, `/apply`, `/undo`, `/compact`).
+- **Footer bar:** Shows the active model, toggleable token/USD counter, and keybinding hints.
+
+Selecting text in the terminal copies it automatically to the system clipboard via OSC 52 and native OS clipboard tools.
 
 For one-shot scripting or CI verification, pass `--prompt`:
 
@@ -62,17 +66,29 @@ For one-shot scripting or CI verification, pass `--prompt`:
 kreeya --prompt "/status"
 ```
 
-## Running a confined shell command
+## Trusting a repository and running a confined shell command
 
-Prefix a line with `!` in the prompt bar to send a command through the 5-stage `ExecPolicyService` gate and `NonoCliSandbox`:
+New repositories start untrusted. Until you trust the repository, `kreeya` restricts the main agent and its sub-agents to read-only inspection and blocks file writes, edits, git commits, and shell commands.
 
-```text
-!git status --short
-```
+1. Trust the current repository (recorded in `~/.kreeya/trusted-repos.json`):
+   ```text
+   /trust
+   ```
+2. Prefix a line with `!` in the prompt box to send a command through the 5-stage `ExecPolicyService` gate and `NonoCliSandbox`:
+   ```text
+   !git status --short
+   ```
 
-Because `bootstrap.sh` defaults `rootServices.classifierMode` to `"shadow"`, `ExecPolicyService` queries `kreeya-classifier`, writes the verdict and latency to `~/.kreeya/sessions/<session-id>/events.jsonl`, and returns an `ask` decision so you can audit false positives before switching to `"enforce"`.
+Because `bootstrap.sh` defaults `rootServices.classifierMode` to `"shadow"`, `ExecPolicyService` queries `kreeya-classifier`, writes the verdict and latency to `~/.kreeya/sessions/<session-id>/events.jsonl`, and returns `ask`. `ApprovalBrokerService` opens an interactive approval modal in the TUI (`y` allow once, `s` allow session, `n`/`Esc` deny).
 
 When `classifierMode` is `"enforce"` and the classifier returns `low` risk, `NonoCliSandbox` runs `nono run --allow <scratchRoot> --read <parentGitDir> --block-net -- /usr/bin/env HOME=<scratchRoot> /bin/sh -c <command>` with `GIT_OPTIONAL_LOCKS=0`.
+
+## Applying worktree changes and inspecting sub-agents
+
+All edits stay isolated inside the session worktree until you apply them back to your main repository:
+
+- Run `/diff` to inspect worktree changes, `/undo [n]` to restore a previous turn checkpoint (removing untracked files created after it), or `/apply` to merge tracked diffs (`git apply --3way`) and new untracked files into the main repository without reverting mid-session commits or overwriting conflicting files.
+- Run `/agents` at any time (including while a turn is busy) to list spawned sub-agents. Selecting a sub-agent opens a read-only live progress view with typing disabled; press `Esc` to interrupt a running sub-agent or return to the main session.
 
 ## Approving a repository skill
 
