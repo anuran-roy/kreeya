@@ -1429,137 +1429,183 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
         })
       }
 
-      for (const tc of roundToolCalls) {
-        const targetPreview =
-          tc.name === 'grep_files'
-            ? `${String(tc.input.subPath ?? tc.input.path ?? '.')} · /${String(tc.input.pattern ?? '')}/`
-            : typeof tc.input.path === 'string'
-              ? tc.input.path
-              : typeof tc.input.command === 'string'
-                ? tc.input.command
-                : ''
+      const READ_ONLY_TOOLS = new Set([
+        'read_file',
+        'glob_files',
+        'grep_files',
+        'load_skill',
+        'git_status',
+        'git_diff',
+      ])
 
-        // Doom-loop guard: key on unchanged results rather than raw call count.
-        // Changing output indicates progress; shell/test commands allow at least 8 unchanged repeats.
+      // Partition roundToolCalls into concurrent read-only batches and strictly ordered write/shell calls
+      const executionBatches: Array<{
+        parallel: boolean
+        calls: Array<{ id: string; name: string; input: Record<string, unknown> }>
+      }> = []
+      for (const tc of roundToolCalls) {
+        const isReadOnly = READ_ONLY_TOOLS.has(tc.name)
+        const lastBatch = executionBatches[executionBatches.length - 1]
+        if (isReadOnly && lastBatch?.parallel) {
+          lastBatch.calls.push(tc)
+        } else {
+          executionBatches.push({ parallel: isReadOnly, calls: [tc] })
+        }
+      }
+
+      const executeSingleToolCall = async (tc: {
+        id: string
+        name: string
+        input: Record<string, unknown>
+      }) => {
         const callSignature = `${tc.name}:${JSON.stringify(tc.input)}`
         const prevLoop = toolLoopState.get(callSignature)
         const unchangedCap = tc.name === 'run_shell' ? 8 : 2
 
-        if (tc.name === lastToolName) {
-          consecutiveSameToolCount += 1
-        } else {
-          lastToolName = tc.name
-          consecutiveSameToolCount = 1
+        if (prevLoop && prevLoop.unchangedStreak >= unchangedCap) {
+          return {
+            tc,
+            callSignature,
+            prevLoop,
+            blockedByLoop: true,
+            result: {
+              output: `[loop-guard] Blocked repeated identical call to ${tc.name} (returned unchanged output ${prevLoop.unchangedStreak} times in a row). Use the information already gathered, try a different tool/arguments, or finish your response.`,
+              isError: true,
+            },
+          }
         }
 
-        let result: { output: string; isError: boolean }
-        if (prevLoop && prevLoop.unchangedStreak >= unchangedCap) {
-          result = {
-            output: `[loop-guard] Blocked repeated identical call to ${tc.name} (returned unchanged output ${prevLoop.unchangedStreak} times in a row). Use the information already gathered, try a different tool/arguments, or finish your response.`,
-            isError: true,
+        const result = await executeLlmToolCall(
+          tools,
+          tc.name,
+          tc.input,
+          turnCtx.signal,
+          worktreePath,
+          turnCtx.onToolDiff,
+          {
+            sessionId: turnCtx.sessionId,
+            rootSessionId: turnCtx.rootSessionId,
+            sessionCtx,
+            isRepoTrusted,
+            spawnChild: turnCtx.spawnChild,
+            messageChild: turnCtx.messageChild,
+            applyChildChanges: turnCtx.applyChildChanges,
+            cleanupChild: turnCtx.cleanupChild,
+          },
+        )
+        return { tc, callSignature, prevLoop, blockedByLoop: false, result }
+      }
+
+      for (const batch of executionBatches) {
+        const settled = batch.parallel && batch.calls.length > 1
+          ? await Promise.all(batch.calls.map((tc) => executeSingleToolCall(tc)))
+          : [await executeSingleToolCall(batch.calls[0])]
+
+        for (const item of settled) {
+          const { tc, callSignature, prevLoop, blockedByLoop } = item
+          let result = item.result
+
+          const targetPreview =
+            tc.name === 'grep_files'
+              ? `${String(tc.input.subPath ?? tc.input.path ?? '.')} · /${String(tc.input.pattern ?? '')}/`
+              : typeof tc.input.path === 'string'
+                ? tc.input.path
+                : typeof tc.input.command === 'string'
+                  ? tc.input.command
+                  : ''
+
+          if (tc.name === lastToolName) {
+            consecutiveSameToolCount += 1
+          } else {
+            lastToolName = tc.name
+            consecutiveSameToolCount = 1
           }
-        } else {
-          result = await executeLlmToolCall(
-            tools,
-            tc.name,
-            tc.input,
-            turnCtx.signal,
-            worktreePath,
-            turnCtx.onToolDiff,
-            {
-              sessionId: turnCtx.sessionId,
-              rootSessionId: turnCtx.rootSessionId,
-              sessionCtx,
-              isRepoTrusted,
-              spawnChild: turnCtx.spawnChild,
-              messageChild: turnCtx.messageChild,
-              applyChildChanges: turnCtx.applyChildChanges,
-              cleanupChild: turnCtx.cleanupChild,
-            },
-          )
-          // If a mutating tool ran, reset unchanged streaks for read-only tools since workspace state changed
-          if (
-            tc.name === 'write_file' ||
-            tc.name === 'edit_file' ||
-            tc.name === 'run_shell' ||
-            tc.name === 'apply_subagent_changes'
-          ) {
-            for (const [sig, state] of toolLoopState.entries()) {
-              if (!sig.startsWith('run_shell:')) {
-                state.unchangedStreak = 0
+
+          if (!blockedByLoop) {
+            // If a mutating tool ran, reset unchanged streaks for read-only tools since workspace state changed
+            if (
+              tc.name === 'write_file' ||
+              tc.name === 'edit_file' ||
+              tc.name === 'run_shell' ||
+              tc.name === 'apply_subagent_changes'
+            ) {
+              for (const [sig, state] of toolLoopState.entries()) {
+                if (!sig.startsWith('run_shell:')) {
+                  state.unchangedStreak = 0
+                }
+              }
+            }
+            const sameResult = prevLoop !== undefined && prevLoop.lastOutput === result.output
+            toolLoopState.set(callSignature, {
+              lastOutput: result.output,
+              unchangedStreak: sameResult ? prevLoop.unchangedStreak + 1 : 1,
+              totalCalls: (prevLoop?.totalCalls ?? 0) + 1,
+            })
+            if (
+              (tc.name === 'grep_files' || tc.name === 'glob_files' || tc.name === 'read_file') &&
+              consecutiveSameToolCount >= 8
+            ) {
+              result = {
+                output: `${result.output}\n\n[loop-guard] You have called ${tc.name} ${consecutiveSameToolCount} times in a row. Stop searching and proceed with your edit or final response.`,
+                isError: result.isError,
               }
             }
           }
-          const sameResult = prevLoop !== undefined && prevLoop.lastOutput === result.output
-          toolLoopState.set(callSignature, {
-            lastOutput: result.output,
-            unchangedStreak: sameResult ? prevLoop.unchangedStreak + 1 : 1,
-            totalCalls: (prevLoop?.totalCalls ?? 0) + 1,
-          })
+
+          let enrichedTarget = targetPreview
           if (
-            (tc.name === 'grep_files' || tc.name === 'glob_files' || tc.name === 'read_file') &&
-            consecutiveSameToolCount >= 8
+            !result.isError &&
+            (tc.name === 'spawn_subagent' ||
+              tc.name === 'message_subagent' ||
+              tc.name === 'apply_subagent_changes')
           ) {
-            result = {
-              output: `${result.output}\n\n[loop-guard] You have called ${tc.name} ${consecutiveSameToolCount} times in a row. Stop searching and proceed with your edit or final response.`,
-              isError: result.isError,
+            try {
+              const parsed = JSON.parse(result.output) as {
+                sessionId?: string
+                changedFiles?: string[]
+                untrackedFiles?: string[]
+                appliedFiles?: string[]
+              }
+              if (parsed.sessionId) {
+                const count =
+                  (parsed.changedFiles?.length ?? 0) + (parsed.untrackedFiles?.length ?? 0)
+                enrichedTarget =
+                  count > 0 ? `${parsed.sessionId} · ${count} changed` : parsed.sessionId
+              } else if (parsed.appliedFiles) {
+                enrichedTarget = `${String(tc.input.subagentId ?? '')} · ${parsed.appliedFiles.length} applied`
+              }
+            } catch {
+              // Keep default targetPreview
             }
           }
+
+          const notice = `\n> tool \`${tc.name}\`${enrichedTarget ? ` (${enrichedTarget})` : ''}: ${result.isError ? `error — ${result.output}` : 'ok'}\n\n`
+          fullReply += notice
+          turnCtx.onStreamDelta?.('text', notice)
+          turnCtx.onToolResult?.({
+            tool: tc.name,
+            target: enrichedTarget || undefined,
+            output: result.output,
+            isError: result.isError,
+          })
+
+          messages.push({
+            role: 'tool_result',
+            toolCallId: tc.id,
+            name: tc.name,
+            output: result.output,
+            isError: result.isError,
+          })
+          await sessionCtx.sessionStore?.appendEvent({
+            type: 'tool_result',
+            turn: turnCtx.turn,
+            callId: tc.id,
+            tool: tc.name,
+            ok: !result.isError,
+            output: result.output,
+            ts: new Date().toISOString(),
+          })
         }
-
-        let enrichedTarget = targetPreview
-        if (
-          !result.isError &&
-          (tc.name === 'spawn_subagent' ||
-            tc.name === 'message_subagent' ||
-            tc.name === 'apply_subagent_changes')
-        ) {
-          try {
-            const parsed = JSON.parse(result.output) as {
-              sessionId?: string
-              changedFiles?: string[]
-              untrackedFiles?: string[]
-              appliedFiles?: string[]
-            }
-            if (parsed.sessionId) {
-              const count =
-                (parsed.changedFiles?.length ?? 0) + (parsed.untrackedFiles?.length ?? 0)
-              enrichedTarget =
-                count > 0 ? `${parsed.sessionId} · ${count} changed` : parsed.sessionId
-            } else if (parsed.appliedFiles) {
-              enrichedTarget = `${String(tc.input.subagentId ?? '')} · ${parsed.appliedFiles.length} applied`
-            }
-          } catch {
-            // Keep default targetPreview
-          }
-        }
-
-        const notice = `\n> tool \`${tc.name}\`${enrichedTarget ? ` (${enrichedTarget})` : ''}: ${result.isError ? `error — ${result.output}` : 'ok'}\n\n`
-        fullReply += notice
-        turnCtx.onStreamDelta?.('text', notice)
-        turnCtx.onToolResult?.({
-          tool: tc.name,
-          target: enrichedTarget || undefined,
-          output: result.output,
-          isError: result.isError,
-        })
-
-        messages.push({
-          role: 'tool_result',
-          toolCallId: tc.id,
-          name: tc.name,
-          output: result.output,
-          isError: result.isError,
-        })
-        await sessionCtx.sessionStore?.appendEvent({
-          type: 'tool_result',
-          turn: turnCtx.turn,
-          callId: tc.id,
-          tool: tc.name,
-          ok: !result.isError,
-          output: result.output,
-          ts: new Date().toISOString(),
-        })
       }
     }
 
