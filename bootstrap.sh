@@ -24,11 +24,26 @@ command -v git >/dev/null 2>&1 || fail "git is required"
 command -v bun >/dev/null 2>&1 || fail "bun is required for OpenTUI (@opentui/core). Install from https://bun.sh"
 command -v pnpm >/dev/null 2>&1 || fail "pnpm is required. Install via corepack enable or https://pnpm.io"
 
-if ! command -v nono >/dev/null 2>&1; then
-  log "WARNING: 'nono' CLI not found on PATH. Sandboxed shell() calls require nono-cli >= 0.84.0."
-else
-  log "Found $(nono --version 2>/dev/null || echo 'nono')"
-fi
+MIN_NONO_VERSION="0.74.0"
+
+verify_nono() {
+  if ! command -v nono >/dev/null 2>&1; then
+    fail "'nono' capability-based sandbox (>= ${MIN_NONO_VERSION}) is required on PATH.
+Install the real nono sandbox from https://nono.sh (e.g. 'brew install nono' on macOS/Linuxbrew).
+NOTE: Do NOT install the unrelated npm package 'nono-cli' — it is a different tool."
+  fi
+
+  if ! nono run --help 2>/dev/null | grep -q -- '--block-net'; then
+    fail "The 'nono' binary at $(command -v nono) is NOT the capability-based sandbox from https://nono.sh (it lacks 'nono run --block-net').
+If you installed the unrelated npm package 'nono-cli', uninstall it and install the real nono (>= ${MIN_NONO_VERSION}) from https://nono.sh (e.g. 'brew install nono')."
+  fi
+
+  local ver
+  ver="$(nono --version 2>/dev/null || echo 'unknown')"
+  log "Found verified nono sandbox: $ver"
+}
+
+verify_nono
 
 # 3. Install workspace dependencies
 log "Installing workspace dependencies with pnpm..."
