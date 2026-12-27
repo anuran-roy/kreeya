@@ -14,18 +14,21 @@ And that's how Kreeya came.
 
 ## Table of Contents
 
-- [What Kreeya is](#what-kreeya-is)
-- [What Kreeya solves](#what-kreeya-solves)
-  - [TRUST ISSUES](#trust-issues)
-- [What makes Kreeya different](#what-makes-kreeya-different)
-- [Quirks](#quirks)
-  - [No long and illegible terminal commands](#no-long-and-illegible-terminal-commands)
-  - [Worktree-based edits instead of in-place edits](#worktree-based-edits-instead-of-in-place-edits)
-  - [Limited bash capabilities while doing task](#limited-bash-capabilities-while-doing-task)
-- [Requirements](#requirements)
-- [Quick Start](#quick-start)
-- [Adversarial Escape Suite](#adversarial-escape-suite)
-- [Documentation & Development](#documentation--development)
+- [Kreeya - Claude Code with trust issues.](#kreeya---claude-code-with-trust-issues)
+  - [Table of Contents](#table-of-contents)
+  - [What Kreeya is](#what-kreeya-is)
+  - [What Kreeya solves](#what-kreeya-solves)
+    - [TRUST ISSUES](#trust-issues)
+  - [What makes Kreeya different](#what-makes-kreeya-different)
+  - [Quirks](#quirks)
+    - [No long and illegible terminal commands](#no-long-and-illegible-terminal-commands)
+    - [Worktree-based edits instead of in-place edits](#worktree-based-edits-instead-of-in-place-edits)
+    - [Limited bash capabilities while doing task](#limited-bash-capabilities-while-doing-task)
+  - [Limitations](#limitations)
+  - [Requirements](#requirements)
+  - [Quick Start](#quick-start)
+  - [Adversarial Escape Suite](#adversarial-escape-suite)
+  - [Documentation \& Development](#documentation--development)
 
 ## What Kreeya is
 
@@ -65,10 +68,26 @@ Kreeya edits everything in git worktrees, so that they are tractable. This means
 ### Limited bash capabilities while doing task
 Kreeya works with Nono - an agent sandbox, and as such, has relatively limited capabilities compared to the actual shell in your PC. This is (again) done to prevent irreversible losses.
 
+## Limitations
+
+- **Worktree isolation vs. local dev workflows:** Kreeya requires a git repository and snapshots your current `HEAD` (or uncommitted working state) into a separate detached worktree under `~/.kreeya/scratch/<session-id>/worktree`. It does **not** edit your main checkout in place and does **not** auto-push to remotes. Your IDE, file watchers, and local dev servers running in the main checkout will not see Kreeya's edits until you explicitly run `/apply`. If you edit the same lines in your main repo while a session is active, `/apply` refuses atomically rather than overwriting your work, requiring manual reconciliation.
+
+- **Gitignored files & dependencies in worktrees:** Because worktrees only contain tracked files, local ignored files (such as `.env` or `.npmrc`) are not present unless listed in a `.worktreeinclude` file at the repo root. Root and monorepo workspace `node_modules` are symlinked and mounted read-only into the sandbox; installing new packages inside a session writes only to the session's isolated worktree/cache.
+
+- **Restricted outbound network (`nono`):** By default, `security.allowDomains` permits only package registries (`registry.npmjs.org`, `registry.yarnpkg.com`, `pypi.org`, `crates.io`, etc.). Operations such as `git push`, `gh`, or arbitrary HTTP requests fail inside the sandbox unless you explicitly add those domains to `security.allowDomains` in `~/.kreeya/config.json`.
+
+- **Headless (`--prompt`) approval gating:** In non-interactive `--prompt` runs with no attached TUI, any shell command that triggers an interactive `ask` policy decision fails closed (`[policy:no-approval-channel]`) unless its command prefix is pre-approved in a trusted repo's `.kreeya/allowlist.json` or classified low-risk in `enforce` mode.
+
+- **OS & sandbox parity:** Linux (kernel 5.13+, Landlock + seccomp + cgroup v2) and macOS (Seatbelt) only; **Windows is not supported**. On macOS, `nono` does not support cgroup memory caps (`--memory`), so Kreeya relies on wall-clock timeouts, output byte caps, and `-pid` process-group reaping instead. Bare `nono` is intended for local workstations, not multi-tenant cloud isolation.
+
+- **Built-in classifier & MCP:** The default built-in classifier is a fast heuristic rule set (bring your own local model via `KREEYA_CLASSIFIER_URL` for semantic triage). `rootServices.mcpServers` is reserved in the config schema, but MCP tool execution is not wired yet.
+
 ## Requirements
 
 - **OS:** Linux (kernel 5.13+, Landlock + seccomp + cgroup v2) or macOS 10.15+ (Seatbelt). Windows is not supported.
+
 - **Runtime:** `bun`, `pnpm` >= 10, `git`, and **`nono` >= 0.74.0** — the capability-based OS sandbox from [nono.sh](https://nono.sh) (`brew install nono` on macOS/Linuxbrew; **not** the unrelated `nono-cli` package on npm).
+
 - **Terminal:** UTF-8 TTY, minimum **60×14** cells.
 
 ## Quick Start
