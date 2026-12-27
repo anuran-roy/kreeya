@@ -54,6 +54,20 @@ import {
   SettingsModalViewData,
 } from './tui/settings-modal'
 import { KreeyaTheme, resolveEffectiveTheme } from './tui/theme'
+import {
+  ApprovalInputGuard,
+  KREEYA_TERMINAL_TITLE,
+  matchTabShortcut,
+  restoreTerminalTitle,
+  saveTerminalTitle,
+  TuiTabData,
+  TuiTabDiffEntry,
+  TuiTabSnapshot,
+  TuiTabsController,
+  TuiTabTextEntry,
+  TuiTabThinkingEntry,
+  TuiTabToolResultEntry,
+} from './tui/tui-tabs'
 
 export interface TokenUsageSummary {
   inputTokens: number
@@ -67,8 +81,49 @@ export interface TuiAppState {
   session: SessionState
   activeSkills: ApprovedSkillPin[]
   pendingSkills: PendingSkillSummary[]
-  transcript: Array<{ role: 'system' | 'user' | 'assistant' | 'error'; text: string }>
+  transcript: TuiTabSnapshot[]
 }
+
+interface QuestionSpec {
+  questionId: string
+  question: string
+  options: string[]
+  multiSelect: boolean
+}
+
+/**
+ * Per-tab runtime state. Everything that belongs to one session lives here so a turn that
+ * finishes (or streams) in a background tab can never leak into the tab currently on screen.
+ */
+interface TuiTabRuntime extends TuiTabData {
+  activeSkills: ApprovedSkillPin[]
+  pendingSkills: PendingSkillSummary[]
+  workspaceFiles: string[]
+  usage: TokenUsageSummary
+  busy: boolean
+  queue: string[]
+  approvals: ApprovalModalData[]
+  questions: QuestionSpec[]
+  conn: { detach: () => void } | null
+  /** Bumped whenever the tab's session is replaced (/new, /resume) or the tab is closed. */
+  epoch: number
+  turnStartedAt: number
+  loaderPhase: 'thinking' | 'reasoning' | 'streaming'
+  stream: {
+    kind: 'thinking' | 'text' | null
+    turn: number | null
+    entry: TuiTabTextEntry | TuiTabThinkingEntry | null
+    textStreamed: boolean
+  }
+}
+
+const zeroUsage = (): TokenUsageSummary => ({
+  inputTokens: 0,
+  outputTokens: 0,
+  cachedTokens: 0,
+  reasoningTokens: 0,
+  costUsd: 0,
+})
 
 export function formatCompactTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}m`
@@ -153,7 +208,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   const initialHistory: HistoryEntry[] = await opts.client
     .listHistory({ sessionId: opts.session.sessionId, repoRoot: opts.session.repoRoot })
     .catch(() => [])
-  let workspaceFiles: string[] = (
+  const initialWorkspaceFiles: string[] = (
     await opts.client.listFiles(opts.session.sessionId).catch(() => ({ files: [] }))
   ).files
   const historyNav = new PromptHistoryNavigator(initialHistory)
@@ -167,31 +222,83 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let activeNetBlocked = false
   let activeNonoInstalled: boolean | undefined = undefined
   let activeNonoVersion: string | undefined = undefined
-  let activeUsage: TokenUsageSummary = {
-    inputTokens: 0,
-    outputTokens: 0,
-    cachedTokens: 0,
-    reasoningTokens: 0,
-    costUsd: 0,
-  }
 
   let activeTheme: KreeyaTheme = await resolveEffectiveTheme({
     ui: activeUiPrefs,
     cliThemeOverride: opts.cliThemeOverride,
   })
 
-  const appState: TuiAppState = {
-    session: opts.session,
-    activeSkills: initialSkills.active,
-    pendingSkills: initialSkills.pending,
+  const createTabRuntime = (
+    session: SessionState,
+    init?: Partial<Pick<TuiTabRuntime, 'activeSkills' | 'pendingSkills' | 'workspaceFiles'>>,
+  ): Omit<TuiTabRuntime, 'id'> => ({
+    session,
     transcript: [],
+    draft: '',
+    activeSkills: init?.activeSkills ?? session.approvedSkills,
+    pendingSkills: init?.pendingSkills ?? [],
+    workspaceFiles: init?.workspaceFiles ?? [],
+    usage: zeroUsage(),
+    busy: false,
+    queue: [],
+    approvals: [],
+    questions: [],
+    conn: null,
+    epoch: 0,
+    turnStartedAt: 0,
+    loaderPhase: 'thinking',
+    stream: { kind: null, turn: null, entry: null, textStreamed: false },
+  })
+
+  const tabs = new TuiTabsController<TuiTabRuntime>({
+    id: 'tab-1',
+    ...createTabRuntime(opts.session, {
+      activeSkills: initialSkills.active,
+      pendingSkills: initialSkills.pending,
+      workspaceFiles: initialWorkspaceFiles,
+    }),
+  })
+
+  // `appState` is a live view of the active tab so existing code always targets the
+  // session on screen. Async work that can outlive a tab switch must capture the tab
+  // object itself instead of reading through `appState` after an await.
+  const appState: TuiAppState = {
+    get session() {
+      return tabs.active.session
+    },
+    set session(next: SessionState) {
+      tabs.active.session = next
+    },
+    get activeSkills() {
+      return tabs.active.activeSkills
+    },
+    set activeSkills(next: ApprovedSkillPin[]) {
+      tabs.active.activeSkills = next
+    },
+    get pendingSkills() {
+      return tabs.active.pendingSkills
+    },
+    set pendingSkills(next: PendingSkillSummary[]) {
+      tabs.active.pendingSkills = next
+    },
+    get transcript() {
+      return tabs.active.transcript
+    },
+    set transcript(next: TuiTabSnapshot[]) {
+      tabs.active.transcript = next
+    },
   }
+  const isBusy = () => tabs.active.busy
+  const currentApproval = (): ApprovalModalData | null => tabs.active.approvals[0] ?? null
+  const approvalGuard = new ApprovalInputGuard()
 
   let resolveExit: (() => void) | null = null
   const exitPromise = new Promise<void>((resolve) => {
     resolveExit = resolve
   })
 
+  // Remember the user's terminal title so it can be restored when kreeya exits.
+  saveTerminalTitle()
   const renderer = await createCliRenderer({
     exitOnCtrlC: false,
     selectionBg: activeTheme.colors.accent,
@@ -202,13 +309,21 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     },
   })
 
+  // Route the title through the renderer so it is serialized with frame output.
+  const applyTerminalTitle = () => {
+    try {
+      renderer.setTerminalTitle(KREEYA_TERMINAL_TITLE)
+    } catch {
+      // Ignore terminals/renderers that cannot set a title.
+    }
+  }
+  applyTerminalTitle()
+
   let activeSyntaxStyle: SyntaxStyle = createMarkdownSyntaxStyle(renderer.nativeScene, activeTheme)
 
   let termWidth = process.stdout.columns ?? renderer.terminalWidth ?? 100
   let termHeight = process.stdout.rows ?? renderer.terminalHeight ?? 30
-  let busy = false
   let copiedToast = ''
-  let pendingApproval: ApprovalModalData | null = null
   let configuredProviders: string[] = (await opts.client.authStatus().catch(() => ({ configuredProviders: [] })))
     .configuredProviders
 
@@ -241,6 +356,23 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     fg: activeTheme.colors.accent,
   })
   topBar.add(headerText)
+
+  // 1-line session tab strip (only visible when more than one tab is open)
+  const tabBar = new BoxRenderable(renderer, {
+    id: 'kreeya-tab-bar',
+    height: 1,
+    width: '100%',
+    backgroundColor: activeTheme.colors.bg,
+    paddingLeft: 1,
+    paddingRight: 1,
+    visible: false,
+  })
+  const tabBarText = new TextRenderable(renderer, {
+    id: 'kreeya-tab-bar-text',
+    content: '',
+    fg: activeTheme.colors.textMuted,
+  })
+  tabBar.add(tabBarText)
 
   // Full-width scrollable transcript with native sticky-bottom auto-follow
   const transcriptBox = new ScrollBoxRenderable(renderer, {
@@ -325,7 +457,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     content: formatFooterBar({
       model: activeModel,
       showTokenCounter: activeUiPrefs.showTokenCounter,
-      usage: activeUsage,
+      usage: tabs.active.usage,
     }),
     fg: activeTheme.colors.textMuted,
   })
@@ -679,6 +811,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   transcriptBox.add(welcomeEntry)
 
   rootContainer.add(topBar)
+  rootContainer.add(tabBar)
   rootContainer.add(transcriptBox)
   rootContainer.add(subagentInspectBox)
   rootContainer.add(loaderBar)
@@ -736,9 +869,25 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       classifierMode: activeClassifierMode,
       activeSkillsCount: appState.activeSkills.length,
       pendingSkillsCount: appState.pendingSkills.length,
-      busy,
+      busy: isBusy(),
       width: termWidth,
     })
+    tabBar.visible = tabs.count > 1
+    if (tabBar.visible) {
+      const indicesWhere = (pred: (tab: TuiTabRuntime) => boolean) =>
+        tabs
+          .list()
+          .map((tab, idx) => (pred(tab) ? idx : -1))
+          .filter((idx) => idx >= 0)
+      tabBarText.content = tabs.renderBar({
+        width: termWidth,
+        activeIndex: tabs.activeIdx,
+        busyIndices: indicesWhere((tab) => tab.busy),
+        attentionIndices: indicesWhere(
+          (tab) => tab.approvals.length > 0 || tab.questions.length > 0,
+        ),
+      })
+    }
     if (copiedToast) {
       footerText.content = copiedToast
     } else if (subagentInspectCtrl && subagentInspectBox.visible) {
@@ -747,8 +896,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       footerText.content = formatResponsiveFooterBar({
         model: activeModel,
         showTokenCounter: activeUiPrefs.showTokenCounter,
-        usage: activeUsage,
-        busy,
+        usage: tabs.active.usage,
+        busy: isBusy(),
         width: termWidth,
       })
     }
@@ -784,10 +933,13 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       apiKeyHeaderText.content = apiKeyCtrl.renderHeader(innerWidth)
       apiKeyFooterText.content = apiKeyCtrl.renderFooter(innerWidth)
     }
-    if (pendingApproval) {
+    const approval = currentApproval()
+    // Start the stray-keystroke grace period whenever a different approval becomes visible.
+    approvalGuard.markShown(approval?.approvalId ?? null)
+    if (approval) {
       approvalModalBox.visible = true
       const innerWidth = Math.max(36, Math.floor(termWidth * 0.76) - 6)
-      approvalModalText.content = renderApprovalModalContent(pendingApproval, innerWidth)
+      approvalModalText.content = renderApprovalModalContent(approval, innerWidth)
     } else {
       approvalModalBox.visible = false
     }
@@ -819,7 +971,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   const refreshSuggestions = () => {
     autoSuggest.update(promptInput.value, {
       pendingSkills: appState.pendingSkills,
-      workspaceFiles,
+      workspaceFiles: tabs.active.workspaceFiles,
       history: initialHistory,
     })
     renderSuggestPopup()
@@ -837,6 +989,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     rootContainer.backgroundColor = theme.colors.bg
     topBar.backgroundColor = theme.colors.surface
     headerText.fg = theme.colors.accent
+    tabBar.backgroundColor = theme.colors.bg
+    tabBarText.fg = theme.colors.textMuted
     loaderText.fg = theme.colors.accent
     suggestBox.borderColor = theme.colors.border
     suggestBox.backgroundColor = theme.colors.surface
@@ -953,12 +1107,15 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     renderer.requestRender()
   }
 
-  const openQuestionModal = (spec: {
-    questionId: string
-    question: string
-    options: string[]
-    multiSelect: boolean
-  }) => {
+  const hideQuestionModal = () => {
+    questionCtrl = null
+    questionOtherInput.value = ''
+    questionOtherInput.blur()
+    questionOtherBox.visible = false
+    questionModalBox.visible = false
+  }
+
+  const openQuestionModal = (spec: QuestionSpec) => {
     questionCtrl = new QuestionModalController(spec)
     questionOtherInput.value = ''
     questionOtherBox.visible = false
@@ -969,12 +1126,21 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     renderer.requestRender()
   }
 
+  /** Shows the active tab's oldest unanswered question, if any (approvals take priority). */
+  const showNextQuestionForActiveTab = () => {
+    const next = tabs.active.questions[0]
+    if (next && !currentApproval()) {
+      if (questionCtrl?.questionId !== next.questionId) openQuestionModal(next)
+    } else if (questionModalBox.visible) {
+      hideQuestionModal()
+      focusPromptDeferred()
+    }
+  }
+
   const finishQuestionModal = async (submission: QuestionSubmission) => {
-    questionCtrl = null
-    questionOtherInput.value = ''
-    questionOtherInput.blur()
-    questionOtherBox.visible = false
-    questionModalBox.visible = false
+    const tab = tabs.active
+    tab.questions = tab.questions.filter((q) => q.questionId !== submission.questionId)
+    hideQuestionModal()
     focusPromptDeferred()
     await opts.client.respondQuestion(submission).catch(() => {})
     const summary = submission.cancelled
@@ -982,7 +1148,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       : submission.customText
         ? `Answered: ${submission.customText}`
         : `Selected: ${submission.selectedOptions.join(', ')}`
-    appendTranscript('system', summary)
+    appendToTab(tab, { role: 'system', text: summary })
+    if (tab === tabs.active) showNextQuestionForActiveTab()
     refreshChrome()
     renderer.requestRender()
   }
@@ -1112,6 +1279,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     renderer.clearSelection()
     await renderer.suspend()
     await renderer.resume()
+    applyTerminalTitle()
     termWidth = process.stdout.columns ?? renderer.terminalWidth ?? 100
     termHeight = process.stdout.rows ?? renderer.terminalHeight ?? 30
     renderer.resize(termWidth, termHeight)
@@ -1133,6 +1301,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   }
   process.stdout.on('resize', onStdoutResize)
 
+  let shuttingDown = false
   let entrySeq = 0
   const transcriptNodes: Renderable[] = []
   const thinkingNodes: TextRenderable[] = []
@@ -1154,26 +1323,141 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     lineCount: number
     isError: boolean
   }> = []
-  const queuedMessages: string[] = []
-  const appendTranscript = (
-    role: 'system' | 'user' | 'assistant' | 'error',
-    text: string,
-    optsRender?: { streaming?: boolean },
-  ): Renderable => {
+
+  // Live renderables for the in-progress stream of the tab on screen. A background tab keeps
+  // streaming into its own transcript entries; these nodes are rebuilt when it is shown again.
+  let streamingNode: MarkdownRenderable | null = null
+  let thinkingNode: TextRenderable | null = null
+
+  const formatThinking = (text: string) => `┄ thinking ┄\n${text}\n`
+  const diffHint = (truncated: boolean, expanded: boolean) =>
+    truncated ? (expanded ? ' · Ctrl+O collapse diff' : ' · Ctrl+O expand full diff') : ''
+
+  /** Renders one transcript entry into the on-screen transcript (does not persist it). */
+  const renderEntry = (entry: TuiTabSnapshot, optsRender?: { streaming?: boolean }): Renderable => {
     if (welcomeEntry.visible) {
       welcomeEntry.visible = false
     }
-    appState.transcript.push({ role, text })
 
-    if (role === 'assistant') {
+    if (entry.role === 'thinking') {
+      const node = new TextRenderable(renderer, {
+        id: `transcript-thinking-${++entrySeq}`,
+        width: '100%',
+        flexShrink: 0,
+        content: formatThinking(entry.text),
+        fg: activeTheme.colors.thinkingText,
+        visible: activeUiPrefs.showThinking,
+      })
+      transcriptNodes.push(node)
+      thinkingNodes.push(node)
+      transcriptBox.add(node)
+      renderer.requestRender()
+      return node
+    }
+
+    if (entry.role === 'diff') {
+      const { preview, truncated } = buildCompactDiffPreview(entry.diff, 10)
+      const expanded = activeUiPrefs.showThinking || !truncated
+      const header = new TextRenderable(renderer, {
+        id: `transcript-diff-header-${++entrySeq}`,
+        width: '100%',
+        flexShrink: 0,
+        content: `✎ ${entry.tool} ${entry.filePath} (+${entry.addedLines} -${entry.removedLines})${diffHint(truncated, expanded)}`,
+        fg: activeTheme.colors.accent,
+      })
+      const fullNode = createDiffRenderable(
+        renderer,
+        `transcript-diff-full-${++entrySeq}`,
+        entry.diff,
+        activeTheme,
+        activeSyntaxStyle,
+      )
+      fullNode.visible = expanded
+
+      let previewNode: Renderable | null = null
+      if (truncated) {
+        previewNode = new TextRenderable(renderer, {
+          id: `transcript-diff-preview-${++entrySeq}`,
+          width: '100%',
+          flexShrink: 0,
+          content: buildColoredDiffStyledText(preview, activeTheme),
+          visible: !expanded,
+        })
+      }
+
+      transcriptNodes.push(header)
+      transcriptBox.add(header)
+      if (previewNode) {
+        transcriptNodes.push(previewNode)
+        transcriptBox.add(previewNode)
+      }
+      transcriptNodes.push(fullNode)
+      transcriptBox.add(fullNode)
+      diffEntries.push({
+        header,
+        tool: entry.tool,
+        filePath: entry.filePath,
+        addedLines: entry.addedLines,
+        removedLines: entry.removedLines,
+        previewNode,
+        fullNode,
+        truncated,
+      })
+      renderer.requestRender()
+      return header
+    }
+
+    if (entry.role === 'tool_result') {
+      const lineCount = entry.output ? entry.output.split('\n').length : 0
+      const expanded = activeUiPrefs.showThinking || entry.isError
+      const targetStr = entry.target ? ` (${entry.target})` : ''
+      const summary = entry.isError ? 'error' : `${lineCount} line${lineCount === 1 ? '' : 's'}`
+      const hint = expanded ? ' · Ctrl+O hide result' : ' · Ctrl+O show result'
+
+      const header = new TextRenderable(renderer, {
+        id: `transcript-toolres-header-${++entrySeq}`,
+        width: '100%',
+        flexShrink: 0,
+        content: `▸ result \`${entry.tool}\`${targetStr}: ${summary}${hint}`,
+        fg: entry.isError ? activeTheme.colors.danger : activeTheme.colors.textMuted,
+      })
+      const displayOutput =
+        entry.output.length > 4000
+          ? `${entry.output.slice(0, 4000)}\n… [${entry.output.length - 4000} more chars]`
+          : entry.output
+      const bodyNode = new TextRenderable(renderer, {
+        id: `transcript-toolres-body-${++entrySeq}`,
+        width: '100%',
+        flexShrink: 0,
+        content: `${displayOutput}\n`,
+        fg: entry.isError ? activeTheme.colors.danger : activeTheme.colors.thinkingText,
+        visible: expanded,
+      })
+
+      transcriptNodes.push(header, bodyNode)
+      transcriptBox.add(header)
+      transcriptBox.add(bodyNode)
+      toolResultEntries.push({
+        header,
+        bodyNode,
+        tool: entry.tool,
+        target: entry.target,
+        lineCount,
+        isError: entry.isError,
+      })
+      renderer.requestRender()
+      return header
+    }
+
+    if (entry.role === 'assistant') {
       const id = `transcript-entry-${++entrySeq}`
       const node: Renderable =
-        !optsRender?.streaming && isUnifiedDiff(text)
-          ? createDiffRenderable(renderer, id, text, activeTheme, activeSyntaxStyle)
+        !optsRender?.streaming && isUnifiedDiff(entry.text)
+          ? createDiffRenderable(renderer, id, entry.text, activeTheme, activeSyntaxStyle)
           : createStreamingMarkdownRenderable({
               renderer,
               id,
-              content: text,
+              content: entry.text,
               streaming: Boolean(optsRender?.streaming),
               theme: activeTheme,
               syntaxStyle: activeSyntaxStyle,
@@ -1198,8 +1482,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       id: `transcript-entry-${++entrySeq}`,
       width: '100%',
       flexShrink: 0,
-      content: `${prefixMap[role]}${text}\n`,
-      fg: colorMap[role],
+      content: `${prefixMap[entry.role]}${entry.text}\n`,
+      fg: colorMap[entry.role],
     })
     transcriptNodes.push(item)
     transcriptBox.add(item)
@@ -1207,34 +1491,101 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     return item
   }
 
-  const clearTranscript = () => {
-    for (const node of transcriptNodes.splice(0)) {
-      transcriptBox.remove(node)
+  /**
+   * Persists `entry` to `tab` and renders it only if that tab is the one on screen.
+   * Returns the renderable when drawn, otherwise `null`.
+   */
+  const appendToTab = (
+    tab: TuiTabRuntime,
+    entry: TuiTabSnapshot,
+    optsRender?: { streaming?: boolean },
+  ): Renderable | null => {
+    if (!tabs.has(tab)) return null
+    tab.transcript.push(entry)
+    return tab === tabs.active ? renderEntry(entry, optsRender) : null
+  }
+
+  /** Appends to the tab on screen. Only use for output caused by the current interaction. */
+  const appendTranscript = (
+    role: 'system' | 'user' | 'assistant' | 'error',
+    text: string,
+    optsRender?: { streaming?: boolean },
+  ): Renderable => {
+    const entry: TuiTabTextEntry = { role, text }
+    tabs.active.transcript.push(entry)
+    return renderEntry(entry, optsRender)
+  }
+
+  /** Closes any open stream block for `tab`, flushing the final markdown if it is on screen. */
+  const finalizeStream = (tab: TuiTabRuntime) => {
+    if (tab === tabs.active) {
+      if (streamingNode) {
+        streamingNode.streaming = false
+        if (tab.stream.entry?.role === 'assistant') streamingNode.content = tab.stream.entry.text
+        renderer.requestRender()
+      }
+      streamingNode = null
+      thinkingNode = null
     }
-    thinkingNodes.length = 0
-    diffEntries.length = 0
-    toolResultEntries.length = 0
-    queuedMessages.length = 0
-    appState.transcript.length = 0
-    streamingTurn = null
-    streamingBuffer = ''
-    streamingNode = null
-    thinkingTurn = null
-    thinkingBuffer = ''
-    thinkingNode = null
-    lastStreamKind = null
-    hasStreamedTextThisTurn = false
+    tab.stream.kind = null
+    tab.stream.turn = null
+    tab.stream.entry = null
+  }
+
+  const renderWelcome = () => {
     welcomeEntry.content = renderWelcomeEmptyState({
       sessionId: appState.session.sessionId,
       model: activeModel,
       worktreePath: appState.session.worktreePath,
       pendingSkillsCount: appState.pendingSkills.length,
     })
+  }
+
+  /** Removes every rendered node. Tab transcripts and queues are left untouched. */
+  const clearRenderedTranscript = () => {
+    for (const node of transcriptNodes.splice(0)) {
+      transcriptBox.remove(node)
+    }
+    thinkingNodes.length = 0
+    diffEntries.length = 0
+    toolResultEntries.length = 0
+    streamingNode = null
+    thinkingNode = null
+    renderWelcome()
     welcomeEntry.visible = true
     renderer.requestRender()
   }
 
-  const applyUiStateSync = (ev: Extract<DaemonPushEvent, { event: 'ui_state_sync' }>) => {
+  /** Rebuilds the on-screen transcript from the active tab's saved entries. */
+  const renderActiveTabTranscript = () => {
+    clearRenderedTranscript()
+    const tab = tabs.active
+    // Iterate over a snapshot: rendering must never append to the list being replayed.
+    for (const entry of [...tab.transcript]) {
+      const live = entry === tab.stream.entry
+      const node = renderEntry(entry, { streaming: live && entry.role === 'assistant' })
+      if (live) {
+        if (entry.role === 'assistant') streamingNode = node as MarkdownRenderable
+        else if (entry.role === 'thinking') thinkingNode = node as TextRenderable
+      }
+    }
+    welcomeEntry.visible = tab.transcript.length === 0
+    renderer.requestRender()
+  }
+
+  const applyUiStateSync = (
+    tab: TuiTabRuntime,
+    ev: Extract<DaemonPushEvent, { event: 'ui_state_sync' }>,
+  ) => {
+    if (ev.usage) {
+      tab.usage = ev.usage
+    }
+    // Preferences/security are daemon-global; only the tab on screen drives the chrome so a
+    // background session's sync can't flip theme/model mid-interaction.
+    if (tab !== tabs.active) {
+      refreshChrome()
+      return
+    }
     const prefs = ev.preferences as Record<string, unknown>
     if (typeof prefs.model === 'string') activeModel = prefs.model
     if (
@@ -1268,15 +1619,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     ) {
       activeClassifierMode = ev.securitySummary.classifierMode
     }
-    if (ev.usage) {
-      activeUsage = ev.usage
-    }
     refreshChrome()
-  }
-
-  const initialBanner = appState.transcript.splice(0)
-  for (const initial of initialBanner) {
-    appendTranscript(initial.role, initial.text)
   }
 
   if (opts.initialTranscript && opts.initialTranscript.length > 0) {
@@ -1299,27 +1642,24 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   const reducedMotion = process.env.REDUCED_MOTION === '1' || process.env.NO_COLOR === '1'
   let loaderTimer: NodeJS.Timeout | null = null
   let loaderFrame = 0
-  let loaderStartedAt = 0
-  let loaderPhase: 'thinking' | 'reasoning' | 'streaming' = 'thinking'
 
   const renderLoaderFrame = () => {
-    const elapsedSec = ((Date.now() - loaderStartedAt) / 1000).toFixed(1)
+    const tab = tabs.active
+    const elapsedSec = ((Date.now() - tab.turnStartedAt) / 1000).toFixed(1)
     const icon = reducedMotion ? '⋯' : SPINNER_FRAMES[loaderFrame % SPINNER_FRAMES.length]
     const label =
-      loaderPhase === 'streaming'
+      tab.loaderPhase === 'streaming'
         ? 'Kreeya is streaming'
-        : loaderPhase === 'reasoning'
+        : tab.loaderPhase === 'reasoning'
           ? 'Kreeya is reasoning'
           : 'Kreeya is thinking'
-    const queueNote = queuedMessages.length > 0 ? `  ·  ${queuedMessages.length} queued` : ''
+    const queueNote = tab.queue.length > 0 ? `  ·  ${tab.queue.length} queued` : ''
     loaderText.content = `${icon} ${label}… (${elapsedSec}s)${queueNote}  ·  Esc interrupt · Ctrl+O thinking:${activeUiPrefs.showThinking ? 'on' : 'off'}`
     renderer.requestRender()
   }
 
   const startLoader = () => {
-    loaderStartedAt = Date.now()
     loaderFrame = 0
-    loaderPhase = 'thinking'
     loaderBar.visible = !subagentInspectBox.visible
     renderLoaderFrame()
     if (loaderTimer) clearInterval(loaderTimer)
@@ -1339,189 +1679,100 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     renderer.requestRender()
   }
 
-  let streamingTurn: number | null = null
-  let streamingBuffer = ''
-  let streamingNode: MarkdownRenderable | null = null
-  let thinkingTurn: number | null = null
-  let thinkingBuffer = ''
-  let thinkingNode: TextRenderable | null = null
-  let lastStreamKind: 'thinking' | 'text' | null = null
-  let hasStreamedTextThisTurn = false
+  /** The loader reflects whether the tab on screen is busy. */
+  const syncLoaderToActiveTab = () => {
+    if (tabs.active.busy) {
+      if (!loaderTimer) startLoader()
+      else renderLoaderFrame()
+    } else if (loaderTimer || loaderBar.visible) {
+      stopLoader()
+    }
+  }
 
-  let attached: { detach: () => void } | null = null
+  /** Shows the modal the active tab needs: approvals first, then questions. */
+  const syncModalsToActiveTab = () => {
+    if (currentApproval()) {
+      if (questionModalBox.visible) hideQuestionModal()
+      suggestBox.visible = false
+      promptInput.blur()
+    } else {
+      showNextQuestionForActiveTab()
+      if (!questionModalBox.visible) focusPromptDeferred()
+    }
+    refreshChrome()
+  }
 
-  const handleDaemonPush = (ev: DaemonPushEvent) => {
+  const handleDaemonPush = (tab: TuiTabRuntime, ev: DaemonPushEvent) => {
+    if (!tabs.has(tab)) return
+    const onScreen = tab === tabs.active
+    const stream = tab.stream
+
     if (ev.event === 'ui_state_sync') {
-      applyUiStateSync(ev)
+      applyUiStateSync(tab, ev)
     } else if (ev.event === 'stream_delta' && ev.kind === 'thinking') {
-      loaderPhase = 'reasoning'
-      if (lastStreamKind !== 'thinking' || thinkingTurn !== ev.turn || !thinkingNode) {
+      tab.loaderPhase = 'reasoning'
+      if (stream.kind !== 'thinking' || stream.turn !== ev.turn || !stream.entry) {
         // Finalize any open text block before starting a new interleaved thinking block
-        if (streamingNode) {
-          streamingNode.streaming = false
-          streamingNode.content = streamingBuffer
-          streamingNode = null
-          streamingBuffer = ''
+        finalizeStream(tab)
+        const entry: TuiTabThinkingEntry = { role: 'thinking', text: ev.text }
+        stream.kind = 'thinking'
+        stream.turn = ev.turn
+        stream.entry = entry
+        const node = appendToTab(tab, entry)
+        if (onScreen) thinkingNode = node as TextRenderable
+      } else {
+        stream.entry.text += ev.text
+        if (onScreen && thinkingNode) {
+          thinkingNode.content = formatThinking(stream.entry.text)
+          thinkingNode.visible = activeUiPrefs.showThinking
+          renderer.requestRender()
         }
-        thinkingTurn = ev.turn
-        thinkingBuffer = ev.text
-        lastStreamKind = 'thinking'
-        if (welcomeEntry.visible) welcomeEntry.visible = false
-        thinkingNode = new TextRenderable(renderer, {
-          id: `transcript-thinking-${++entrySeq}`,
-          width: '100%',
-          flexShrink: 0,
-          content: `┄ thinking ┄\n${thinkingBuffer}\n`,
-          fg: activeTheme.colors.thinkingText,
-          visible: activeUiPrefs.showThinking,
-        })
-        transcriptNodes.push(thinkingNode)
-        thinkingNodes.push(thinkingNode)
-        transcriptBox.add(thinkingNode)
-      } else {
-        thinkingBuffer += ev.text
-        thinkingNode.content = `┄ thinking ┄\n${thinkingBuffer}\n`
-        thinkingNode.visible = activeUiPrefs.showThinking
       }
-      renderer.requestRender()
     } else if (ev.event === 'stream_delta' && ev.kind === 'text') {
-      loaderPhase = 'streaming'
-      hasStreamedTextThisTurn = true
-      if (lastStreamKind !== 'text' || streamingTurn !== ev.turn || !streamingNode) {
+      tab.loaderPhase = 'streaming'
+      stream.textStreamed = true
+      if (stream.kind !== 'text' || stream.turn !== ev.turn || !stream.entry) {
         // Close the current thinking block so subsequent thinking starts a new interleaved block below
-        thinkingNode = null
-        thinkingBuffer = ''
-        streamingTurn = ev.turn
-        streamingBuffer = ev.text
-        lastStreamKind = 'text'
-        streamingNode = appendTranscript('assistant', streamingBuffer, {
-          streaming: true,
-        }) as MarkdownRenderable
+        finalizeStream(tab)
+        const entry: TuiTabTextEntry = { role: 'assistant', text: ev.text }
+        stream.kind = 'text'
+        stream.turn = ev.turn
+        stream.entry = entry
+        const node = appendToTab(tab, entry, { streaming: true })
+        if (onScreen) streamingNode = node as MarkdownRenderable
       } else {
-        streamingBuffer += ev.text
-        streamingNode.content = streamingBuffer
-        renderer.requestRender()
+        stream.entry.text += ev.text
+        if (onScreen && streamingNode) {
+          streamingNode.content = stream.entry.text
+          renderer.requestRender()
+        }
       }
     } else if (ev.event === 'tool_diff') {
       // Finalize any open streaming/thinking block so the diff interleaves chronologically
-      if (streamingNode) {
-        streamingNode.streaming = false
-        streamingNode.content = streamingBuffer
-        streamingNode = null
-        streamingBuffer = ''
-      }
-      thinkingNode = null
-      thinkingBuffer = ''
-      lastStreamKind = null
-      if (welcomeEntry.visible) welcomeEntry.visible = false
-
-      const { preview, truncated } = buildCompactDiffPreview(ev.diff, 10)
-      const expanded = activeUiPrefs.showThinking || !truncated
-      const hint = truncated
-        ? expanded
-          ? ' · Ctrl+O collapse diff'
-          : ' · Ctrl+O expand full diff'
-        : ''
-      const header = new TextRenderable(renderer, {
-        id: `transcript-diff-header-${++entrySeq}`,
-        width: '100%',
-        flexShrink: 0,
-        content: `✎ ${ev.tool} ${ev.filePath} (+${ev.addedLines} -${ev.removedLines})${hint}`,
-        fg: activeTheme.colors.accent,
-      })
-      const fullNode = createDiffRenderable(
-        renderer,
-        `transcript-diff-full-${++entrySeq}`,
-        ev.diff,
-        activeTheme,
-        activeSyntaxStyle,
-      )
-      fullNode.visible = expanded
-
-      let previewNode: Renderable | null = null
-      if (truncated) {
-        previewNode = new TextRenderable(renderer, {
-          id: `transcript-diff-preview-${++entrySeq}`,
-          width: '100%',
-          flexShrink: 0,
-          content: buildColoredDiffStyledText(preview, activeTheme),
-          visible: !expanded,
-        })
-      }
-
-      transcriptNodes.push(header)
-      transcriptBox.add(header)
-      if (previewNode) {
-        transcriptNodes.push(previewNode)
-        transcriptBox.add(previewNode)
-      }
-      transcriptNodes.push(fullNode)
-      transcriptBox.add(fullNode)
-      diffEntries.push({
-        header,
+      finalizeStream(tab)
+      const entry: TuiTabDiffEntry = {
+        role: 'diff',
         tool: ev.tool,
         filePath: ev.filePath,
         addedLines: ev.addedLines,
         removedLines: ev.removedLines,
-        previewNode,
-        fullNode,
-        truncated,
-      })
-      renderer.requestRender()
+        diff: ev.diff,
+      }
+      appendToTab(tab, entry)
     } else if (ev.event === 'tool_result') {
       // Skip non-error edit_file/write_file because tool_diff already renders the colored diff
       if (!ev.isError && (ev.tool === 'edit_file' || ev.tool === 'write_file')) {
         return
       }
-      if (streamingNode) {
-        streamingNode.streaming = false
-        streamingNode.content = streamingBuffer
-        streamingNode = null
-        streamingBuffer = ''
-      }
-      thinkingNode = null
-      thinkingBuffer = ''
-      lastStreamKind = null
-      if (welcomeEntry.visible) welcomeEntry.visible = false
-
-      const lineCount = ev.output ? ev.output.split('\n').length : 0
-      const expanded = activeUiPrefs.showThinking || ev.isError
-      const targetStr = ev.target ? ` (${ev.target})` : ''
-      const summary = ev.isError ? 'error' : `${lineCount} line${lineCount === 1 ? '' : 's'}`
-      const hint = expanded ? ' · Ctrl+O hide result' : ' · Ctrl+O show result'
-
-      const header = new TextRenderable(renderer, {
-        id: `transcript-toolres-header-${++entrySeq}`,
-        width: '100%',
-        flexShrink: 0,
-        content: `▸ result \`${ev.tool}\`${targetStr}: ${summary}${hint}`,
-        fg: ev.isError ? activeTheme.colors.danger : activeTheme.colors.textMuted,
-      })
-      const displayOutput =
-        ev.output.length > 4000
-          ? `${ev.output.slice(0, 4000)}\n… [${ev.output.length - 4000} more chars]`
-          : ev.output
-      const bodyNode = new TextRenderable(renderer, {
-        id: `transcript-toolres-body-${++entrySeq}`,
-        width: '100%',
-        flexShrink: 0,
-        content: `${displayOutput}\n`,
-        fg: ev.isError ? activeTheme.colors.danger : activeTheme.colors.thinkingText,
-        visible: expanded,
-      })
-
-      transcriptNodes.push(header, bodyNode)
-      transcriptBox.add(header)
-      transcriptBox.add(bodyNode)
-      toolResultEntries.push({
-        header,
-        bodyNode,
+      finalizeStream(tab)
+      const entry: TuiTabToolResultEntry = {
+        role: 'tool_result',
         tool: ev.tool,
         target: ev.target,
-        lineCount,
+        output: ev.output,
         isError: ev.isError,
-      })
-      renderer.requestRender()
+      }
+      appendToTab(tab, entry)
     } else if (ev.event === 'ui_config_updated') {
       activeUiPrefs = UiPreferencesSchema.parse(ev.ui)
       void resolveEffectiveTheme({
@@ -1532,23 +1783,31 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         refreshChrome()
       })
     } else if (ev.event === 'approval_request') {
-      pendingApproval = {
-        approvalId: ev.approvalId,
-        tool: ev.tool,
-        command: ev.command,
-        reason: ev.reason,
+      if (!tab.approvals.some((a) => a.approvalId === ev.approvalId)) {
+        tab.approvals.push({
+          approvalId: ev.approvalId,
+          tool: ev.tool,
+          command: ev.command,
+          reason: ev.reason,
+        })
       }
-      promptInput.blur()
-      refreshChrome()
+      if (onScreen) syncModalsToActiveTab()
+      else refreshChrome()
       renderer.requestRender()
     } else if (ev.event === 'question_request') {
-      openQuestionModal({
-        questionId: ev.questionId,
-        question: ev.question,
-        options: ev.options,
-        multiSelect: ev.multiSelect,
-      })
+      if (!tab.questions.some((q) => q.questionId === ev.questionId)) {
+        tab.questions.push({
+          questionId: ev.questionId,
+          question: ev.question,
+          options: ev.options,
+          multiSelect: ev.multiSelect,
+        })
+      }
+      if (onScreen) syncModalsToActiveTab()
+      else refreshChrome()
     } else if (ev.event === 'subagent_update') {
+      // The agents list and inspect view always belong to the tab on screen.
+      if (!onScreen) return
       if (agentsCtrl && agentsModalBox.visible) {
         agentsCtrl.upsertSubagent(ev.subagent)
         refreshChrome()
@@ -1563,6 +1822,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         refreshChrome()
       }
     } else if (ev.event === 'subagent_delta') {
+      if (!onScreen) return
       if (subagentInspectCtrl && subagentInspectCtrl.summary.sessionId === ev.subagentId) {
         subagentInspectCtrl.appendDelta(ev.kind, ev.text)
         if (ev.kind === 'thinking') {
@@ -1578,74 +1838,120 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         refreshChrome()
       }
     } else if (ev.event === 'control_alert') {
-      appendTranscript('error', `[${ev.level}] ${ev.reason}`)
+      appendToTab(tab, { role: 'error', text: `[${ev.level}] ${ev.reason}` })
     }
   }
 
-  const attachToSession = async (sessionId: string) => {
-    attached?.detach()
-    attached = null
-    const conn = await opts.client.attach(sessionId, handleDaemonPush).catch(() => null)
-    attached = conn
-    if (conn?.initialSync.event === 'ui_state_sync') {
-      applyUiStateSync(conn.initialSync)
-      if (conn.initialSync.pendingApprovals.length > 0) {
-        const first = conn.initialSync.pendingApprovals[0]
-        pendingApproval = {
-          approvalId: first.approvalId,
-          tool: first.tool,
-          command: first.command,
-          reason: first.reason,
+  /**
+   * Keeps one live attachment per tab so background sessions keep receiving stream deltas,
+   * approvals and questions. Stale attaches (tab closed or session replaced meanwhile) are
+   * dropped instead of overwriting the newer connection.
+   */
+  const attachTab = async (tab: TuiTabRuntime) => {
+    tab.conn?.detach()
+    tab.conn = null
+    const epoch = tab.epoch
+    const sessionId = tab.session.sessionId
+    const conn = await opts.client
+      .attach(sessionId, (ev) => {
+        if (tab.epoch === epoch) handleDaemonPush(tab, ev)
+      })
+      .catch(() => null)
+    if (!conn) return
+    if (!tabs.has(tab) || tab.epoch !== epoch || shuttingDown) {
+      conn.detach()
+      return
+    }
+    tab.conn = conn
+    if (conn.initialSync.event === 'ui_state_sync') {
+      applyUiStateSync(tab, conn.initialSync)
+      for (const a of conn.initialSync.pendingApprovals) {
+        if (!tab.approvals.some((p) => p.approvalId === a.approvalId)) {
+          tab.approvals.push({
+            approvalId: a.approvalId,
+            tool: a.tool,
+            command: a.command,
+            reason: a.reason,
+          })
         }
-        promptInput.blur()
-        refreshChrome()
-      } else if (conn.initialSync.pendingQuestions.length > 0) {
-        openQuestionModal(conn.initialSync.pendingQuestions[0])
       }
+      for (const q of conn.initialSync.pendingQuestions) {
+        if (!tab.questions.some((p) => p.questionId === q.questionId)) tab.questions.push(q)
+      }
+      if (tab === tabs.active) syncModalsToActiveTab()
+      else refreshChrome()
     }
   }
 
+  /**
+   * Loads skills and workspace files for `tab`'s session (results land on that tab only).
+   *
+   * `scanSkills` must only be true at a human turn boundary (a session the user just opened
+   * or resumed). Skill discovery is never run on tab switches: a background tab may be
+   * mid-turn, and scanning then would surface a SKILL.md written by the agent during that
+   * turn (ARCHITECTURE.md §9 rule 1). Switching only reads the daemon's cached lists.
+   */
+  const loadTabMetadata = async (tab: TuiTabRuntime, scanSkills: boolean) => {
+    const session = tab.session
+    const epoch = tab.epoch
+    const [skills, files] = await Promise.all([
+      opts.client.listSkills(session.sessionId, scanSkills && !tab.busy).catch(() => ({
+        active: session.approvedSkills,
+        pending: [] as PendingSkillSummary[],
+      })),
+      opts.client.listFiles(session.sessionId).catch(() => ({ files: [] as string[] })),
+    ])
+    if (!tabs.has(tab) || tab.epoch !== epoch) return
+    tab.activeSkills = skills.active
+    tab.pendingSkills = skills.pending
+    tab.workspaceFiles = files.files
+    if (tab === tabs.active) {
+      if (welcomeEntry.visible) renderWelcome()
+      refreshChrome()
+    }
+  }
+
+  /** Replaces the active tab's session (used by /new and /resume within a tab). */
   const switchToSession = async (
     nextState: SessionState,
     transcript?: Array<{ role: 'user' | 'assistant'; text: string }>,
     tamperedSkills?: string[],
     bannerText?: string,
   ) => {
-    appState.session = nextState
-    opts.onSessionChange?.(nextState.sessionId)
-    const skills = await opts.client.listSkills(nextState.sessionId, true).catch(() => ({
-      active: nextState.approvedSkills,
-      pending: [] as PendingSkillSummary[],
-    }))
-    appState.activeSkills = skills.active
-    appState.pendingSkills = skills.pending
-    workspaceFiles = (
-      await opts.client.listFiles(nextState.sessionId).catch(() => ({ files: [] }))
-    ).files
-    activeUsage = {
-      inputTokens: 0,
-      outputTokens: 0,
-      cachedTokens: 0,
-      reasoningTokens: 0,
-      costUsd: 0,
-    }
-    clearTranscript()
-    await attachToSession(nextState.sessionId)
-    if (bannerText) {
-      appendTranscript('system', bannerText)
-    }
-    if (transcript && transcript.length > 0) {
-      for (const msg of transcript) {
-        appendTranscript(msg.role, msg.text)
-      }
-    }
-    if (tamperedSkills && tamperedSkills.length > 0) {
-      appendTranscript(
-        'error',
-        `Revoked tampered skills on resume: ${tamperedSkills.join(', ')} (re-inspect via /skills).`,
+    const tab = tabs.active
+    if (tab.busy) {
+      throw new Error(
+        'This tab is still running a turn. Interrupt it (Esc) or open a new tab (Ctrl+T).',
       )
     }
+    tab.conn?.detach()
+    tab.conn = null
+    tab.epoch += 1
+    tab.session = nextState
+    tab.queue = []
+    tab.approvals = []
+    tab.questions = []
+    tab.usage = zeroUsage()
+    tab.stream = { kind: null, turn: null, entry: null, textStreamed: false }
+    opts.onSessionChange?.(nextState.sessionId)
+    clearRenderedTranscript()
+    tab.transcript = []
+    if (bannerText) {
+      appendToTab(tab, { role: 'system', text: bannerText })
+    }
+    for (const msg of transcript ?? []) {
+      appendToTab(tab, { role: msg.role, text: msg.text })
+    }
+    if (tamperedSkills && tamperedSkills.length > 0) {
+      appendToTab(tab, {
+        role: 'error',
+        text: `Revoked tampered skills on resume: ${tamperedSkills.join(', ')} (re-inspect via /skills).`,
+      })
+    }
+    syncModalsToActiveTab()
     refreshChrome()
+    // /new or /resume is a human turn boundary for the new session: scanning is allowed.
+    await Promise.all([loadTabMetadata(tab, true), attachTab(tab)])
     renderer.requestRender()
   }
 
@@ -1657,6 +1963,122 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       undefined,
       `Started new session ${created.sessionId}.`,
     )
+  }
+
+  /** Closes the per-session subagent views; they always belong to the tab being left. */
+  const closeSessionScopedViews = () => {
+    if (agentsModalBox.visible) {
+      agentsModalBox.visible = false
+      agentsCtrl = null
+    }
+    if (subagentInspectBox.visible) {
+      subagentInspectCtrl = null
+      subagentInspectBox.visible = false
+      transcriptBox.visible = true
+      inputBox.visible = true
+    }
+  }
+
+  /**
+   * Shows the active tab: rebuilds the transcript from its saved entries synchronously (so
+   * there is no window where another tab's content is visible), restores its draft, loader
+   * and modals, then refreshes metadata in the background.
+   */
+  const showActiveTab = (opts2?: { scanSkills?: boolean }) => {
+    const tab = tabs.active
+    opts.onSessionChange?.(tab.session.sessionId)
+    closeSessionScopedViews()
+    renderActiveTabTranscript()
+    promptInput.value = tab.draft
+    autoSuggest.reset()
+    suggestBox.visible = false
+    syncLoaderToActiveTab()
+    syncModalsToActiveTab()
+    refreshChrome()
+    void loadTabMetadata(tab, opts2?.scanSkills ?? false)
+  }
+
+  const saveActiveDraft = () => {
+    tabs.active.draft = promptInput.value
+  }
+
+  let openingTab = false
+  const openNewTab = async () => {
+    if (openingTab) return
+    // Each tab is a root session with its own worktree + scratch dir; bound host disk usage.
+    if (!tabs.canAdd) {
+      appendTranscript(
+        'system',
+        `Tab limit reached (${tabs.maxTabs}). Close a tab (Alt+W) before opening another.`,
+      )
+      return
+    }
+    openingTab = true
+    try {
+      const created = await opts.client.createSession(appState.session.repoRoot)
+      if (shuttingDown) return
+      saveActiveDraft()
+      const tab = tabs.add(createTabRuntime(created))
+      // A freshly created session is a human turn boundary: an initial skill scan is allowed.
+      showActiveTab({ scanSkills: true })
+      appendToTab(tab, {
+        role: 'system',
+        text: `Opened tab ${tabs.indexOf(tab.id) + 1} · ${created.sessionId}.`,
+      })
+      await attachTab(tab)
+    } finally {
+      openingTab = false
+    }
+  }
+
+  const switchTab = async (index: number) => {
+    if (index < 0 || index >= tabs.count || index === tabs.activeIdx) return
+    saveActiveDraft()
+    tabs.setActiveIndex(index)
+    showActiveTab()
+  }
+
+  const cycleTab = async (delta: 1 | -1) => {
+    if (tabs.count <= 1) return
+    saveActiveDraft()
+    tabs.cycle(delta)
+    showActiveTab()
+  }
+
+  const closeActiveTab = async () => {
+    if (tabs.count <= 1) {
+      appendTranscript('system', 'Cannot close the last tab.')
+      return
+    }
+    const closing = tabs.active
+    const closed = tabs.close()
+    if (!closed) return
+    closing.epoch += 1
+    closing.conn?.detach()
+    closing.conn = null
+    closing.queue = []
+    if (closing.busy) {
+      // Don't leave an orphaned turn running (and spending tokens) with no visible tab.
+      void opts.client
+        .interruptTurn(closing.session.sessionId, 'tab closed')
+        .catch(() => {})
+    }
+    // Fail closed: nothing that was waiting on this tab may proceed without the user.
+    for (const approval of closing.approvals) {
+      void opts.client.respondApproval(approval.approvalId, 'deny-once').catch(() => {})
+    }
+    for (const question of closing.questions) {
+      void opts.client
+        .respondQuestion({ questionId: question.questionId, selectedOptions: [], cancelled: true })
+        .catch(() => {})
+    }
+    closing.approvals = []
+    closing.questions = []
+    showActiveTab()
+    appendToTab(closed.active, {
+      role: 'system',
+      text: `Closed tab · ${closing.session.sessionId} (resume with /sessions).`,
+    })
   }
 
   const focusPromptDeferred = () => {
@@ -1730,7 +2152,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     subagentInspectCtrl = null
     subagentInspectBox.visible = false
     transcriptBox.visible = true
-    loaderBar.visible = busy
+    loaderBar.visible = isBusy()
     inputBox.visible = true
     promptInput.focus()
     refreshChrome()
@@ -1803,7 +2225,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     }
   }
 
-  await attachToSession(opts.session.sessionId)
+  // The first tab's session was opened by the user at launch (already scanned above).
+  await attachTab(tabs.active)
 
   let copiedToastTimer: NodeJS.Timeout | null = null
   let lastCopiedSelection = ''
@@ -1849,7 +2272,6 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     })
   })
 
-  let shuttingDown = false
   const shutdownTui = () => {
     if (shuttingDown) return
     shuttingDown = true
@@ -1857,7 +2279,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     if (copiedToastTimer) clearTimeout(copiedToastTimer)
     process.stdout.off('resize', onStdoutResize)
     if (resizeTimer) clearTimeout(resizeTimer)
-    attached?.detach()
+    for (const tab of tabs.list()) {
+      tab.conn?.detach()
+      tab.conn = null
+      tab.queue = []
+    }
     renderer.destroy()
   }
 
@@ -1950,7 +2376,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
             const hint = nextShowThinking ? ' · Ctrl+O hide result' : ' · Ctrl+O show result'
             entry.header.content = `▸ result \`${entry.tool}\`${targetStr}: ${summary}${hint}`
           }
-          if (busy) {
+          if (isBusy()) {
             renderLoaderFrame()
           } else {
             appendTranscript(
@@ -1968,11 +2394,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           renderer.requestRender()
           return
         }
-        if (key.name === 'escape' && busy) {
+        if (key.name === 'escape' && isBusy()) {
+          // Capture the session now: the interrupt must target the tab the user pressed Esc in.
+          const sessionId = appState.session.sessionId
           appendTranscript('system', 'Interrupting active turn…')
-          void opts.client
-            .interruptTurn(appState.session.sessionId, 'user pressed Esc')
-            .catch(() => {})
+          void opts.client.interruptTurn(sessionId, 'user pressed Esc').catch(() => {})
           return
         }
         const pageStep = Math.max(4, Math.floor((termHeight - 8) / 2))
@@ -2225,22 +2651,27 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     {
       id: 'approval',
       zIndex: approvalModalBox.zIndex,
-      visible: approvalModalBox.visible && Boolean(pendingApproval),
+      visible: approvalModalBox.visible && Boolean(currentApproval()),
       onKey: async (key) => {
-        if (!pendingApproval) return
+        // Approvals are per tab: only the approval of the tab on screen can be answered here.
+        const tab = tabs.active
+        const current = tab.approvals[0]
+        if (!current) return
         const lower = (key.sequence ?? key.name ?? '').toLowerCase()
         let decision: 'allow-once' | 'allow-session' | 'deny-once' | null = null
         if (lower === 'y') decision = 'allow-once'
         else if (lower === 's') decision = 'allow-session'
         else if (lower === 'n' || key.name === 'escape') decision = 'deny-once'
 
+        // Swallow y/s/n typed for the prompt in the moment the dialog appeared.
+        if (decision && !approvalGuard.accepts(key.name === 'escape' ? 'escape' : 'letter')) {
+          return
+        }
         if (decision) {
-          const current = pendingApproval
-          pendingApproval = null
-          approvalModalBox.visible = false
+          tab.approvals = tab.approvals.filter((a) => a.approvalId !== current.approvalId)
+          if (tab === tabs.active) syncModalsToActiveTab()
           await opts.client.respondApproval(current.approvalId, decision).catch(() => {})
-          appendTranscript('system', `Approval ${current.approvalId}: ${decision}`)
-          focusPromptDeferred()
+          appendToTab(tab, { role: 'system', text: `Approval ${current.approvalId}: ${decision}` })
           refreshChrome()
           renderer.requestRender()
         }
@@ -2442,7 +2873,25 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   const isFrontmostLayer = (id: string): boolean => resolveFrontmostLayer(getUiLayers())?.id === id
 
-  renderer.keyInput.on('keypress', async (key: UiKeyEvent) => {
+  // Global (non per-tab) overlays that should swallow tab shortcuts while open. Approval and
+  // question dialogs are per tab, so switching away from a tab that waits on the user is fine.
+  const tabShortcutsBlocked = (): boolean => {
+    const front = resolveFrontmostLayer(getUiLayers())
+    if (!front) return false
+    if (front.id === 'approval' || front.id === 'question') {
+      return Boolean(questionCtrl?.otherInputActive)
+    }
+    return front.id !== 'mainWorkspace' && front.id !== 'suggest'
+  }
+
+  type TuiKeyPress = UiKeyEvent & {
+    meta?: boolean
+    option?: boolean
+    super?: boolean
+    preventDefault?: () => void
+  }
+
+  renderer.keyInput.on('keypress', async (key: TuiKeyPress) => {
     // Ctrl+C copies active text selection if present; otherwise exits cleanly
     if (key.ctrl && key.name === 'c') {
       if (renderer.hasSelection) {
@@ -2450,6 +2899,22 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         if (copied) return
       }
       shutdownTui()
+      return
+    }
+
+    const action = matchTabShortcut(key)
+    if (action && !tabShortcutsBlocked()) {
+      // This global listener runs before the focused input; keep the input from also acting.
+      key.preventDefault?.()
+      const run =
+        action.kind === 'new'
+          ? openNewTab()
+          : action.kind === 'close'
+            ? closeActiveTab()
+            : action.kind === 'cycle'
+              ? cycleTab(action.delta)
+              : switchTab(action.index)
+      await run.catch((err) => appendTranscript('error', (err as Error).message))
       return
     }
 
@@ -2475,69 +2940,72 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     )
   }
 
-  const executePrompt = async (text: string) => {
+  const executePrompt = async (tab: TuiTabRuntime, text: string) => {
+    if (!tabs.has(tab)) return
+    const epoch = tab.epoch
+    const sessionId = tab.session.sessionId
     if (!isModalOrUiOnlySlash(text)) {
-      appendTranscript('user', text)
+      appendToTab(tab, { role: 'user', text })
     }
-    busy = true
-    startLoader()
+    tab.busy = true
+    tab.turnStartedAt = Date.now()
+    tab.loaderPhase = 'thinking'
+    tab.stream = { kind: null, turn: null, entry: null, textStreamed: false }
+    if (tab === tabs.active) startLoader()
     refreshChrome()
+    // True while the result still belongs to this tab's current session.
+    const stillOwned = () => tabs.has(tab) && tab.epoch === epoch
+    let res: Awaited<ReturnType<typeof dispatchCliInput>> | null = null
     try {
-      const res = await dispatchCliInput(
-        opts.client,
-        appState.session.sessionId,
-        text,
-        appState.pendingSkills,
-      )
-      if (res.state) appState.session = res.state
-      if (res.activeSkills) appState.activeSkills = res.activeSkills
-      if (res.pendingSkills) appState.pendingSkills = res.pendingSkills
+      res = await dispatchCliInput(opts.client, sessionId, text, tab.pendingSkills)
+      if (!stillOwned()) return
+      if (res.state) tab.session = res.state
+      if (res.activeSkills) tab.activeSkills = res.activeSkills
+      if (res.pendingSkills) tab.pendingSkills = res.pendingSkills
+      const onScreen = tab === tabs.active
       if (res.shouldRedraw) {
-        await redrawTerminal()
+        if (onScreen) await redrawTerminal()
       } else if (res.startNewSession) {
-        await startNewSession()
-      } else if (res.openModal === 'settings') {
-        openSettingsModal()
-      } else if (res.openModal === 'models') {
-        openModelPickerModal(false)
-      } else if (res.openModal === 'sessions') {
-        await openSessionsModal()
-      } else if (res.openModal === 'agents') {
-        await openAgentsModal()
+        // Must run after the busy flag is cleared; handled below.
+      } else if (res.openModal) {
+        // Interactive dialogs only make sense on the tab the user is looking at.
+        if (onScreen) {
+          if (res.openModal === 'settings') openSettingsModal()
+          else if (res.openModal === 'models') openModelPickerModal(false)
+          else if (res.openModal === 'sessions') await openSessionsModal()
+          else if (res.openModal === 'agents') await openAgentsModal()
+        }
       } else if (res.output) {
         // Avoid duplicating assistant text if it was already rendered live via stream_delta
-        if (!hasStreamedTextThisTurn) {
-          appendTranscript('assistant', res.output)
+        if (!tab.stream.textStreamed) {
+          appendToTab(tab, { role: 'assistant', text: res.output })
         }
       }
-      if (streamingNode) {
-        // Finalize streaming Markdown block so trailing syntax/fences/tables flush cleanly
-        streamingNode.streaming = false
-        streamingNode.content = streamingBuffer
-        renderer.requestRender()
-      }
-      streamingTurn = null
-      streamingBuffer = ''
-      streamingNode = null
-      thinkingTurn = null
-      thinkingBuffer = ''
-      thinkingNode = null
-      lastStreamKind = null
-      hasStreamedTextThisTurn = false
-      if (res.shouldExit) {
-        shutdownTui()
-      }
     } catch (err) {
-      appendTranscript('error', (err as Error).message)
+      if (stillOwned()) appendToTab(tab, { role: 'error', text: (err as Error).message })
     } finally {
-      busy = false
-      stopLoader()
-      refreshChrome()
-      if (!shuttingDown && queuedMessages.length > 0) {
-        const next = queuedMessages.shift()!
-        void executePrompt(next)
+      if (stillOwned()) {
+        // Finalize streaming Markdown block so trailing syntax/fences/tables flush cleanly
+        finalizeStream(tab)
+        tab.stream.textStreamed = false
+        tab.busy = false
       }
+      if (tab === tabs.active) syncLoaderToActiveTab()
+      refreshChrome()
     }
+
+    if (res?.shouldExit) {
+      shutdownTui()
+      return
+    }
+    if (shuttingDown || !stillOwned()) return
+    if (res?.startNewSession && tab === tabs.active) {
+      tab.queue = []
+      await startNewSession().catch((err) => appendTranscript('error', (err as Error).message))
+      return
+    }
+    const next = tab.queue.shift()
+    if (next !== undefined) void executePrompt(tab, next)
   }
 
   promptInput.on(InputRenderableEvents.ENTER, async (submitted: string) => {
@@ -2546,6 +3014,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     const text = (submitted ?? promptInput.value).trim()
     if (!text) return
     promptInput.value = ''
+    tabs.setDraft('')
     autoSuggest.reset()
     suggestBox.visible = false
 
@@ -2580,19 +3049,25 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       return
     }
 
-    if (busy) {
-      queuedMessages.push(text)
+    const tab = tabs.active
+    if (tab.busy) {
+      tab.queue.push(text)
       const preview = text.length > 64 ? `${text.slice(0, 61)}…` : text
-      appendTranscript('system', `Queued (#${queuedMessages.length}): ${preview}`)
+      appendToTab(tab, { role: 'system', text: `Queued (#${tab.queue.length}): ${preview}` })
       renderLoaderFrame()
+      refreshChrome()
       return
     }
 
-    await executePrompt(text)
+    await executePrompt(tab, text)
   })
 
   promptInput.focus()
   refreshChrome()
   renderer.requestRender()
   await exitPromise
+  // OpenTUI closes its native session asynchronously after destroy(); pop the saved title
+  // only once the alternate screen has been torn down so the sequence can't interleave.
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  restoreTerminalTitle()
 }
