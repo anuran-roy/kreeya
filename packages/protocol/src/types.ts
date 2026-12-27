@@ -1,7 +1,17 @@
 import { z } from 'zod'
 
+export const DEFAULT_PACKAGE_REGISTRY_DOMAINS = [
+  'registry.npmjs.org',
+  'registry.yarnpkg.com',
+  'pypi.org',
+  'files.pythonhosted.org',
+  'crates.io',
+  'static.crates.io',
+  'index.crates.io',
+] as const
+
 export const SecurityPolicySchema = z.object({
-  allowDomains: z.array(z.string()).default([]),
+  allowDomains: z.array(z.string()).default([...DEFAULT_PACKAGE_REGISTRY_DOMAINS]),
   allowRead: z.array(z.string()).default([]),
   allowedPlugins: z.array(z.string()).default([]),
   hardDeny: z.array(z.string()).default([]),

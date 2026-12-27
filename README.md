@@ -41,7 +41,7 @@ I have had enough of AI agents or swarms, or whatever you call it, messing up co
 
 ## What makes Kreeya different
 
-- **Sandbox as the default and ONLY choice** - Every shell command runs inside a kernel-enforced `nono` sandbox (`--block-net` by default). **No arbitrary access to external folders outside your current Kreeya workspace.**
+- **Sandbox as the default and ONLY choice** - Every shell command runs inside a kernel-enforced `nono` sandbox. Outbound network access is restricted via `security.allowDomains` (defaulting to package registries such as `registry.npmjs.org`, `pypi.org`, and `crates.io`; set `security.allowDomains: []` in `~/.kreeya/config.json` for strict `--block-net`, or add git hosts like `"github.com"` to allow `git push`). **No arbitrary access to external folders outside your current Kreeya workspace.**
 - **Code lives in worktrees** - Every session runs in an isolated git worktree + scratch root, with file tools strictly confined to the worktree boundary.
 - **Deterministic Rollback** - Built on Cordis (`ctx.isolate()`) with per-turn git checkpoints (`/undo`) and atomic session persistence (yes, I am looking at you, Antigravity 🙄).
 - **Safety classifier model** - A stateless `kreeya-classifier` sits between shell commands and execution (fail-closed in `enforce` mode) that ships by default, and you can bring your own local classifier model (unlike some mis-anthropists 😎).

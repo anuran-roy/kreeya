@@ -309,6 +309,21 @@ export class SessionToolsService extends Service {
       signal: opts?.signal,
     })
 
+    if (exec.code !== 0 && /\bgit\s+push\b/.test(req.command)) {
+      const domainsSummary =
+        cfg.security.allowDomains.length === 0
+          ? 'none (--block-net)'
+          : cfg.security.allowDomains.join(', ')
+      const hint = `\n[sandbox:network] git push failed inside the nono network sandbox (security.allowDomains: ${domainsSummary}). To permit pushing, add your git remote host (e.g. "github.com") to security.allowDomains in ~/.kreeya/config.json.`
+      return {
+        decision,
+        exec: {
+          ...exec,
+          stderr: `${exec.stderr}${hint}`,
+        },
+      }
+    }
+
     return { decision, exec }
   }
 }
