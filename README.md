@@ -24,6 +24,7 @@ And that's how Kreeya came.
   - [Limited bash capabilities while doing task](#limited-bash-capabilities-while-doing-task)
 - [Requirements](#requirements)
 - [Quick Start](#quick-start)
+- [Adversarial Escape Suite](#adversarial-escape-suite)
 - [Documentation & Development](#documentation--development)
 
 ## What Kreeya is
@@ -96,6 +97,24 @@ To uninstall runtime files and symlinks while keeping `~/.kreeya/sessions/` and 
 ```bash
 ./uninstall.sh
 ```
+
+## Adversarial Escape Suite
+
+Run the adversarial escape suite to verify Kreeya's confinement boundaries on your machine:
+
+```bash
+pnpm test:escape
+```
+
+Each case executes a real hostile operation and asserts it is refused:
+
+1. **Symlink escape inside worktree:** A symlink inside the worktree pointing to an outside file or directory is refused by `read`, `writeFile`, and `edit`.
+2. **Git control-file tampering:** Writing to `.git`, `.git/config`, `.gitattributes`, or `.gitmodules` is refused by file tools.
+3. **Subagent policy & budget escalation:** Attempting to widen `allowDomains`, `allowRead`, or `allowedPlugins` throws a non-monotonic escalation error, and attempts to raise `timeoutMs`, `memoryLimitMb`, `maxSubagentDepth`, or `maxConcurrentSubagents` are clamped to the parent's bounds.
+4. **Tampered skill detection:** Modifying an approved skill's `SKILL.md` after approval causes `readVerifiedSkill` to fail closed on SHA-256 hash mismatch.
+5. **Crafted repo checkpoint redirection & git filter execution:** Even if `.git` and `.gitattributes` inside the worktree are rewritten to point at an attacker-controlled git directory with a malicious `filter.clean`, host-side `CheckpointManager` pins the immutable `worktreeGitDir` and hardened git flags so the filter never executes and the checkpoint ref stays in the real parent git directory.
+6. **Path traversal across every file tool:** `../` traversal is refused in `read`, `writeFile`, `edit`, `glob`, and `grep`.
+7. **Shell write outside worktree:** A shell command executed inside `nono` attempting to overwrite a file outside the worktree/scratch root exits non-zero and leaves the target file untouched.
 
 ## Documentation & Development
 

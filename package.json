@@ -8,6 +8,7 @@
     "build": "tsc -b",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:escape": "vitest run test/security/adversarial-escape.test.ts",
     "test:watch": "vitest"
   },
   "devDependencies": {

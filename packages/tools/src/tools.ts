@@ -173,6 +173,9 @@ export class SessionToolsService extends Service {
   }
 
   async glob(pattern: string): Promise<string[]> {
+    if (path.isAbsolute(pattern) || /(^|[\\/])\.\.([\\/]|$)/.test(pattern)) {
+      throw new Error(`Path escapes worktree boundary: ${pattern}`)
+    }
     const worktreeRoot = await fs.realpath(this.ctx.workspace.paths.worktreePath)
     const regex = globToRegex(pattern)
     const out: string[] = []
