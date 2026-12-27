@@ -227,7 +227,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     const baseUrl = (req.model.baseUrl ?? this.defaultBaseUrl).replace(/\/$/, '')
     const headers: Record<string, string> = { 'content-type': 'application/json' }
     if (apiKey) headers.authorization = `Bearer ${apiKey}`
-    const prefix = `${this.id}/`
+    const prefix = `${req.model.provider}/`
     const modelName = req.model.id.startsWith(prefix) ? req.model.id.slice(prefix.length) : req.model.id
     const isOpenAiReasoning =
       this.id === 'openai' && /(^|\/)(o1|o3|o4|gpt-5)(-|$)/i.test(modelName)
@@ -600,7 +600,7 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
   constructor(public readonly id: 'google-studio' | 'google-vertex' = 'google-studio') {}
 
   async *stream(req: LlmRequest, apiKey: string | undefined): AsyncIterable<LlmStreamEvent> {
-    const prefix = `${this.id}/`
+    const prefix = `${req.model.provider}/`
     const modelName = req.model.id.startsWith(prefix) ? req.model.id.slice(prefix.length) : req.model.id
     const safe = sanitizeMessagesForProvider(req.messages, this.id)
 

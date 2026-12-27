@@ -185,7 +185,15 @@ export class LlmService extends Service {
     req: LlmRequest,
     opts: { maxRetries?: number; baseRetryDelayMs?: number } = {},
   ): AsyncIterable<LlmStreamEvent> {
-    const adapter = this.adapters.get(req.model.provider)
+    const adapter =
+      this.adapters.get(req.model.provider) ??
+      (req.model.api === 'anthropic-messages'
+        ? this.adapters.get('anthropic')
+        : req.model.api === 'google-genai'
+          ? this.adapters.get('google-studio')
+          : req.model.api === 'bedrock-converse'
+            ? this.adapters.get('bedrock')
+            : this.adapters.get('openai') ?? this.adapters.get('local'))
     if (!adapter) throw new Error(`No LLM adapter registered for provider: ${req.model.provider}`)
 
     const apiKey = req.model.authRef ? await this.resolveSecret(req.model.authRef) : undefined

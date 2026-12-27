@@ -93,20 +93,121 @@ export interface TurnContext {
 
 export type TurnHandler = (ctx: TurnContext) => Promise<string>
 
-export function resolveOrSynthesizeModelSpec(sessionCtx: Context, modelId: string): ModelSpec | null {
+interface ConfiguredModelOverride {
+  baseUrl?: string
+  api?: ModelSpec['api']
+  authRef?: string
+  contextWindow?: number
+  maxOutputTokens?: number
+  supportsThinking?: boolean
+}
+
+interface ConfiguredProviderEntry extends ConfiguredModelOverride {
+  models?: Record<string, ConfiguredModelOverride>
+}
+
+const VALID_API_STYLES = new Set<ModelSpec['api']>([
+  'openai-completions',
+  'openai-responses',
+  'anthropic-messages',
+  'google-genai',
+  'bedrock-converse',
+])
+
+function readConfiguredProviderEntry(
+  sessionCtx: Context,
+  provider: string,
+  configOverride?: KreeyaConfig,
+): ConfiguredProviderEntry | null {
+  const cfg = configOverride ?? sessionCtx.config?.getSnapshot().config
+  const rawProviders = cfg?.rootServices?.providers
+  if (!rawProviders || typeof rawProviders !== 'object') return null
+  const raw = rawProviders[provider]
+  if (!raw || typeof raw !== 'object') return null
+  return raw as ConfiguredProviderEntry
+}
+
+function applyProviderConfigOverrides(
+  spec: ModelSpec,
+  providerCfg: ConfiguredProviderEntry | null,
+  restModelId: string,
+): ModelSpec {
+  if (!providerCfg) return spec
+  const modelCfg =
+    providerCfg.models?.[restModelId] ?? providerCfg.models?.[spec.id] ?? undefined
+  const baseUrl =
+    (typeof modelCfg?.baseUrl === 'string' && modelCfg.baseUrl.trim()) ||
+    (typeof providerCfg.baseUrl === 'string' && providerCfg.baseUrl.trim()) ||
+    spec.baseUrl
+  const rawApi = modelCfg?.api ?? providerCfg.api
+  const api = rawApi && VALID_API_STYLES.has(rawApi) ? rawApi : spec.api
+  const authRef =
+    modelCfg?.authRef !== undefined
+      ? modelCfg.authRef || undefined
+      : providerCfg.authRef !== undefined
+        ? providerCfg.authRef || undefined
+        : spec.authRef
+  const contextWindow =
+    typeof modelCfg?.contextWindow === 'number' && modelCfg.contextWindow > 0
+      ? modelCfg.contextWindow
+      : typeof providerCfg.contextWindow === 'number' && providerCfg.contextWindow > 0
+        ? providerCfg.contextWindow
+        : spec.contextWindow
+  const maxOutputTokens =
+    typeof modelCfg?.maxOutputTokens === 'number' && modelCfg.maxOutputTokens > 0
+      ? modelCfg.maxOutputTokens
+      : typeof providerCfg.maxOutputTokens === 'number' && providerCfg.maxOutputTokens > 0
+        ? providerCfg.maxOutputTokens
+        : spec.maxOutputTokens
+  const supportsThinking =
+    typeof modelCfg?.supportsThinking === 'boolean'
+      ? modelCfg.supportsThinking
+      : typeof providerCfg.supportsThinking === 'boolean'
+        ? providerCfg.supportsThinking
+        : spec.supportsThinking
+
+  return {
+    ...spec,
+    baseUrl,
+    api,
+    authRef,
+    contextWindow,
+    maxOutputTokens,
+    supportsThinking,
+  }
+}
+
+export function resolveOrSynthesizeModelSpec(
+  sessionCtx: Context,
+  modelId: string,
+  configOverride?: KreeyaConfig,
+): ModelSpec | null {
   if (!sessionCtx.llm) return null
+  const slash = modelId.indexOf('/')
+  const parsedProvider = slash !== -1 ? modelId.slice(0, slash) : ''
+  const parsedRest = slash !== -1 ? modelId.slice(slash + 1) : modelId
+
   try {
-    return sessionCtx.llm.resolveModel(modelId)
+    const resolved = sessionCtx.llm.resolveModel(modelId)
+    const providerCfg = readConfiguredProviderEntry(
+      sessionCtx,
+      resolved.provider,
+      configOverride,
+    )
+    const rest = resolved.id.includes('/')
+      ? resolved.id.slice(resolved.id.indexOf('/') + 1)
+      : resolved.id
+    return applyProviderConfigOverrides(resolved, providerCfg, rest)
   } catch {
-    const slash = modelId.indexOf('/')
     if (slash === -1) return null
-    const provider = modelId.slice(0, slash)
+    const provider = parsedProvider
     const meta = SUPPORTED_PROVIDERS.find((p) => p.id === provider)
-    if (!meta && provider !== 'local') return null
+    const providerCfg = readConfiguredProviderEntry(sessionCtx, provider, configOverride)
+    if (!meta && provider !== 'local' && !providerCfg) return null
 
     // Match known catalog pricing/limits by normalized model suffix so dated or cross-routed IDs
     // (e.g. openrouter/anthropic/claude-sonnet-4-20250514) inherit real pricing instead of $0.00.
-    const rest = modelId.slice(slash + 1).toLowerCase()
+    const rest = parsedRest.toLowerCase()
     const leaf = rest.includes('/') ? rest.slice(rest.lastIndexOf('/') + 1) : rest
     const catalogMatch = sessionCtx.llm.listModels().find((m) => {
       const mRest = m.id.includes('/') ? m.id.slice(m.id.indexOf('/') + 1).toLowerCase() : m.id.toLowerCase()
@@ -114,17 +215,19 @@ export function resolveOrSynthesizeModelSpec(sessionCtx: Context, modelId: strin
       return mRest === rest || mLeaf === leaf || leaf.startsWith(`${mLeaf}-`)
     })
 
-    return {
+    const defaultApi: ModelSpec['api'] =
+      provider === 'anthropic'
+        ? 'anthropic-messages'
+        : provider === 'google-studio' || provider === 'google-vertex'
+          ? 'google-genai'
+          : provider === 'bedrock'
+            ? 'bedrock-converse'
+            : 'openai-completions'
+
+    const synthesized: ModelSpec = {
       id: modelId,
       provider,
-      api:
-        provider === 'anthropic'
-          ? 'anthropic-messages'
-          : provider === 'google-studio' || provider === 'google-vertex'
-            ? 'google-genai'
-            : provider === 'bedrock'
-              ? 'bedrock-converse'
-              : 'openai-completions',
+      api: defaultApi,
       baseUrl: meta?.defaultBaseUrl,
       authRef: meta?.authRef,
       contextWindow: catalogMatch?.contextWindow ?? 128_000,
@@ -135,6 +238,7 @@ export function resolveOrSynthesizeModelSpec(sessionCtx: Context, modelId: strin
       cacheStyle: provider === 'anthropic' ? 'anthropic-breakpoints' : 'auto-prefix',
       pricingPerMTok: catalogMatch?.pricingPerMTok ?? { input: 0, output: 0 },
     }
+    return applyProviderConfigOverrides(synthesized, providerCfg, parsedRest)
   }
 }
 
@@ -997,7 +1101,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
   }
 
   const modelName = config.preferences.model
-  const spec = resolveOrSynthesizeModelSpec(sessionCtx, modelName)
+  const spec = resolveOrSynthesizeModelSpec(sessionCtx, modelName, config)
 
   if (!spec || !sessionCtx.llm) {
     return [
