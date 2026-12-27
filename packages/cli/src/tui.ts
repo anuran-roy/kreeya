@@ -2367,8 +2367,25 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     }
   })
 
+  const isModalOrUiOnlySlash = (text: string): boolean => {
+    const cmd = text.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? ''
+    return (
+      cmd === '/settings' ||
+      cmd === '/models' ||
+      cmd === '/model' ||
+      cmd === '/sessions' ||
+      cmd === '/agents' ||
+      cmd === '/redraw' ||
+      cmd === '/tokens' ||
+      cmd === '/theme' ||
+      cmd === '/export'
+    )
+  }
+
   const executePrompt = async (text: string) => {
-    appendTranscript('user', text)
+    if (!isModalOrUiOnlySlash(text)) {
+      appendTranscript('user', text)
+    }
     busy = true
     startLoader()
     refreshChrome()

@@ -564,6 +564,27 @@ describe('Runtime reliability fixes: non-interactive approvals, retries, edit un
     expect(turn2SeenMessages.some((m) => m.role === 'assistant' && Array.isArray(m.tool_calls))).toBe(true)
     expect(turn2SeenMessages.some((m) => m.role === 'tool' && String(m.content).includes('MATCH_LINE_0'))).toBe(true)
 
+    // 2b. /export omits control-only slash commands (e.g. /settings, /models) even if recorded in events.jsonl
+    const archManaged = daemon.getSession('arch-1')!
+    await archManaged.store.appendEvent({
+      type: 'user_message',
+      turn: 99,
+      text: '/settings',
+      ts: new Date().toISOString(),
+    })
+    await archManaged.store.appendEvent({
+      type: 'assistant_message',
+      turn: 99,
+      text: 'Opening settings modal...',
+      ts: new Date().toISOString(),
+    })
+    const exportPath = path.join(home, 'exports', 'clean-export.md')
+    await client.slash('arch-1', `/export ${exportPath}`)
+    const exportedMd = await fs.readFile(exportPath, 'utf8')
+    expect(exportedMd).toContain('what was in many.txt?')
+    expect(exportedMd).not.toContain('/settings')
+    expect(exportedMd).not.toContain('Opening settings modal')
+
     // 3. Token-budgeted trimming shrinks old tool_result outputs first without orphaning pairs
     const replayed = reconstructHistoryFromEvents(
       [

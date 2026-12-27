@@ -41,6 +41,39 @@ import { HistoryStoreService } from './usability/history-store'
 import { CheckpointManager, CompactionManager, UsageLedgerService } from './usability/power-features'
 import { QuestionBrokerService } from './usability/question-broker'
 
+const CONTROL_ONLY_SLASH_COMMANDS = new Set([
+  '/settings',
+  '/models',
+  '/model',
+  '/theme',
+  '/tokens',
+  '/thinking',
+  '/classifier',
+  '/status',
+  '/sessions',
+  '/agents',
+  '/new',
+  '/resume',
+  '/export',
+  '/diff',
+  '/cost',
+  '/reload',
+  '/redraw',
+  '/help',
+  '/quit',
+  '/exit',
+  '/login',
+  '/logout',
+  '/skills',
+])
+
+export function isControlOnlySlashCommand(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed.startsWith('/')) return false
+  const cmd = trimmed.split(/\s+/, 1)[0].toLowerCase()
+  return CONTROL_ONLY_SLASH_COMMANDS.has(cmd)
+}
+
 export interface KreeyaDaemonOptions {
   kreeyaHome?: string
   socketPath?: string
@@ -636,9 +669,16 @@ export class KreeyaDaemon {
     registry.register('export', async (args) => {
       const state = session.getState()
       const events = await session.store.readEvents()
+      const skippedTurns = new Set<number>()
+      for (const ev of events) {
+        if (ev.type === 'user_message' && isControlOnlySlashCommand(ev.text)) {
+          skippedTurns.add(ev.turn)
+        }
+      }
       const messages = events.filter(
         (e): e is Extract<typeof e, { type: 'user_message' | 'assistant_message' }> =>
-          e.type === 'user_message' || e.type === 'assistant_message',
+          (e.type === 'user_message' || e.type === 'assistant_message') &&
+          !skippedTurns.has(e.turn),
       )
 
       let targetPath: string
