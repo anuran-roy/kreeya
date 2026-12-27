@@ -45,6 +45,7 @@ import { QuestionModalController, QuestionSubmission } from './tui/question-moda
 import { SessionsModalController } from './tui/sessions-modal'
 import { SettingsModalController, SettingsModalViewData } from './tui/settings-modal'
 import { KreeyaTheme, resolveEffectiveTheme } from './tui/theme'
+import { setTerminalTitle, TuiTabData, TuiTabSnapshot, TuiTabsController } from './tui/tui-tabs'
 
 export interface TokenUsageSummary {
   inputTokens: number
@@ -164,6 +165,16 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     transcript: [],
   }
 
+  const tabs = new TuiTabsController({
+    id: 'tab-1',
+    session: opts.session,
+    transcript: [],
+    draft: '',
+  })
+
+  // Keep the terminal tab/window title as "kreeya" rather than the runtime ("bun").
+  setTerminalTitle()
+
   let resolveExit: (() => void) | null = null
   const exitPromise = new Promise<void>((resolve) => {
     resolveExit = resolve
@@ -182,6 +193,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let termWidth = process.stdout.columns ?? renderer.terminalWidth ?? 100
   let termHeight = process.stdout.rows ?? renderer.terminalHeight ?? 30
   let busy = false
+  const busyTabs = new Set<string>()
   let pendingApproval: ApprovalModalData | null = null
   let configuredProviders: string[] = (await opts.client.authStatus().catch(() => ({ configuredProviders: [] })))
     .configuredProviders
@@ -215,6 +227,23 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     fg: activeTheme.colors.accent,
   })
   topBar.add(headerText)
+
+  // 1-line session tab strip (hidden when only one tab is open)
+  const tabBar = new BoxRenderable(renderer, {
+    id: 'kreeya-tab-bar',
+    height: 1,
+    width: '100%',
+    backgroundColor: activeTheme.colors.bg,
+    paddingLeft: 1,
+    paddingRight: 1,
+    visible: false,
+  })
+  const tabBarText = new TextRenderable(renderer, {
+    id: 'kreeya-tab-bar-text',
+    content: '',
+    fg: activeTheme.colors.textMuted,
+  })
+  tabBar.add(tabBarText)
 
   // Full-width scrollable transcript with native sticky-bottom auto-follow
   const transcriptBox = new ScrollBoxRenderable(renderer, {
@@ -572,6 +601,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   transcriptBox.add(welcomeEntry)
 
   rootContainer.add(topBar)
+  rootContainer.add(tabBar)
   rootContainer.add(transcriptBox)
   rootContainer.add(loaderBar)
   rootContainer.add(suggestBox)
@@ -630,6 +660,18 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       busy,
       width: termWidth,
     })
+    tabBar.visible = tabs.count > 1
+    if (tabBar.visible) {
+      const busyIndices = tabs
+        .list()
+        .map((tab, idx) => (busyTabs.has(tab.id) ? idx : -1))
+        .filter((idx) => idx >= 0)
+      tabBarText.content = tabs.renderBar({
+        width: termWidth,
+        activeIndex: tabs.activeIdx,
+        busyIndices,
+      })
+    }
     if (settingsCtrl && settingsModalBox.visible) {
       const innerWidth = Math.max(40, Math.floor(termWidth * 0.84) - 6)
       settingsModalText.content = settingsCtrl.renderContent(getModalViewData(), innerWidth)
@@ -702,6 +744,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     rootContainer.backgroundColor = theme.colors.bg
     topBar.backgroundColor = theme.colors.surface
     headerText.fg = theme.colors.accent
+    tabBar.backgroundColor = theme.colors.bg
+    tabBarText.fg = theme.colors.textMuted
     loaderText.fg = theme.colors.accent
     suggestBox.borderColor = theme.colors.border
     suggestBox.backgroundColor = theme.colors.surface
@@ -954,6 +998,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     renderer.clearSelection()
     await renderer.suspend()
     await renderer.resume()
+    setTerminalTitle()
     termWidth = process.stdout.columns ?? renderer.terminalWidth ?? 100
     termHeight = process.stdout.rows ?? renderer.terminalHeight ?? 30
     renderer.resize(termWidth, termHeight)
@@ -967,6 +1012,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   const onStdoutResize = () => {
     if (resizeTimer) clearTimeout(resizeTimer)
     resizeTimer = setTimeout(() => {
+      setTerminalTitle()
       termWidth = process.stdout.columns ?? renderer.terminalWidth ?? 100
       termHeight = process.stdout.rows ?? renderer.terminalHeight ?? 30
       refreshChrome()
@@ -997,7 +1043,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     if (welcomeEntry.visible) {
       welcomeEntry.visible = false
     }
-    appState.transcript.push({ role, text })
+    const snapshot: TuiTabSnapshot = { role, text }
+    appState.transcript.push(snapshot)
+    tabs.appendTranscript(snapshot)
 
     if (role === 'assistant') {
       const id = `transcript-entry-${++entrySeq}`
@@ -1041,14 +1089,13 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     return item
   }
 
-  const clearTranscript = () => {
+  const clearRenderedTranscript = () => {
     for (const node of transcriptNodes.splice(0)) {
       transcriptBox.remove(node)
     }
     thinkingNodes.length = 0
     diffEntries.length = 0
     queuedMessages.length = 0
-    appState.transcript.length = 0
     streamingTurn = null
     streamingBuffer = ''
     streamingNode = null
@@ -1065,6 +1112,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     })
     welcomeEntry.visible = true
     renderer.requestRender()
+  }
+
+  const clearTranscript = () => {
+    clearRenderedTranscript()
+    appState.transcript = []
+    tabs.clearTranscript()
   }
 
   const applyUiStateSync = (ev: Extract<DaemonPushEvent, { event: 'ui_state_sync' }>) => {
@@ -1356,6 +1409,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     bannerText?: string,
   ) => {
     appState.session = nextState
+    tabs.setSession(nextState)
     opts.onSessionChange?.(nextState.sessionId)
     const skills = await opts.client.listSkills(nextState.sessionId, true).catch(() => ({
       active: nextState.approvedSkills,
@@ -1395,6 +1449,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   const startNewSession = async () => {
     const created = await opts.client.createSession(appState.session.repoRoot)
+    tabs.active.draft = promptInput.value
+    tabs.setSession(created)
     await switchToSession(
       created,
       undefined,
@@ -1465,6 +1521,80 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   await attachToSession(opts.session.sessionId)
 
+  const restoreActiveTabView = async (data: TuiTabData) => {
+    appState.session = data.session
+    const skills = await opts.client.listSkills(data.session.sessionId, true).catch(() => ({
+      active: data.session.approvedSkills,
+      pending: [] as PendingSkillSummary[],
+    }))
+    appState.activeSkills = skills.active
+    appState.pendingSkills = skills.pending
+    workspaceFiles = (
+      await opts.client.listFiles(data.session.sessionId).catch(() => ({ files: [] }))
+    ).files
+
+    clearRenderedTranscript()
+    appState.transcript = []
+    promptInput.value = data.draft
+    autoSuggest.reset()
+    suggestBox.visible = false
+
+    await attachToSession(data.session.sessionId)
+    for (const entry of data.transcript) {
+      appendTranscript(entry.role, entry.text)
+    }
+    welcomeEntry.visible = appState.transcript.length === 0
+    if (welcomeEntry.visible) {
+      welcomeEntry.content = renderWelcomeEmptyState({
+        sessionId: appState.session.sessionId,
+        model: activeModel,
+        worktreePath: appState.session.worktreePath,
+        pendingSkillsCount: appState.pendingSkills.length,
+      })
+    }
+    refreshChrome()
+    renderer.requestRender()
+  }
+
+  const openNewTab = async () => {
+    const created = await opts.client.createSession(appState.session.repoRoot)
+    tabs.add(
+      {
+        session: created,
+        transcript: [],
+        draft: '',
+      },
+      promptInput.value,
+    )
+    await restoreActiveTabView(tabs.active)
+    appendTranscript('system', `Opened tab ${tabs.activeIdx + 1} · ${created.sessionId}.`)
+  }
+
+  const switchTab = async (index: number) => {
+    if (index < 0 || index >= tabs.count || index === tabs.activeIdx) return
+    tabs.active.draft = promptInput.value
+    tabs.setActiveIndex(index)
+    await restoreActiveTabView(tabs.active)
+  }
+
+  const cycleTab = async (delta: 1 | -1) => {
+    tabs.active.draft = promptInput.value
+    tabs.cycle(delta)
+    await restoreActiveTabView(tabs.active)
+  }
+
+  const closeActiveTab = async () => {
+    if (tabs.count <= 1) {
+      appendTranscript('system', 'Cannot close the last tab.')
+      return
+    }
+    const closed = tabs.close()
+    if (!closed) return
+    busyTabs.delete(closed.removed.id)
+    await restoreActiveTabView(closed.active)
+    appendTranscript('system', `Closed tab · ${closed.removed.session.sessionId}.`)
+  }
+
   let shuttingDown = false
   const shutdownTui = () => {
     if (shuttingDown) return
@@ -1520,10 +1650,39 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   renderer.keyInput.on(
     'keypress',
-    async (key: { name?: string; ctrl?: boolean; shift?: boolean; sequence?: string }) => {
+    async (key: { name?: string; ctrl?: boolean; shift?: boolean; alt?: boolean; sequence?: string }) => {
       // Ctrl+C exits cleanly after restoring the main terminal screen so the resume banner is visible
       if (key.ctrl && key.name === 'c') {
         shutdownTui()
+        return
+      }
+
+      // Tab management (Ctrl+T new, Ctrl+Tab / Ctrl+Shift+Tab cycle, Ctrl+W close, Alt+1..9 jump)
+      const anyModalOpen =
+        apiKeyModalBox.visible ||
+        questionModalBox.visible ||
+        Boolean(pendingApproval) ||
+        modelPickerBox.visible ||
+        sessionsModalBox.visible ||
+        settingsModalBox.visible
+      if (!anyModalOpen && key.ctrl && key.name === 't') {
+        await openNewTab().catch((err) => appendTranscript('error', (err as Error).message))
+        return
+      }
+      if (!anyModalOpen && key.ctrl && key.name === 'w') {
+        await closeActiveTab().catch((err) => appendTranscript('error', (err as Error).message))
+        return
+      }
+      if (!anyModalOpen && key.ctrl && key.name === 'tab') {
+        await cycleTab(key.shift ? -1 : 1).catch((err) =>
+          appendTranscript('error', (err as Error).message),
+        )
+        return
+      }
+      if (!anyModalOpen && key.alt && key.sequence && /^[1-9]$/.test(key.sequence)) {
+        await switchTab(Number(key.sequence) - 1).catch((err) =>
+          appendTranscript('error', (err as Error).message),
+        )
         return
       }
 
@@ -1912,8 +2071,10 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   )
 
   const executePrompt = async (text: string) => {
+    const targetTab = tabs.active
     appendTranscript('user', text)
     busy = true
+    busyTabs.add(targetTab.id)
     startLoader()
     refreshChrome()
     try {
@@ -1923,7 +2084,10 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         text,
         appState.pendingSkills,
       )
-      if (res.state) appState.session = res.state
+      if (res.state) {
+        appState.session = res.state
+        tabs.setSession(res.state)
+      }
       if (res.activeSkills) appState.activeSkills = res.activeSkills
       if (res.pendingSkills) appState.pendingSkills = res.pendingSkills
       if (res.shouldRedraw) {
@@ -1963,6 +2127,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       appendTranscript('error', (err as Error).message)
     } finally {
       busy = false
+      busyTabs.delete(targetTab.id)
       stopLoader()
       refreshChrome()
       if (!shuttingDown && queuedMessages.length > 0) {
@@ -1976,6 +2141,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     const text = (submitted ?? promptInput.value).trim()
     if (!text) return
     promptInput.value = ''
+    tabs.setDraft('')
     autoSuggest.reset()
     suggestBox.visible = false
 

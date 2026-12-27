@@ -75,6 +75,12 @@ export function parseCliArgs(argv: string[]): CliArgs {
 }
 
 export async function runCli(argv: string[] = process.argv.slice(2)): Promise<void> {
+  // Keep the terminal tab/window title as "kreeya" instead of the runtime ("bun").
+  try {
+    process.title = 'kreeya'
+  } catch {
+    // Ignore platforms that restrict process.title.
+  }
   const args = parseCliArgs(argv)
   if (args.showVersion) {
     process.stdout.write('kreeya 0.1.0\n')

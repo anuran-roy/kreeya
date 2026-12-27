@@ -181,11 +181,13 @@ export function formatResponsiveFooterBar(params: {
 
   const left = leftParts.join('  ·  ')
   const hints =
-    params.width >= 96
-      ? 'Tab suggest · Ctrl+, settings · Ctrl+L redraw'
-      : params.width >= 72
-        ? 'Ctrl+, settings · Ctrl+L redraw'
-        : ''
+    params.width >= 116
+      ? 'Tab suggest · Ctrl+T tab · Ctrl+, settings · Ctrl+L redraw'
+      : params.width >= 96
+        ? 'Tab suggest · Ctrl+, settings · Ctrl+L redraw'
+        : params.width >= 72
+          ? 'Ctrl+, settings · Ctrl+L redraw'
+          : ''
 
   const innerWidth = Math.max(20, params.width - 2)
   if (!hints) return truncateToWidth(left, innerWidth)
