@@ -831,8 +831,19 @@ describe('Runtime reliability fixes: non-interactive approvals, retries, edit un
                           id: `tc_${++tcSeq}`,
                           type: 'function',
                           function: {
+                            name: 'write_file',
+                            arguments: JSON.stringify({
+                              path: 'brand-new.ts',
+                              content: 'export const fresh = true\n',
+                            }),
+                          },
+                        },
+                        {
+                          id: `tc_${++tcSeq}`,
+                          type: 'function',
+                          function: {
                             name: 'git_commit',
-                            arguments: JSON.stringify({ message: 'subagent edit line 20' }),
+                            arguments: JSON.stringify({ message: 'subagent edit line 20 and add brand-new.ts' }),
                           },
                         },
                       ],
@@ -914,21 +925,64 @@ describe('Runtime reliability fixes: non-interactive approvals, retries, edit un
       await fs.rm(home, { recursive: true, force: true })
     })
 
-    // Case A + B combined: applySubagentChanges after restart 3-way merges line 20 with parent's line 1 edit!
+    // Case A + B + new committed file: applySubagentChanges after restart 3-way merges line 20
+    // with parent's line 1 edit AND brings in the child's newly committed brand-new.ts!
     const managed2 = daemon2.getSession('edge-1')!
     const applyRes = await managed2.applySubagentChanges(subId)
     expect(applyRes.conflicts).toEqual([])
     expect(applyRes.appliedFiles).toContain('shared.ts')
+    expect(applyRes.appliedFiles).toContain('brand-new.ts')
     const merged = await fs.readFile(path.join(sess.worktreePath, 'shared.ts'), 'utf8')
     expect(merged).toContain('export const line1 = 100')
     expect(merged).toContain('export const line20 = 200')
+    expect(await fs.readFile(path.join(sess.worktreePath, 'brand-new.ts'), 'utf8')).toBe(
+      'export const fresh = true\n',
+    )
+
+    // Verify git_commit did NOT commit the node_modules symlink into the subagent's commit
+    const subDetail = managed2.getSubagent(subId)
+    expect(subDetail).not.toBeNull()
+    const { stdout: committedNames } = await runHardenedGit(
+      path.join(home, 'scratch', subId, 'worktree'),
+      ['show', '--name-only', '--pretty=format:', 'HEAD'],
+    )
+    expect(committedNames.split('\n').map((l) => l.trim())).not.toContain('node_modules')
 
     // Now cleanup succeeds cleanly (changes have been applied)
     const client2 = new KreeyaIpcClient(daemon2.socketPath)
     const cleanAfterApply = await client2.cleanupSubagent('edge-1', subId)
     expect(cleanAfterApply.cleaned).toBe(true)
 
-    // Also verify applyWorktreeChanges handles uncommitted different-line 3-way merge directly
+    // Applying after cleanup MUST throw an error instead of silently succeeding
+    await expect(managed2.applySubagentChanges(subId)).rejects.toThrow(/already been cleaned up/i)
+
+    // Atomic /apply: overlapping conflict on line 5 of shared.ts leaves repoRoot completely untouched
+    // (no conflict markers in shared.ts, no UU index state, and no partial apply of brand-new.ts)
+    await fs.writeFile(
+      path.join(repo, 'shared.ts'),
+      multiLines.replace('export const line1 = 1', 'export const line1 = 999'),
+      'utf8',
+    )
+    await runHardenedGit(repo, ['add', 'shared.ts'])
+    await runHardenedGit(repo, ['commit', '-m', 'main conflicting edit on line 1'], {
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@local',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@local',
+    })
+    const conflictApply = await client2.slash('edge-1', '/apply')
+    expect(conflictApply.output).toContain('Refused to apply')
+    const mainSharedAfter = await fs.readFile(path.join(repo, 'shared.ts'), 'utf8')
+    expect(mainSharedAfter).not.toContain('<<<<<<<')
+    expect(mainSharedAfter).toContain('export const line1 = 999')
+    const { stdout: mainStatusAfter } = await runHardenedGit(repo, ['status', '--short'])
+    expect(mainStatusAfter).not.toContain('UU')
+    const brandNewInMain = await fs
+      .stat(path.join(repo, 'brand-new.ts'))
+      .then(() => true)
+      .catch(() => false)
+    expect(brandNewInMain).toBe(false)
+
     expect(typeof applyWorktreeChanges).toBe('function')
   })
 })

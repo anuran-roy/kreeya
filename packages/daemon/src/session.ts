@@ -2322,7 +2322,12 @@ export class ManagedSession {
     if (!rec) {
       throw new Error(`Unknown subagent: ${subagentId}`)
     }
-    if (rec.summary.mode !== 'isolated-write' || !rec.worktreeGitDir || !rec.baseSha || rec.worktreeCleaned) {
+    if (rec.worktreeCleaned) {
+      throw new Error(
+        `Subagent ${subagentId} worktree has already been cleaned up; cannot apply changes.`,
+      )
+    }
+    if (rec.summary.mode !== 'isolated-write' || !rec.worktreeGitDir || !rec.baseSha) {
       return { appliedFiles: [], skippedFiles: [], conflicts: [], cleanedUp: false }
     }
 

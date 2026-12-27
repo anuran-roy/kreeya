@@ -58,6 +58,37 @@ export async function runHardenedWorktreeGit(
   )
 }
 
+export async function runHardenedGitBuffer(
+  cwd: string,
+  args: string[],
+  env?: NodeJS.ProcessEnv,
+): Promise<{ stdout: Buffer; stderr: Buffer }> {
+  const { stdout, stderr } = await execFileAsync('git', [...HARDENED_GIT_FLAGS, ...args], {
+    cwd,
+    env: {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      ...env,
+    },
+    encoding: 'buffer',
+    maxBuffer: 25 * 1024 * 1024,
+  })
+  return { stdout, stderr }
+}
+
+export async function runHardenedWorktreeGitBuffer(
+  worktreeGitDir: string,
+  worktreePath: string,
+  args: string[],
+  env?: NodeJS.ProcessEnv,
+): Promise<{ stdout: Buffer; stderr: Buffer }> {
+  return runHardenedGitBuffer(
+    worktreePath,
+    ['--git-dir', worktreeGitDir, '--work-tree', worktreePath, ...args],
+    env,
+  )
+}
+
 export interface ApplyWorktreeChangesResult {
   appliedFiles: string[]
   skippedFiles: string[]
@@ -65,9 +96,12 @@ export interface ApplyWorktreeChangesResult {
 }
 
 /**
- * Single shared implementation for applying tracked diffs (3-way, idempotent) and
- * non-conflicting untracked files from a source worktree into a target git directory.
- * Used by both host `/apply` and `apply_subagent_changes` so the two paths never drift.
+ * Single shared, atomic implementation for applying tracked changes (including 3-way merges
+ * and newly committed files) and non-conflicting untracked files from a source worktree
+ * into a target git directory.
+ *
+ * All diffs and 3-way merges are computed in scratch space first (`git merge-file -p`);
+ * if ANY file conflicts, `targetDir` and its git index remain completely untouched.
  */
 export async function applyWorktreeChanges(opts: {
   sourceWorktreePath: string
@@ -87,29 +121,44 @@ export async function applyWorktreeChanges(opts: {
       ? runHardenedWorktreeGit(opts.sourceWorktreeGitDir, opts.sourceWorktreePath, args, env)
       : runHardenedGit(opts.sourceWorktreePath, args, env)
 
+  const runSrcGitBuf = (args: string[], env?: NodeJS.ProcessEnv) =>
+    opts.sourceWorktreeGitDir
+      ? runHardenedWorktreeGitBuffer(opts.sourceWorktreeGitDir, opts.sourceWorktreePath, args, env)
+      : runHardenedGitBuffer(opts.sourceWorktreePath, args, env)
+
   const runTargetGit = (args: string[], env?: NodeJS.ProcessEnv) =>
     opts.targetGitDir
       ? runHardenedWorktreeGit(opts.targetGitDir, opts.targetDir, args, env)
       : runHardenedGit(opts.targetDir, args, env)
 
-  // 1. Inspect new untracked files first; refuse to overwrite differing files or touch git control files
+  const runTargetGitBuf = (args: string[], env?: NodeJS.ProcessEnv) =>
+    opts.targetGitDir
+      ? runHardenedWorktreeGitBuffer(opts.targetGitDir, opts.targetDir, args, env)
+      : runHardenedGitBuffer(opts.targetDir, args, env)
+
+  const isBlockedControlFile = (rel: string): boolean => {
+    const norm = rel.replace(/\\/g, '/')
+    return (
+      norm === '.git' ||
+      norm.startsWith('.git/') ||
+      norm === '.gitattributes' ||
+      norm === '.gitmodules'
+    )
+  }
+
+  // 1. Plan untracked file copies in scratch space (no writes to targetDir yet)
   const { stdout: untrackedOut } = await runSrcGit([
     'ls-files',
     '--others',
     '--exclude-standard',
   ])
-  const untrackedToCopy: Array<{ rel: string; src: string; dst: string }> = []
+  const plannedCopies: Array<{ rel: string; src: string; dst: string }> = []
   for (const rel of untrackedOut.split('\n').map((l) => l.trim()).filter(Boolean)) {
     const normRel = rel.replace(/\\/g, '/')
     if (normRel === 'node_modules' || normRel.startsWith('node_modules/')) {
       continue
     }
-    if (
-      normRel === '.git' ||
-      normRel.startsWith('.git/') ||
-      normRel === '.gitattributes' ||
-      normRel === '.gitmodules'
-    ) {
+    if (isBlockedControlFile(normRel)) {
       conflicts.push(`${rel} (git control file blocked)`)
       continue
     }
@@ -128,111 +177,148 @@ export async function applyWorktreeChanges(opts: {
         conflicts.push(`${rel} (already exists in ${opts.targetDir} with different content)`)
       }
     } else {
-      untrackedToCopy.push({ rel, src, dst })
+      plannedCopies.push({ rel, src, dst })
     }
   }
 
-  if (conflicts.length > 0) {
-    return { appliedFiles, skippedFiles, conflicts }
-  }
-
-  // 2. Write tracked changes to a temporary tree in the shared object store so git apply --3way
-  //    and git merge-file have both ancestor and target blobs available for true 3-way merges.
+  // 2. Snapshot source tracked state into a temporary tree in the shared git object store
+  //    so both base and target blobs are readable via `git show` for scratch-space 3-way merges.
   const diffBase = opts.baseSha || (await runTargetGit(['rev-parse', 'HEAD'])).stdout.trim()
   const tmpIndex = path.join(opts.scratchDir, `apply-idx-${crypto.randomUUID().slice(0, 8)}`)
-  let diffTreeRef: string | null = null
-  let diffArgs = ['diff', '--binary', diffBase, '--', '.', ':!node_modules']
-  let nameArgs = ['diff', '--name-only', diffBase, '--', '.', ':!node_modules']
+  let diffTreeRef = 'HEAD'
   try {
     const idxEnv = { GIT_INDEX_FILE: tmpIndex }
     await runSrcGit(['read-tree', 'HEAD'], idxEnv)
-    await runSrcGit(['add', '-u'], idxEnv)
+    await runSrcGit(['add', '-u', '--', '.', ':!node_modules'], idxEnv)
     const { stdout: treeShaRaw } = await runSrcGit(['write-tree'], idxEnv)
-    const treeSha = treeShaRaw.trim()
-    if (treeSha) {
-      diffTreeRef = treeSha
-      diffArgs = ['diff', '--binary', diffBase, treeSha, '--', '.', ':!node_modules']
-      nameArgs = ['diff', '--name-only', diffBase, treeSha, '--', '.', ':!node_modules']
+    if (treeShaRaw.trim()) {
+      diffTreeRef = treeShaRaw.trim()
     }
-  } catch {
-    // Fall back to working-tree diff if temp tree creation fails
   } finally {
     await fs.rm(tmpIndex, { force: true }).catch(() => {})
   }
 
-  const { stdout: patch } = await runSrcGit(diffArgs)
-  if (patch.trim()) {
-    const tmpPatch = path.join(
-      opts.scratchDir,
-      `${opts.patchPrefix ?? 'apply'}-${Date.now()}-${crypto.randomUUID().slice(0, 6)}.patch`,
-    )
-    await fs.writeFile(tmpPatch, patch, 'utf8')
-    try {
-      const alreadyApplied = await runTargetGit(['apply', '--reverse', '--check', tmpPatch])
-        .then(() => true)
-        .catch(() => false)
+  const { stdout: statusOut } = await runSrcGit([
+    'diff',
+    '--name-status',
+    '--no-renames',
+    diffBase,
+    diffTreeRef,
+    '--',
+    '.',
+    ':!node_modules',
+  ])
 
-      const { stdout: statOut } = await runSrcGit(nameArgs)
-      const touched = statOut
-        .split('\n')
-        .map((l) => l.trim())
-        .filter((l) => Boolean(l) && l !== 'node_modules' && !l.startsWith('node_modules/'))
+  const plannedWrites: Array<{ rel: string; dst: string; content: Buffer }> = []
+  const plannedDeletes: Array<{ rel: string; dst: string }> = []
 
-      if (alreadyApplied) {
-        skippedFiles.push(...touched)
+  for (const rawLine of statusOut.split('\n')) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const tabIdx = line.indexOf('\t')
+    if (tabIdx === -1) continue
+    const status = line.slice(0, tabIdx).trim()
+    const rel = line.slice(tabIdx + 1).trim()
+    if (!rel || rel === 'node_modules' || rel.startsWith('node_modules/')) continue
+    if (isBlockedControlFile(rel)) {
+      conflicts.push(`${rel} (git control file blocked)`)
+      continue
+    }
+
+    const dst = path.join(opts.targetDir, rel)
+    const oursBuf = await fs.readFile(dst).catch(() => null)
+
+    if (status === 'A') {
+      const { stdout: theirsBuf } = await runSrcGitBuf(['show', `${diffTreeRef}:${rel}`])
+      if (oursBuf === null) {
+        plannedWrites.push({ rel, dst, content: theirsBuf })
+      } else if (Buffer.compare(oursBuf, theirsBuf) === 0) {
+        skippedFiles.push(rel)
       } else {
-        const appliedCleanly = await runTargetGit([
-          'apply',
-          '--3way',
-          '--whitespace=nowarn',
-          tmpPatch,
-        ])
-          .then(() => true)
-          .catch(() => false)
+        conflicts.push(`${rel} (newly added file already exists in ${opts.targetDir} with different content)`)
+      }
+      continue
+    }
 
-        if (appliedCleanly) {
-          appliedFiles.push(...touched)
-        } else if (diffTreeRef) {
-          // Target working tree has uncommitted edits on the same file(s):
-          // perform a true 3-way merge via `git merge-file` per file.
-          for (const rel of touched) {
-            const targetFile = path.join(opts.targetDir, rel)
-            const baseTmp = path.join(opts.scratchDir, `merge-base-${crypto.randomUUID().slice(0, 8)}`)
-            const theirsTmp = path.join(opts.scratchDir, `merge-theirs-${crypto.randomUUID().slice(0, 8)}`)
-            try {
-              const [{ stdout: baseContent }, { stdout: theirsContent }] = await Promise.all([
-                runSrcGit(['show', `${diffBase}:${rel}`]),
-                runSrcGit(['show', `${diffTreeRef}:${rel}`]),
-              ])
-              await fs.writeFile(baseTmp, baseContent, 'utf8')
-              await fs.writeFile(theirsTmp, theirsContent, 'utf8')
-              const oursBackup = await fs.readFile(targetFile, 'utf8')
-              try {
-                await runTargetGit(['merge-file', targetFile, baseTmp, theirsTmp])
-                appliedFiles.push(rel)
-              } catch {
-                // Overlapping conflict: restore targetFile cleanly and report conflict
-                await fs.writeFile(targetFile, oursBackup, 'utf8')
-                conflicts.push(`${rel} (overlapping 3-way merge conflict)`)
-              }
-            } catch {
-              conflicts.push(`${rel} (failed to 3-way merge)`)
-            } finally {
-              await fs.rm(baseTmp, { force: true }).catch(() => {})
-              await fs.rm(theirsTmp, { force: true }).catch(() => {})
-            }
-          }
+    if (status === 'D') {
+      if (oursBuf === null) {
+        skippedFiles.push(rel)
+      } else {
+        const { stdout: baseBuf } = await runSrcGitBuf(['show', `${diffBase}:${rel}`])
+        if (Buffer.compare(oursBuf, baseBuf) === 0) {
+          plannedDeletes.push({ rel, dst })
         } else {
-          throw new Error('Failed to apply patch cleanly')
+          conflicts.push(`${rel} (deleted in worktree but modified in ${opts.targetDir})`)
         }
       }
+      continue
+    }
+
+    // Modified (M / T)
+    const [{ stdout: baseBuf }, { stdout: theirsBuf }] = await Promise.all([
+      runSrcGitBuf(['show', `${diffBase}:${rel}`]),
+      runSrcGitBuf(['show', `${diffTreeRef}:${rel}`]),
+    ])
+
+    if (oursBuf === null) {
+      conflicts.push(`${rel} (modified in worktree but deleted in ${opts.targetDir})`)
+      continue
+    }
+    if (Buffer.compare(oursBuf, theirsBuf) === 0) {
+      skippedFiles.push(rel)
+      continue
+    }
+    if (Buffer.compare(oursBuf, baseBuf) === 0) {
+      plannedWrites.push({ rel, dst, content: theirsBuf })
+      continue
+    }
+
+    // Both target and source modified this file: run 3-way merge completely in scratch space
+    const mergeId = crypto.randomUUID().slice(0, 8)
+    const oursTmp = path.join(opts.scratchDir, `merge-ours-${mergeId}`)
+    const baseTmp = path.join(opts.scratchDir, `merge-base-${mergeId}`)
+    const theirsTmp = path.join(opts.scratchDir, `merge-theirs-${mergeId}`)
+    try {
+      await Promise.all([
+        fs.writeFile(oursTmp, oursBuf),
+        fs.writeFile(baseTmp, baseBuf),
+        fs.writeFile(theirsTmp, theirsBuf),
+      ])
+      const { stdout: mergedBuf } = await runTargetGitBuf([
+        'merge-file',
+        '-p',
+        oursTmp,
+        baseTmp,
+        theirsTmp,
+      ])
+      plannedWrites.push({ rel, dst, content: mergedBuf })
+    } catch {
+      conflicts.push(`${rel} (overlapping 3-way merge conflict)`)
     } finally {
-      await fs.rm(tmpPatch, { force: true }).catch(() => {})
+      await Promise.all([
+        fs.rm(oursTmp, { force: true }).catch(() => {}),
+        fs.rm(baseTmp, { force: true }).catch(() => {}),
+        fs.rm(theirsTmp, { force: true }).catch(() => {}),
+      ])
     }
   }
 
-  // 3. Copy non-conflicting untracked files
-  for (const item of untrackedToCopy) {
+  // 3. Atomic gate: if ANY conflict occurred, abort without touching targetDir or its git index
+  if (conflicts.length > 0) {
+    return { appliedFiles: [], skippedFiles: [], conflicts }
+  }
+
+  // 4. Commit all planned writes, deletes, and untracked copies cleanly
+  for (const w of plannedWrites) {
+    await fs.mkdir(path.dirname(w.dst), { recursive: true })
+    await fs.writeFile(w.dst, w.content)
+    appliedFiles.push(w.rel)
+  }
+  for (const d of plannedDeletes) {
+    await fs.rm(d.dst, { force: true })
+    appliedFiles.push(d.rel)
+  }
+  for (const item of plannedCopies) {
     await fs.mkdir(path.dirname(item.dst), { recursive: true })
     await fs.copyFile(item.src, item.dst)
     appliedFiles.push(item.rel)
@@ -241,7 +327,7 @@ export async function applyWorktreeChanges(opts: {
   return {
     appliedFiles: [...new Set(appliedFiles)],
     skippedFiles: [...new Set(skippedFiles)],
-    conflicts,
+    conflicts: [],
   }
 }
 

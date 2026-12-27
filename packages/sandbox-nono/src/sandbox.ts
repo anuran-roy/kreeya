@@ -1,4 +1,5 @@
 import { ChildProcess, execFileSync, spawn } from 'node:child_process'
+import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { Context, Service } from 'cordis'
@@ -52,7 +53,10 @@ export function buildNonoArgs(
     spec.parentGitDir,
   ]
 
+  const seenRo = new Set<string>([spec.parentGitDir])
   for (const roPath of spec.extraReadPaths ?? []) {
+    if (!roPath || seenRo.has(roPath)) continue
+    seenRo.add(roPath)
     args.push('--read', roPath)
   }
 
@@ -87,15 +91,56 @@ export function buildNonoArgs(
 
 function probeNonoSupportsMemoryFlag(nonoBin: string): boolean {
   try {
-    const out = execFileSync(nonoBin, ['run', '--help'], {
-      encoding: 'utf8',
-      timeout: 2_000,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    return /(^|\s)--memory(\s|=|,|$)/m.test(out)
+    execFileSync(
+      nonoBin,
+      ['run', '--silent', '--no-diagnostics', '--block-net', '--memory', '256M', '--', '/bin/sh', '-c', 'true'],
+      {
+        timeout: 3_000,
+        stdio: 'ignore',
+      },
+    )
+    return true
   } catch {
     return false
   }
+}
+
+export function detectToolchainReadPaths(): string[] {
+  const roots = new Set<string>()
+  const home = os.homedir()
+  const candidates = [process.execPath]
+  for (const bin of ['node', 'bun', 'pnpm']) {
+    try {
+      const resolved = execFileSync('/usr/bin/which', [bin], {
+        encoding: 'utf8',
+        timeout: 1_000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim()
+      if (resolved) candidates.push(resolved)
+    } catch {
+      // Binary not installed
+    }
+  }
+  for (const binPath of candidates) {
+    try {
+      const real = fs.realpathSync(binPath)
+      const binDir = path.dirname(real)
+      const prefix = path.basename(binDir) === 'bin' ? path.dirname(binDir) : binDir
+      if (
+        prefix !== '/' &&
+        prefix !== '/usr' &&
+        prefix !== '/usr/local' &&
+        prefix !== '/bin' &&
+        prefix !== '/sbin' &&
+        prefix !== home
+      ) {
+        roots.add(prefix)
+      }
+    } catch {
+      // Ignore unresolvable binary
+    }
+  }
+  return [...roots]
 }
 
 export class NonoCliSandbox extends Service {
@@ -104,6 +149,7 @@ export class NonoCliSandbox extends Service {
   private readonly nonoBin: string
   private readonly supportsDenyFlag: boolean
   private readonly supportsMemoryFlag: boolean
+  private readonly toolchainReadPaths: string[]
 
   constructor(ctx: Context, opts: NonoCliSandboxOptions = {}) {
     super(ctx, 'sandbox')
@@ -114,6 +160,7 @@ export class NonoCliSandbox extends Service {
     this.supportsDenyFlag = opts.supportsDenyFlag ?? false
     this.supportsMemoryFlag =
       opts.supportsMemoryFlag ?? (this.isLinux ? probeNonoSupportsMemoryFlag(this.nonoBin) : false)
+    this.toolchainReadPaths = detectToolchainReadPaths()
   }
 
   activePidsForSession(sessionId: string): number[] {
@@ -147,11 +194,17 @@ export class NonoCliSandbox extends Service {
     const tmpDir = path.join(spec.scratchRoot, 'tmp')
     const cacheDir = path.join(spec.scratchRoot, 'cache')
 
-    const args = buildNonoArgs(spec, {
-      isLinux: this.isLinux,
-      supportsDenyFlag: this.supportsDenyFlag,
-      supportsMemoryFlag: this.supportsMemoryFlag,
-    })
+    const args = buildNonoArgs(
+      {
+        ...spec,
+        extraReadPaths: [...(spec.extraReadPaths ?? []), ...this.toolchainReadPaths],
+      },
+      {
+        isLinux: this.isLinux,
+        supportsDenyFlag: this.supportsDenyFlag,
+        supportsMemoryFlag: this.supportsMemoryFlag,
+      },
+    )
 
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH,
