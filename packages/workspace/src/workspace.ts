@@ -346,6 +346,129 @@ export interface SessionWorkspacePaths {
 }
 
 /**
+ * Discovers workspace package relative paths from `pnpm-workspace.yaml` and/or `package.json` `workspaces`.
+ */
+async function discoverWorkspacePackageDirs(repoRoot: string): Promise<string[]> {
+  const patterns: string[] = []
+  const canonicalRepo = await fs.realpath(repoRoot).catch(() => path.resolve(repoRoot))
+
+  // 1. pnpm-workspace.yaml
+  const pnpmWsRaw = await fs.readFile(path.join(repoRoot, 'pnpm-workspace.yaml'), 'utf8').catch(() => null)
+  if (pnpmWsRaw) {
+    let inPackages = false
+    for (const rawLine of pnpmWsRaw.split('\n')) {
+      const stripped = rawLine.replace(/#.*$/, '')
+      const trimmed = stripped.trim()
+      if (!trimmed) continue
+      if (/^packages\s*:\s*$/.test(trimmed)) {
+        inPackages = true
+        continue
+      }
+      if (inPackages) {
+        if (/^[a-zA-Z0-9_-]+\s*:/.test(trimmed) && !trimmed.startsWith('-')) {
+          inPackages = false
+          continue
+        }
+        const m = /^-\s*['"]?([^'"]+)['"]?\s*$/.exec(trimmed)
+        if (m && m[1] && !m[1].startsWith('!')) {
+          patterns.push(m[1].trim())
+        }
+      }
+    }
+  }
+
+  // 2. package.json workspaces
+  const pkgJsonRaw = await fs.readFile(path.join(repoRoot, 'package.json'), 'utf8').catch(() => null)
+  if (pkgJsonRaw) {
+    try {
+      const parsed = JSON.parse(pkgJsonRaw) as { workspaces?: string[] | { packages?: string[] } }
+      const ws = Array.isArray(parsed.workspaces)
+        ? parsed.workspaces
+        : Array.isArray(parsed.workspaces?.packages)
+          ? parsed.workspaces.packages
+          : []
+      for (const p of ws) {
+        if (typeof p === 'string' && p.trim() && !p.trim().startsWith('!')) {
+          patterns.push(p.trim())
+        }
+      }
+    } catch {
+      // ignore invalid package.json
+    }
+  }
+
+  const dirs = new Set<string>()
+
+  const addIfInsideRepo = async (absDir: string) => {
+    const stat = await fs.stat(absDir).catch(() => null)
+    if (!stat?.isDirectory()) return
+    const real = await fs.realpath(absDir).catch(() => null)
+    if (!real) return
+    if (real !== canonicalRepo && !real.startsWith(`${canonicalRepo}${path.sep}`)) return
+    const rel = path.relative(canonicalRepo, real)
+    if (rel && !rel.startsWith('..')) {
+      dirs.add(rel)
+    }
+  }
+
+  const walkDirs = async (base: string, depth = 0) => {
+    if (depth > 4) return
+    const entries = await fs.readdir(base, { withFileTypes: true }).catch(() => [])
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      if (entry.name === 'node_modules' || entry.name === '.git') continue
+      const full = path.join(base, entry.name)
+      await addIfInsideRepo(full)
+      await walkDirs(full, depth + 1)
+    }
+  }
+
+  for (const rawPattern of patterns) {
+    const pat = rawPattern.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '')
+    if (!pat || pat.includes('..')) continue
+    if (pat.endsWith('/**')) {
+      const base = path.resolve(repoRoot, pat.slice(0, -3))
+      await walkDirs(base)
+    } else if (pat.endsWith('/*')) {
+      const base = path.resolve(repoRoot, pat.slice(0, -2))
+      const entries = await fs.readdir(base, { withFileTypes: true }).catch(() => [])
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name === 'node_modules' || entry.name === '.git') continue
+        await addIfInsideRepo(path.join(base, entry.name))
+      }
+    } else if (!pat.includes('*')) {
+      await addIfInsideRepo(path.resolve(repoRoot, pat))
+    }
+  }
+
+  return Array.from(dirs).sort()
+}
+
+/**
+ * Collects host `node_modules` directories (root + monorepo workspace packages) for read-only mounting.
+ */
+async function collectHostNodeModulesPaths(repoRoot: string): Promise<Array<{ relPkg: string; realNm: string }>> {
+  const results: Array<{ relPkg: string; realNm: string }> = []
+  const seen = new Set<string>()
+  const relDirs = ['', ...(await discoverWorkspacePackageDirs(repoRoot))]
+
+  for (const relPkg of relDirs) {
+    const nm = relPkg ? path.join(repoRoot, relPkg, 'node_modules') : path.join(repoRoot, 'node_modules')
+    const hasNm = await fs
+      .stat(nm)
+      .then((s) => s.isDirectory())
+      .catch(() => false)
+    if (!hasNm) continue
+    const realNm = await fs.realpath(nm).catch(() => nm)
+    if (seen.has(realNm)) continue
+    seen.add(realNm)
+    results.push({ relPkg, realNm })
+  }
+
+  return results
+}
+
+/**
  * Copies ignored/local files listed in `<repoRoot>/.worktreeinclude` (e.g. `.env`, `.npmrc`)
  * into a freshly provisioned worktree, rejecting path traversal, escaping symlinks, and `.git*`.
  */
@@ -384,19 +507,17 @@ async function hydrateWorktreeExtras(repoRoot: string, worktreePath: string): Pr
     }
   }
 
-  // 2. Link host repo node_modules into the worktree and mount it read-only in nono
-  const repoNodeModules = path.join(repoRoot, 'node_modules')
-  const wtNodeModules = path.join(worktreePath, 'node_modules')
-  const hasRepoNodeModules = await fs
-    .stat(repoNodeModules)
-    .then((s) => s.isDirectory())
-    .catch(() => false)
-  if (hasRepoNodeModules) {
-    const realNodeModules = await fs.realpath(repoNodeModules).catch(() => repoNodeModules)
-    extraReadPaths.push(realNodeModules)
+  // 2. Link host repo root & workspace package node_modules into the worktree and mount each read-only in nono
+  const hostNodeModules = await collectHostNodeModulesPaths(repoRoot)
+  for (const { relPkg, realNm } of hostNodeModules) {
+    extraReadPaths.push(realNm)
+    const wtPkgDir = relPkg ? path.join(worktreePath, relPkg) : worktreePath
+    const wtPkgExists = await fs.stat(wtPkgDir).then((s) => s.isDirectory()).catch(() => false)
+    if (!wtPkgExists) continue
+    const wtNodeModules = path.join(wtPkgDir, 'node_modules')
     const wtHasNodeModules = await fs.lstat(wtNodeModules).then(() => true).catch(() => false)
     if (!wtHasNodeModules) {
-      await fs.symlink(realNodeModules, wtNodeModules, 'dir').catch(() => {})
+      await fs.symlink(realNm, wtNodeModules, 'dir').catch(() => {})
     }
   }
 
@@ -449,11 +570,8 @@ export class WorkspaceService extends Service {
 
     if (readOnly) {
       worktreePath = opts.existingWorktreePath ?? opts.repoRoot
-      const repoNodeModules = path.join(opts.repoRoot, 'node_modules')
-      const hasNm = await fs.stat(repoNodeModules).then((s) => s.isDirectory()).catch(() => false)
-      if (hasNm) {
-        extraReadPaths.push(await fs.realpath(repoNodeModules).catch(() => repoNodeModules))
-      }
+      const hostNodeModules = await collectHostNodeModulesPaths(opts.repoRoot)
+      extraReadPaths.push(...hostNodeModules.map((h) => h.realNm))
     } else if (opts.existingWorktreePath) {
       worktreePath = opts.existingWorktreePath
       extraReadPaths = await hydrateWorktreeExtras(opts.repoRoot, worktreePath)
