@@ -410,4 +410,279 @@ describe('/agents dialog and read-only subagent progress view', () => {
     const overrideCall = seenModelsByPrompt.find((e) => e.prompt === 'CHILD_OVERRIDE')
     expect(overrideCall?.model).toBe('child-fast-model')
   })
+
+  it('returns worktree & diff details from spawn_subagent, supports multi-turn message_subagent, applies changes via apply_subagent_changes, and cleans up on session close', async () => {
+    const repo = await initTempGitRepo()
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-submsg-home-'))
+
+    const captured: { spawnPayload: Record<string, unknown> | null } = { spawnPayload: null }
+    let childTurn2SawPriorHistory = false
+    let tcSeq = 0
+
+    const mockLlm = http.createServer((req, res) => {
+      if (req.url === '/v1/chat/completions') {
+        let body = ''
+        req.on('data', (c) => {
+          body += c.toString('utf8')
+        })
+        req.on('end', () => {
+          const parsed = JSON.parse(body) as {
+            messages: Array<{ role: string; content: string }>
+          }
+          const lastMsg = parsed.messages[parsed.messages.length - 1]
+
+          // Parent Turn 1: spawn isolated-write subagent
+          if (lastMsg.role === 'user' && lastMsg.content === 'RUN_MULTI_TURN_SUBAGENT') {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      content: '',
+                      tool_calls: [
+                        {
+                          id: `tc_${++tcSeq}`,
+                          type: 'function',
+                          function: {
+                            name: 'spawn_subagent',
+                            arguments: JSON.stringify({
+                              task: 'CHILD_STEP_1',
+                              mode: 'isolated-write',
+                              role: 'coder',
+                            }),
+                          },
+                        },
+                      ],
+                    },
+                    finish_reason: 'tool_calls',
+                  },
+                ],
+                usage: { prompt_tokens: 10, completion_tokens: 5 },
+              }),
+            )
+            return
+          }
+
+          // Child Turn 1: write a new file and edit README.md
+          if (lastMsg.role === 'user' && lastMsg.content === 'CHILD_STEP_1') {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      content: '',
+                      tool_calls: [
+                        {
+                          id: `tc_${++tcSeq}`,
+                          type: 'function',
+                          function: {
+                            name: 'write_file',
+                            arguments: JSON.stringify({
+                              path: 'sub-note.txt',
+                              content: 'draft-v1\n',
+                            }),
+                          },
+                        },
+                        {
+                          id: `tc_${++tcSeq}`,
+                          type: 'function',
+                          function: {
+                            name: 'edit_file',
+                            arguments: JSON.stringify({
+                              path: 'README.md',
+                              target: '# Agents Test',
+                              replacement: '# Agents Test (updated by subagent)',
+                            }),
+                          },
+                        },
+                      ],
+                    },
+                    finish_reason: 'tool_calls',
+                  },
+                ],
+                usage: { prompt_tokens: 10, completion_tokens: 5 },
+              }),
+            )
+            return
+          }
+
+          // Parent receives spawn_subagent result -> send follow-up via message_subagent
+          if (lastMsg.role === 'tool' && lastMsg.content.includes('"worktreePath"')) {
+            const payload = JSON.parse(lastMsg.content) as Record<string, unknown>
+            if (!captured.spawnPayload) {
+              captured.spawnPayload = payload
+              res.writeHead(200, { 'content-type': 'application/json' })
+              res.end(
+                JSON.stringify({
+                  choices: [
+                    {
+                      message: {
+                        content: '',
+                        tool_calls: [
+                          {
+                            id: `tc_${++tcSeq}`,
+                            type: 'function',
+                            function: {
+                              name: 'message_subagent',
+                              arguments: JSON.stringify({
+                                subagentId: payload.sessionId,
+                                message: 'CHILD_STEP_2',
+                              }),
+                            },
+                          },
+                        ],
+                      },
+                      finish_reason: 'tool_calls',
+                    },
+                  ],
+                  usage: { prompt_tokens: 10, completion_tokens: 5 },
+                }),
+              )
+              return
+            }
+
+            // Second tool result (from message_subagent) -> call apply_subagent_changes
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      content: '',
+                      tool_calls: [
+                        {
+                          id: `tc_${++tcSeq}`,
+                          type: 'function',
+                          function: {
+                            name: 'apply_subagent_changes',
+                            arguments: JSON.stringify({
+                              subagentId: payload.sessionId,
+                            }),
+                          },
+                        },
+                      ],
+                    },
+                    finish_reason: 'tool_calls',
+                  },
+                ],
+                usage: { prompt_tokens: 10, completion_tokens: 5 },
+              }),
+            )
+            return
+          }
+
+          // Child Turn 2: verify prior history is present and update sub-note.txt in the SAME worktree
+          if (lastMsg.role === 'user' && lastMsg.content === 'CHILD_STEP_2') {
+            childTurn2SawPriorHistory = parsed.messages.some(
+              (m) => m.role === 'user' && m.content.includes('CHILD_STEP_1'),
+            )
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      content: '',
+                      tool_calls: [
+                        {
+                          id: `tc_${++tcSeq}`,
+                          type: 'function',
+                          function: {
+                            name: 'edit_file',
+                            arguments: JSON.stringify({
+                              path: 'sub-note.txt',
+                              target: 'draft-v1',
+                              replacement: 'final-v2',
+                            }),
+                          },
+                        },
+                      ],
+                    },
+                    finish_reason: 'tool_calls',
+                  },
+                ],
+                usage: { prompt_tokens: 10, completion_tokens: 5 },
+              }),
+            )
+            return
+          }
+
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              choices: [{ message: { content: `DONE: ${lastMsg.content}` }, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 10, completion_tokens: 4 },
+            }),
+          )
+        })
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise<void>((resolve) => mockLlm.listen(0, '127.0.0.1', () => resolve()))
+    const port = (mockLlm.address() as { port: number }).port
+
+    const daemon = new KreeyaDaemon({ kreeyaHome: home, repoRoot: repo })
+    daemon.llm.registerModel({
+      id: 'openrouter/multi-sub',
+      provider: 'openrouter',
+      api: 'openai-completions',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      authRef: 'openrouter',
+      contextWindow: 128_000,
+      maxOutputTokens: 4096,
+      supportsThinking: false,
+      cacheStyle: 'auto-prefix',
+      pricingPerMTok: { input: 1, output: 2 },
+    })
+    await daemon.start()
+    cleanups.push(async () => {
+      await daemon.stop()
+      await new Promise<void>((resolve) => mockLlm.close(() => resolve()))
+      await fs.rm(repo, { recursive: true, force: true })
+      await fs.rm(home, { recursive: true, force: true })
+    })
+
+    const client = new KreeyaIpcClient(daemon.socketPath)
+    await client.setAuth('openrouter', 'sk-or-v1-testkey12345')
+    await client.configPatch('global', { preferences: { model: 'openrouter/multi-sub' } }, repo)
+    const session = await client.createSession(repo, 'submsg-root')
+    await client.slash('submsg-root', '/trust')
+
+    const res = await client.sendPrompt('submsg-root', 'RUN_MULTI_TURN_SUBAGENT')
+
+    // 1. spawn_subagent returned worktreePath, changedFiles, untrackedFiles, diff, model
+    expect(captured.spawnPayload).not.toBeNull()
+    expect(typeof captured.spawnPayload?.worktreePath).toBe('string')
+    expect(captured.spawnPayload?.changedFiles).toEqual(['README.md'])
+    expect(captured.spawnPayload?.untrackedFiles).toEqual(['sub-note.txt'])
+    expect(String(captured.spawnPayload?.diff)).toContain('updated by subagent')
+    expect(captured.spawnPayload?.model).toBe('openrouter/multi-sub')
+
+    // 2. Child Turn 2 saw prior conversation history and edited sub-note.txt in the SAME worktree
+    expect(childTurn2SawPriorHistory).toBe(true)
+
+    // 3. apply_subagent_changes merged both README.md and updated sub-note.txt into parent worktree
+    expect(res.response).toContain('README.md')
+    expect(res.response).toContain('sub-note.txt')
+    expect(await fs.readFile(path.join(session.worktreePath, 'README.md'), 'utf8')).toContain(
+      'updated by subagent',
+    )
+    expect(await fs.readFile(path.join(session.worktreePath, 'sub-note.txt'), 'utf8')).toBe(
+      'final-v2\n',
+    )
+
+    // 4. Child worktree is retained while parent session is open, and cleaned up on closeSession
+    const childWt = String(captured.spawnPayload?.worktreePath)
+    expect(await fs.stat(childWt).then((s) => s.isDirectory())).toBe(true)
+    await client.closeSession('submsg-root')
+    const existsAfterClose = await fs
+      .stat(childWt)
+      .then(() => true)
+      .catch(() => false)
+    expect(existsAfterClose).toBe(false)
+  })
 })

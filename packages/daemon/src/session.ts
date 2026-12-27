@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { Context } from 'cordis'
@@ -32,7 +33,7 @@ import { DiscoveredSkill, SessionSkillsService, SkillRootSpec } from '@kreeya/sk
 import { spawnSubagent, SubagentResult, SubagentSpec } from '@kreeya/subagent'
 import { SessionToolsService, ShellToolOutput } from '@kreeya/tools'
 import { ReviewCycleOutcome, ReviewCycleRunners, ReviewCycleSpec } from '@kreeya/workflow-review'
-import { WorkspaceService } from '@kreeya/workspace'
+import { runHardenedWorktreeGit, WorkspaceService } from '@kreeya/workspace'
 
 export interface ToolDiffPayload {
   tool: 'edit_file' | 'write_file'
@@ -60,6 +61,12 @@ export interface TurnContext {
   onStreamDelta?: (kind: 'text' | 'thinking', text: string) => void
   onToolDiff?: (payload: ToolDiffPayload) => void
   spawnChild?: (spec: SubagentSpec) => Promise<SubagentResult>
+  messageChild?: (subagentId: string, message: string) => Promise<SubagentResult>
+  applyChildChanges?: (subagentId: string) => Promise<{
+    appliedFiles: string[]
+    skippedFiles: string[]
+    conflicts: string[]
+  }>
 }
 
 export type TurnHandler = (ctx: TurnContext) => Promise<string>
@@ -250,7 +257,7 @@ function buildLlmToolsForSession(
     defs.push({
       name: 'spawn_subagent',
       description:
-        'Spawn a depth-limited isolated sub-agent to research the codebase (mode="readonly") or implement changes in its own isolated git worktree (mode="isolated-write").',
+        'Spawn a depth-limited isolated sub-agent to research the codebase (mode="readonly") or implement changes in its own isolated git worktree (mode="isolated-write"). Returns sessionId, worktreePath, changedFiles, untrackedFiles, diff, and finalOutput; the sub-agent and its worktree stay alive so you can follow up with message_subagent or merge via apply_subagent_changes.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -274,6 +281,44 @@ function buildLlmToolsForSession(
         required: ['task'],
       },
     })
+
+    defs.push({
+      name: 'message_subagent',
+      description:
+        'Send a follow-up message to an existing sub-agent spawned in this session, continuing its conversation history inside the same worktree.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          subagentId: {
+            type: 'string',
+            description: 'The sessionId returned by a previous spawn_subagent call.',
+          },
+          message: {
+            type: 'string',
+            description: 'Follow-up instruction or question for the sub-agent.',
+          },
+        },
+        required: ['subagentId', 'message'],
+      },
+    })
+
+    if (trusted) {
+      defs.push({
+        name: 'apply_subagent_changes',
+        description:
+          'Apply tracked diffs (3-way) and new untracked files from an isolated-write sub-agent worktree into your main session worktree without overwriting conflicting files.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            subagentId: {
+              type: 'string',
+              description: 'The sessionId of the isolated-write sub-agent whose changes to apply.',
+            },
+          },
+          required: ['subagentId'],
+        },
+      })
+    }
   }
 
   return defs
@@ -355,6 +400,12 @@ async function executeLlmToolCall(
     sessionCtx: Context
     isRepoTrusted: boolean
     spawnChild?: (spec: SubagentSpec) => Promise<SubagentResult>
+    messageChild?: (subagentId: string, message: string) => Promise<SubagentResult>
+    applyChildChanges?: (subagentId: string) => Promise<{
+      appliedFiles: string[]
+      skippedFiles: string[]
+      conflicts: string[]
+    }>
   },
 ): Promise<{ output: string; isError: boolean }> {
   try {
@@ -528,11 +579,69 @@ async function executeLlmToolCall(
           output: JSON.stringify({
             sessionId: sub.sessionId,
             mode,
-            interrupted: sub.interrupted,
+            role,
+            model: sub.model,
+            worktreePath: sub.worktreePath,
+            baseSha: sub.baseSha,
+            changedFiles: sub.changedFiles,
+            untrackedFiles: sub.untrackedFiles,
+            diff: sub.diff,
+            patchPath: sub.patchPath,
             patchRef: sub.patchRef,
+            interrupted: sub.interrupted,
             finalOutput: sub.finalOutput.slice(0, 32_000),
           }),
           isError: sub.interrupted,
+        }
+      }
+      case 'message_subagent': {
+        if (!extraCtx?.messageChild) {
+          return { output: 'Sub-agent messaging is not available at this depth.', isError: true }
+        }
+        const subagentId = String(input.subagentId ?? '').trim()
+        const message = String(input.message ?? '').trim()
+        if (!subagentId || !message) {
+          return {
+            output: 'message_subagent requires non-empty subagentId and message.',
+            isError: true,
+          }
+        }
+        const sub = await extraCtx.messageChild(subagentId, message)
+        return {
+          output: JSON.stringify({
+            sessionId: sub.sessionId,
+            model: sub.model,
+            worktreePath: sub.worktreePath,
+            baseSha: sub.baseSha,
+            changedFiles: sub.changedFiles,
+            untrackedFiles: sub.untrackedFiles,
+            diff: sub.diff,
+            patchPath: sub.patchPath,
+            interrupted: sub.interrupted,
+            finalOutput: sub.finalOutput.slice(0, 32_000),
+          }),
+          isError: sub.interrupted,
+        }
+      }
+      case 'apply_subagent_changes': {
+        if (extraCtx && !extraCtx.isRepoTrusted) {
+          return {
+            output:
+              '[untrusted-workspace] Applying subagent changes is disabled until the user runs /trust.',
+            isError: true,
+          }
+        }
+        if (!extraCtx?.applyChildChanges) {
+          return { output: 'apply_subagent_changes is not available in this session.', isError: true }
+        }
+        const subagentId = String(input.subagentId ?? '').trim()
+        if (!subagentId) {
+          return { output: 'apply_subagent_changes requires a non-empty subagentId.', isError: true }
+        }
+        const res = await extraCtx.applyChildChanges(subagentId)
+        return {
+          output: JSON.stringify(res),
+          isError: res.conflicts.length > 0,
         }
       }
       default:
@@ -799,6 +908,8 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
               sessionCtx,
               isRepoTrusted,
               spawnChild: turnCtx.spawnChild,
+              messageChild: turnCtx.messageChild,
+              applyChildChanges: turnCtx.applyChildChanges,
             },
           )
           if (
@@ -848,6 +959,13 @@ export interface SubagentRecord {
   summary: SubagentSummary
   output: string
   thinking: string
+  history: CanonicalMessage[]
+  turnCount: number
+  model: string
+  worktreePath: string
+  worktreeGitDir?: string
+  baseSha?: string
+  cleanupWorktree?: () => Promise<void>
   abort?: (reason: string) => void
 }
 
@@ -1310,8 +1428,8 @@ export class ManagedSession {
       signal: abortController.signal,
       onStreamDelta: opts?.onStreamDelta,
       onToolDiff: opts?.onToolDiff,
-      spawnChild: (spec) =>
-        spawnSubagent(
+      spawnChild: async (spec) => {
+        const res = await spawnSubagent(
           this.sessionCtx,
           {
             sessionId: this.sessionId,
@@ -1329,7 +1447,17 @@ export class ManagedSession {
           {
             kreeyaHome: this.kreeyaHome,
             repoRoot: this.workspace.paths.repoRoot,
-            onSpawn: ({ sessionId: childId, spec: childSpec, depth, abort }) => {
+            keepWorktree: true,
+            onSpawn: ({
+              sessionId: childId,
+              spec: childSpec,
+              depth,
+              worktreePath: childWt,
+              worktreeGitDir: childWtGitDir,
+              baseSha: childBaseSha,
+              model: childModel,
+              abort,
+            }) => {
               const now = new Date().toISOString()
               const summary: SubagentSummary = {
                 sessionId: childId,
@@ -1344,7 +1472,18 @@ export class ManagedSession {
                 updatedAt: now,
                 outputPreview: '',
               }
-              this.subagents.set(childId, { summary, output: '', thinking: '', abort })
+              this.subagents.set(childId, {
+                summary,
+                output: '',
+                thinking: '',
+                history: [],
+                turnCount: 1,
+                model: childModel,
+                worktreePath: childWt,
+                worktreeGitDir: childWtGitDir,
+                baseSha: childBaseSha,
+                abort,
+              })
               this.onSubagentUpdate?.({ ...summary })
             },
             onComplete: ({ sessionId: childId, interrupted, finalOutput }) => {
@@ -1386,10 +1525,121 @@ export class ManagedSession {
                   this.onSubagentDelta?.(rt.sessionId, kind, text)
                 },
               })
+              const rec = this.subagents.get(rt.sessionId)
+              if (rec) {
+                rec.history.push({ role: 'user', content: rt.spec.task })
+                rec.history.push({
+                  role: 'assistant',
+                  provider: 'kreeya',
+                  model: rt.childConfig.preferences.model,
+                  content: [{ type: 'text', text: childOutput }],
+                })
+              }
               return { finalOutput: childOutput }
             },
           },
-        ),
+        )
+        const rec = this.subagents.get(res.sessionId)
+        if (rec) {
+          rec.cleanupWorktree = res.cleanupWorktree
+          rec.worktreePath = res.worktreePath
+          rec.worktreeGitDir = res.worktreeGitDir
+          rec.baseSha = res.baseSha
+        }
+        return res
+      },
+      messageChild: async (subagentId, message) => {
+        const rec = this.subagents.get(subagentId)
+        if (!rec) {
+          throw new Error(`Unknown subagent: ${subagentId}`)
+        }
+        if (rec.summary.status === 'running') {
+          throw new Error(`Subagent ${subagentId} is currently running; wait for it to finish first.`)
+        }
+        const nextTurn = rec.turnCount + 1
+        rec.turnCount = nextTurn
+        const priorHistory = [...rec.history]
+        const turnDivider = `\n\n---\n**Follow-up (turn ${nextTurn}):** ${message}\n\n`
+        rec.output += turnDivider
+        this.onSubagentDelta?.(subagentId, 'text', turnDivider)
+
+        return spawnSubagent(
+          this.sessionCtx,
+          {
+            sessionId: this.sessionId,
+            rootSessionId: this.state.rootSessionId,
+            depth: this.state.depth,
+          },
+          this.turnConfigRef.current,
+          {
+            mode: rec.summary.mode,
+            role: rec.summary.role,
+            model: rec.model,
+            task: message,
+            worktreePath: rec.summary.mode === 'isolated-write' ? rec.worktreePath : undefined,
+            readOnlyWorktreePath: rec.summary.mode === 'readonly' ? rec.worktreePath : undefined,
+          },
+          this.policy.createRootBreakerBridge(),
+          this.activeChildren,
+          {
+            kreeyaHome: this.kreeyaHome,
+            repoRoot: this.workspace.paths.repoRoot,
+            existingSessionId: subagentId,
+            keepWorktree: true,
+            baseSha: rec.baseSha,
+            onSpawn: ({ abort }) => {
+              rec.abort = abort
+              rec.summary.status = 'running'
+              rec.summary.updatedAt = new Date().toISOString()
+              this.onSubagentUpdate?.({ ...rec.summary })
+            },
+            onComplete: ({ interrupted, finalOutput }) => {
+              rec.abort = undefined
+              rec.summary.status = interrupted ? 'interrupted' : 'completed'
+              rec.summary.updatedAt = new Date().toISOString()
+              if (finalOutput && !rec.output.endsWith(finalOutput)) {
+                rec.output += finalOutput
+              }
+              rec.summary.outputPreview = rec.output.replace(/\s+/g, ' ').trim().slice(-140)
+              this.onSubagentUpdate?.({ ...rec.summary })
+            },
+            runner: async (rt) => {
+              const childOutput = await defaultTurnHandler({
+                sessionId: rt.sessionId,
+                rootSessionId: this.state.rootSessionId,
+                depth: this.state.depth + 1,
+                isRepoTrusted,
+                sessionCtx: rt.childCtx,
+                turn: nextTurn,
+                prompt: message,
+                history: priorHistory,
+                config: rt.childConfig,
+                tools: rt.childCtx.tools,
+                activeSkills: [],
+                instructions: rt.childCtx.sessionInstructions?.getLoadedInstructions() ?? [],
+                tailNotices: [],
+                signal: rt.signal,
+                onStreamDelta: (kind, text) => {
+                  if (kind === 'thinking') rec.thinking += text
+                  else rec.output += text
+                  rec.summary.updatedAt = new Date().toISOString()
+                  rec.summary.outputPreview = rec.output.replace(/\s+/g, ' ').trim().slice(-140)
+                  this.onSubagentDelta?.(subagentId, kind, text)
+                },
+              })
+              rec.history.push({ role: 'user', content: message })
+              rec.history.push({
+                role: 'assistant',
+                provider: 'kreeya',
+                model: rt.childConfig.preferences.model,
+                content: [{ type: 'text', text: childOutput }],
+              })
+              return { finalOutput: childOutput }
+            },
+          },
+        )
+      },
+      applyChildChanges: (subagentId) => this.applySubagentChanges(subagentId),
     })
 
     this.activeTurnPromise = runPromise
@@ -1547,9 +1797,126 @@ export class ManagedSession {
     }
   }
 
+  async applySubagentChanges(subagentId: string): Promise<{
+    appliedFiles: string[]
+    skippedFiles: string[]
+    conflicts: string[]
+  }> {
+    const rec = this.subagents.get(subagentId)
+    if (!rec) {
+      throw new Error(`Unknown subagent: ${subagentId}`)
+    }
+    if (rec.summary.mode !== 'isolated-write' || !rec.worktreeGitDir || !rec.baseSha) {
+      return { appliedFiles: [], skippedFiles: [], conflicts: [] }
+    }
+
+    const parentWt = this.workspace.paths.worktreePath
+    const parentWtGitDir = this.workspace.paths.worktreeGitDir
+    const appliedFiles: string[] = []
+    const skippedFiles: string[] = []
+    const conflicts: string[] = []
+
+    // 1. Check untracked files first and refuse to overwrite differing files in parent worktree
+    const { stdout: untrackedOut } = await runHardenedWorktreeGit(
+      rec.worktreeGitDir,
+      rec.worktreePath,
+      ['ls-files', '--others', '--exclude-standard'],
+    )
+    const untrackedToCopy: Array<{ rel: string; src: string; dst: string }> = []
+    for (const rel of untrackedOut.split('\n').map((l) => l.trim()).filter(Boolean)) {
+      const normRel = rel.replace(/\\/g, '/')
+      if (
+        normRel === '.git' ||
+        normRel.startsWith('.git/') ||
+        normRel === '.gitattributes' ||
+        normRel === '.gitmodules'
+      ) {
+        conflicts.push(`${rel} (git control file blocked)`)
+        continue
+      }
+      const src = path.join(rec.worktreePath, rel)
+      const dst = path.join(parentWt, rel)
+      const existing = await fs.readFile(dst).catch(() => null)
+      if (existing !== null) {
+        const incoming = await fs.readFile(src)
+        if (Buffer.compare(existing, incoming) === 0) {
+          skippedFiles.push(rel)
+        } else {
+          conflicts.push(`${rel} (already exists in parent worktree with different content)`)
+        }
+      } else {
+        untrackedToCopy.push({ rel, src, dst })
+      }
+    }
+
+    if (conflicts.length > 0) {
+      return { appliedFiles, skippedFiles, conflicts }
+    }
+
+    // 2. Apply tracked diffs from child baseSha into parent worktree via --3way (idempotent)
+    const { stdout: patch } = await runHardenedWorktreeGit(rec.worktreeGitDir, rec.worktreePath, [
+      'diff',
+      '--binary',
+      rec.baseSha,
+    ])
+    if (patch.trim()) {
+      const tmpPatch = path.join(
+        this.workspace.paths.scratchRoot,
+        `subagent-apply-${subagentId}-${Date.now()}.patch`,
+      )
+      await fs.writeFile(tmpPatch, patch, 'utf8')
+      try {
+        const alreadyApplied = await runHardenedWorktreeGit(parentWtGitDir, parentWt, [
+          'apply',
+          '--reverse',
+          '--check',
+          tmpPatch,
+        ])
+          .then(() => true)
+          .catch(() => false)
+        const { stdout: statOut } = await runHardenedWorktreeGit(
+          rec.worktreeGitDir,
+          rec.worktreePath,
+          ['diff', '--name-only', rec.baseSha],
+        )
+        const touched = statOut.split('\n').map((l) => l.trim()).filter(Boolean)
+        if (alreadyApplied) {
+          skippedFiles.push(...touched)
+        } else {
+          await runHardenedWorktreeGit(parentWtGitDir, parentWt, [
+            'apply',
+            '--3way',
+            '--whitespace=nowarn',
+            tmpPatch,
+          ])
+          appliedFiles.push(...touched)
+        }
+      } finally {
+        await fs.rm(tmpPatch, { force: true }).catch(() => {})
+      }
+    }
+
+    // 3. Copy non-conflicting untracked files into parent worktree
+    for (const item of untrackedToCopy) {
+      await fs.mkdir(path.dirname(item.dst), { recursive: true })
+      await fs.copyFile(item.src, item.dst)
+      appliedFiles.push(item.rel)
+    }
+
+    return {
+      appliedFiles: [...new Set(appliedFiles)],
+      skippedFiles: [...new Set(skippedFiles)],
+      conflicts,
+    }
+  }
+
   async close(): Promise<void> {
     this.activeTurnAbort?.abort('session closed')
     this.sessionCtx.sandbox.killBySession(this.sessionId)
+    for (const rec of this.subagents.values()) {
+      rec.abort?.('parent session closed')
+      await rec.cleanupWorktree?.().catch(() => {})
+    }
     this.unregisterBus()
     this.state.status = 'closed'
     this.state.updatedAt = new Date().toISOString()

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import fs from 'node:fs/promises'
 import path from 'node:path'
 import { Context } from 'cordis'
 import { mergeMonotonic } from '@kreeya/config'
@@ -9,7 +10,7 @@ import { KreeyaConfig, SessionState } from '@kreeya/protocol'
 import { SessionStore } from '@kreeya/session-store'
 import { SessionSkillsService } from '@kreeya/skills'
 import { SessionToolsService } from '@kreeya/tools'
-import { WorkspaceService } from '@kreeya/workspace'
+import { runHardenedWorktreeGit, WorkspaceService } from '@kreeya/workspace'
 
 export interface SubagentSpec {
   mode: 'readonly' | 'isolated-write'
@@ -41,16 +42,32 @@ export interface SubagentResult {
   interrupted: boolean
   finalOutput: string
   patchRef?: string
+  model: string
+  worktreePath: string
+  worktreeGitDir?: string
+  baseSha?: string
+  changedFiles: string[]
+  untrackedFiles: string[]
+  diff: string
+  patchPath?: string
+  cleanupWorktree?: () => Promise<void>
 }
 
 export interface SpawnSubagentOptions {
   kreeyaHome: string
   repoRoot: string
+  existingSessionId?: string
+  keepWorktree?: boolean
+  baseSha?: string
   runner?: SubagentRunner
   onSpawn?: (info: {
     sessionId: string
     spec: SubagentSpec
     depth: number
+    worktreePath: string
+    worktreeGitDir?: string
+    baseSha?: string
+    model: string
     abort: (reason: string) => void
   }) => void
   onComplete?: (info: {
@@ -92,7 +109,7 @@ export async function spawnSubagent(
         },
       }
     : baseChildConfig
-  const childId = `sub_${crypto.randomUUID().slice(0, 8)}`
+  const childId = opts?.existingSessionId ?? `sub_${crypto.randomUUID().slice(0, 8)}`
   const abortController = new AbortController()
   activeChildren.add(childId)
 
@@ -275,6 +292,10 @@ export async function spawnSubagent(
       sessionId: childId,
       spec,
       depth: parentMeta.depth + 1,
+      worktreePath,
+      worktreeGitDir: provisionedWorkspace?.paths.worktreeGitDir,
+      baseSha: opts.baseSha ?? provisionedWorkspace?.paths.baseSha,
+      model: childConfig.preferences.model,
       abort: (reason: string) => {
         interrupted = true
         abortController.abort(reason)
@@ -312,14 +333,63 @@ export async function spawnSubagent(
       })
     }
 
+    // Collect worktree change summary + patch before returning to the parent agent
+    const effectiveWorktreeGitDir = provisionedWorkspace?.paths.worktreeGitDir
+    const effectiveBaseSha = opts?.baseSha ?? provisionedWorkspace?.paths.baseSha
+    let changedFiles: string[] = []
+    let untrackedFiles: string[] = []
+    let diff = ''
+    let patchPath: string | undefined
+
+    if (spec.mode === 'isolated-write' && effectiveWorktreeGitDir && effectiveBaseSha) {
+      try {
+        const [{ stdout: namesOut }, { stdout: untrackedOut }, { stdout: diffOut }] =
+          await Promise.all([
+            runHardenedWorktreeGit(effectiveWorktreeGitDir, worktreePath, [
+              'diff',
+              '--name-only',
+              effectiveBaseSha,
+            ]),
+            runHardenedWorktreeGit(effectiveWorktreeGitDir, worktreePath, [
+              'ls-files',
+              '--others',
+              '--exclude-standard',
+            ]),
+            runHardenedWorktreeGit(effectiveWorktreeGitDir, worktreePath, [
+              'diff',
+              '--binary',
+              effectiveBaseSha,
+            ]),
+          ])
+        changedFiles = namesOut
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean)
+        untrackedFiles = untrackedOut
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean)
+        if (diffOut.trim()) {
+          diff = diffOut.slice(0, 24_000)
+          patchPath = path.join(scratchPath, 'subagent.patch')
+          await fs.writeFile(patchPath, diffOut, 'utf8')
+        }
+      } catch {
+        // Best-effort diff capture; never fail subagent completion if git diff fails
+      }
+    }
+
     await parentCtx.sessionStore?.appendEvent({
       type: 'subagent_complete',
       childId,
       ok: !interrupted && !abortController.signal.aborted,
       summary: finalOutput.slice(0, 500),
-      patchRef,
+      patchRef: patchRef ?? patchPath,
       ts: new Date().toISOString(),
     })
+
+    const retainWorktree = Boolean(opts?.keepWorktree && ownsWorktree && provisionedWorkspace)
+    const workspaceToCleanup = provisionedWorkspace
 
     return {
       sessionId: childId,
@@ -328,11 +398,24 @@ export async function spawnSubagent(
       rootBreaker,
       interrupted: interrupted || abortController.signal.aborted,
       finalOutput,
-      patchRef,
+      patchRef: patchRef ?? patchPath,
+      model: childConfig.preferences.model,
+      worktreePath,
+      worktreeGitDir: effectiveWorktreeGitDir,
+      baseSha: effectiveBaseSha,
+      changedFiles,
+      untrackedFiles,
+      diff,
+      patchPath,
+      cleanupWorktree: retainWorktree
+        ? async () => {
+            await workspaceToCleanup?.cleanup()
+          }
+        : undefined,
     }
   } finally {
     disposeLink()
-    if (ownsWorktree && provisionedWorkspace) {
+    if (!opts?.keepWorktree && ownsWorktree && provisionedWorkspace) {
       await provisionedWorkspace.cleanup()
     }
     activeChildren.delete(childId)
