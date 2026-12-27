@@ -106,6 +106,8 @@ export class KreeyaDaemon {
   private readonly attachedClients = new Map<net.Socket, string>()
   private readonly turnHandler?: TurnHandler
   private server: net.Server | null = null
+  /** dev/ino of the socket file this daemon bound, so stop() never unlinks another daemon's socket */
+  private boundSocketId: { dev: number; ino: number } | null = null
   private embeddedClassifier: ClassifierDaemonHandle | null = null
 
   constructor(private readonly opts: KreeyaDaemonOptions = {}) {
@@ -279,6 +281,12 @@ export class KreeyaDaemon {
       }
     }
 
+    // Never steal a socket from a live daemon: unlinking it would orphan every client attached to it
+    if (await this.probeDaemonAlive(this.socketPath)) {
+      throw new Error(
+        `Another kreeya daemon is already listening on ${this.socketPath}. Stop it first or pass --socket <path>.`,
+      )
+    }
     await fs.rm(this.socketPath, { force: true })
     this.server = net.createServer((socket) => {
       let buf = ''
@@ -316,6 +324,8 @@ export class KreeyaDaemon {
       this.server!.listen(this.socketPath, async () => {
         try {
           await fs.chmod(this.socketPath, 0o600)
+          const st = await fs.stat(this.socketPath)
+          this.boundSocketId = { dev: st.dev, ino: st.ino }
           resolve()
         } catch (err) {
           reject(err)
@@ -1442,6 +1452,40 @@ export class KreeyaDaemon {
       await this.embeddedClassifier.close().catch(() => {})
       this.embeddedClassifier = null
     }
-    await fs.rm(this.socketPath, { force: true }).catch(() => {})
+    await this.removeOwnSocket()
+  }
+
+  /** Unlink the socket only if it is still the file this daemon bound (not a newer daemon's socket). */
+  private async removeOwnSocket(): Promise<void> {
+    const owned = this.boundSocketId
+    this.boundSocketId = null
+    if (!owned) return
+    try {
+      const st = await fs.stat(this.socketPath)
+      if (st.dev === owned.dev && st.ino === owned.ino) {
+        await fs.rm(this.socketPath, { force: true })
+      }
+    } catch {
+      // Already gone
+    }
+  }
+
+  private probeDaemonAlive(socketPath: string): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      let settled = false
+      const sock = net.createConnection(socketPath)
+      const done = (ok: boolean) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        sock.destroy()
+        resolve(ok)
+      }
+      const timer = setTimeout(() => done(false), 1000)
+      sock.on('connect', () => sock.write('{"op":"ping"}\n'))
+      sock.on('data', () => done(true))
+      sock.on('error', () => done(false))
+      sock.on('end', () => done(false))
+    })
   }
 }

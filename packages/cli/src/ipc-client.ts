@@ -66,7 +66,19 @@ export class KreeyaIpcClient {
         }
       })
 
-      socket.on('error', (err) => done(err))
+      socket.on('error', (err: NodeJS.ErrnoException) => {
+        if (err.code === 'ENOENT' || err.code === 'ECONNREFUSED') {
+          done(
+            new Error(
+              `kreeya daemon is not reachable at ${this.socketPath} (${err.code}). ` +
+                'The daemon that owned this session exited or its socket was removed. ' +
+                'Restart kreeya (or run `kreeyad`) and resume with `kreeya --resume <session-id>`.',
+            ),
+          )
+          return
+        }
+        done(err)
+      })
       socket.on('end', () => {
         if (!settled) done(new Error('kreeyad closed connection before responding'))
       })
