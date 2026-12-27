@@ -234,7 +234,7 @@ export class KreeyaDaemon {
       await this.ensureClassifierRunning()
     }
 
-    // Rehydrate non-closed root sessions on daemon startup
+    // Rehydrate non-closed root sessions on daemon startup (skip stale/deleted repos gracefully)
     const persisted = await rehydrateAllSessions(path.join(this.kreeyaHome, 'sessions'))
     for (const { state } of persisted) {
       if (state.mode !== 'root' || state.status === 'closed') continue
@@ -242,33 +242,41 @@ export class KreeyaDaemon {
         .stat(state.worktreePath)
         .then((s) => s.isDirectory())
         .catch(() => false)
-      if (!worktreeExists) continue
-      const session = await ManagedSession.create({
-        rootCtx: this.rootCtx,
-        kreeyaHome: this.kreeyaHome,
-        repoRoot: state.repoRoot,
-        sessionId: state.sessionId,
-        initialSnapshot: this.config.getSnapshot(),
-        rehydratedState: state,
-        turnHandler: this.turnHandler,
-        onSubagentUpdate: (subagent) => {
-          this.pushToSessionClients(state.sessionId, {
-            event: 'subagent_update',
-            rootSessionId: state.sessionId,
-            subagent,
-          })
-        },
-        onSubagentDelta: (subagentId, kind, text) => {
-          this.pushToSessionClients(state.sessionId, {
-            event: 'subagent_delta',
-            rootSessionId: state.sessionId,
-            subagentId,
-            kind,
-            text,
-          })
-        },
-      })
-      this.registerSessionHelpers(session)
+      const repoExists = await fs
+        .stat(state.repoRoot)
+        .then((s) => s.isDirectory())
+        .catch(() => false)
+      if (!worktreeExists || !repoExists) continue
+      try {
+        const session = await ManagedSession.create({
+          rootCtx: this.rootCtx,
+          kreeyaHome: this.kreeyaHome,
+          repoRoot: state.repoRoot,
+          sessionId: state.sessionId,
+          initialSnapshot: this.config.getSnapshot(),
+          rehydratedState: state,
+          turnHandler: this.turnHandler,
+          onSubagentUpdate: (subagent) => {
+            this.pushToSessionClients(state.sessionId, {
+              event: 'subagent_update',
+              rootSessionId: state.sessionId,
+              subagent,
+            })
+          },
+          onSubagentDelta: (subagentId, kind, text) => {
+            this.pushToSessionClients(state.sessionId, {
+              event: 'subagent_delta',
+              rootSessionId: state.sessionId,
+              subagentId,
+              kind,
+              text,
+            })
+          },
+        })
+        this.registerSessionHelpers(session)
+      } catch {
+        // Skip historical sessions whose repo/worktree is no longer valid so daemon startup never fails
+      }
     }
 
     await fs.rm(this.socketPath, { force: true })
