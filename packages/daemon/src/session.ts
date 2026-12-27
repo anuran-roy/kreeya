@@ -1042,7 +1042,10 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
   let tokenContinuations = 0
   let overflowCompactions = 0
   let hitRoundLimit = false
-  const exactToolCallCounts = new Map<string, number>()
+  const toolLoopState = new Map<
+    string,
+    { lastOutput: string; unchangedStreak: number; totalCalls: number }
+  >()
   let lastToolName = ''
   let consecutiveSameToolCount = 0
 
@@ -1212,10 +1215,11 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
                 ? tc.input.command
                 : ''
 
-        // Doom-loop guard: block repeated identical tool calls and warn on long search streaks
+        // Doom-loop guard: key on unchanged results rather than raw call count.
+        // Changing output indicates progress; shell/test commands allow at least 8 unchanged repeats.
         const callSignature = `${tc.name}:${JSON.stringify(tc.input)}`
-        const prevExact = exactToolCallCounts.get(callSignature) ?? 0
-        exactToolCallCounts.set(callSignature, prevExact + 1)
+        const prevLoop = toolLoopState.get(callSignature)
+        const unchangedCap = tc.name === 'run_shell' ? 8 : 2
 
         if (tc.name === lastToolName) {
           consecutiveSameToolCount += 1
@@ -1225,9 +1229,9 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
         }
 
         let result: { output: string; isError: boolean }
-        if (prevExact >= 2) {
+        if (prevLoop && prevLoop.unchangedStreak >= unchangedCap) {
           result = {
-            output: `[loop-guard] Blocked repeated identical call to ${tc.name} (called ${prevExact + 1} times with the same arguments). Use the information already gathered, try a different tool/arguments, or finish your response.`,
+            output: `[loop-guard] Blocked repeated identical call to ${tc.name} (returned unchanged output ${prevLoop.unchangedStreak} times in a row). Use the information already gathered, try a different tool/arguments, or finish your response.`,
             isError: true,
           }
         } else {
@@ -1249,6 +1253,25 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
               cleanupChild: turnCtx.cleanupChild,
             },
           )
+          // If a mutating tool ran, reset unchanged streaks for read-only tools since workspace state changed
+          if (
+            tc.name === 'write_file' ||
+            tc.name === 'edit_file' ||
+            tc.name === 'run_shell' ||
+            tc.name === 'apply_subagent_changes'
+          ) {
+            for (const [sig, state] of toolLoopState.entries()) {
+              if (!sig.startsWith('run_shell:')) {
+                state.unchangedStreak = 0
+              }
+            }
+          }
+          const sameResult = prevLoop !== undefined && prevLoop.lastOutput === result.output
+          toolLoopState.set(callSignature, {
+            lastOutput: result.output,
+            unchangedStreak: sameResult ? prevLoop.unchangedStreak + 1 : 1,
+            totalCalls: (prevLoop?.totalCalls ?? 0) + 1,
+          })
           if (
             (tc.name === 'grep_files' || tc.name === 'glob_files' || tc.name === 'read_file') &&
             consecutiveSameToolCount >= 8
