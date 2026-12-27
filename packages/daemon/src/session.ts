@@ -268,11 +268,20 @@ function buildLlmToolsForSession(
   const defs: LlmRequest['tools'] = [
     {
       name: 'read_file',
-      description: 'Read a UTF-8 text file inside the session worktree.',
+      description:
+        'Read a UTF-8 text file inside the session worktree. Supports optional 1-based line offset and limit for slicing large files.',
       inputSchema: {
         type: 'object',
         properties: {
           path: { type: 'string', description: 'Path relative to the worktree root.' },
+          offset: {
+            type: 'integer',
+            description: 'Optional 1-based line number to start reading from.',
+          },
+          limit: {
+            type: 'integer',
+            description: 'Optional maximum number of lines to return.',
+          },
         },
         required: ['path'],
       },
@@ -606,7 +615,18 @@ async function executeLlmToolCall(
     switch (name) {
       case 'read_file': {
         const p = String(input.path ?? '')
-        const content = await tools.read(p)
+        const offset =
+          typeof input.offset === 'number' && Number.isFinite(input.offset)
+            ? input.offset
+            : undefined
+        const limit =
+          typeof input.limit === 'number' && Number.isFinite(input.limit)
+            ? input.limit
+            : undefined
+        const content = await tools.read(
+          p,
+          offset !== undefined || limit !== undefined ? { offset, limit } : undefined,
+        )
         return { output: truncateWithNotice(content, 64_000), isError: false }
       }
       case 'write_file': {

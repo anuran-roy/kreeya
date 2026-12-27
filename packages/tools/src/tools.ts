@@ -110,10 +110,34 @@ export class SessionToolsService extends Service {
     }
   }
 
-  async read(filePath: string): Promise<string> {
+  async read(
+    filePath: string,
+    opts?: { offset?: number; limit?: number },
+  ): Promise<string> {
     const abs = await this.resolveWorktreePath(filePath, false)
     await this.notifyLazyInstructions(abs)
-    return fs.readFile(abs, 'utf8')
+    const raw = await fs.readFile(abs, 'utf8')
+    if (opts?.offset === undefined && opts?.limit === undefined) {
+      return raw
+    }
+    const lines = raw.split('\n')
+    const totalLines = lines.length
+    const startLine = Math.max(1, Math.floor(opts.offset ?? 1))
+    const startIdx = startLine - 1
+    if (startIdx >= totalLines) {
+      return `[lines ${startLine}-${startLine} of ${totalLines}: offset beyond end of file]`
+    }
+    const limit =
+      opts.limit !== undefined && opts.limit > 0 ? Math.floor(opts.limit) : totalLines - startIdx
+    const slice = lines.slice(startIdx, startIdx + limit)
+    const endLine = startIdx + slice.length
+    const body = slice.join('\n')
+    const header = `[lines ${startLine}-${endLine} of ${totalLines}]\n`
+    const footer =
+      endLine < totalLines
+        ? `\n[truncated: showing lines ${startLine}-${endLine} of ${totalLines}. Pass offset=${endLine + 1} to read more.]`
+        : ''
+    return `${header}${body}${footer}`
   }
 
   async edit(filePath: string, target: string, replacement: string): Promise<void> {
