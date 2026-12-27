@@ -84,6 +84,11 @@ export const IpcRequestSchema = z.discriminatedUnion('op', [
     reason: z.string().optional(),
   }),
   z.object({
+    op: z.literal('cleanup_subagent'),
+    sessionId: z.string(),
+    subagentId: z.string(),
+  }),
+  z.object({
     op: z.literal('run_shell'),
     sessionId: z.string(),
     command: z.string(),

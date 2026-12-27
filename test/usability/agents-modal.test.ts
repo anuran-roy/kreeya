@@ -681,14 +681,23 @@ describe('/agents dialog and read-only subagent progress view', () => {
       'final-v2\n',
     )
 
-    // 4. Child worktree is retained while parent session is open, and cleaned up on closeSession
+    // 4. Child worktree is retained after apply until explicitly cleaned via cleanupSubagent IPC
     const childWt = String(captured.spawnPayload?.worktreePath)
+    const childId = String(captured.spawnPayload?.sessionId)
     expect(await fs.stat(childWt).then((s) => s.isDirectory())).toBe(true)
-    await client.closeSession('submsg-root')
-    const existsAfterClose = await fs
+
+    const cleanRes1 = await client.cleanupSubagent('submsg-root', childId)
+    expect(cleanRes1.cleaned).toBe(true)
+    const existsAfterCleanup = await fs
       .stat(childWt)
       .then(() => true)
       .catch(() => false)
-    expect(existsAfterClose).toBe(false)
+    expect(existsAfterCleanup).toBe(false)
+
+    // Calling cleanupSubagent a second time is idempotent
+    const cleanRes2 = await client.cleanupSubagent('submsg-root', childId)
+    expect(cleanRes2.cleaned).toBe(false)
+
+    await client.closeSession('submsg-root')
   })
 })

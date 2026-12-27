@@ -121,7 +121,7 @@ export class AgentsModalController {
     }
 
     lines.push('─'.repeat(Math.min(innerWidth, 88)))
-    lines.push('↑↓ Navigate · Enter View live progress (read-only) · Esc Close')
+    lines.push('↑↓ Navigate · Enter View live progress · d Clean up worktree · Esc Close')
     return lines.join('\n')
   }
 }

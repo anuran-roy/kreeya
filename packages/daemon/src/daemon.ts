@@ -1154,6 +1154,13 @@ export class KreeyaDaemon {
           return { ok: true, data: { subagentId: req.subagentId, interrupted } }
         }
 
+        case 'cleanup_subagent': {
+          const s = this.sessions.get(req.sessionId)
+          if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
+          const result = await s.cleanupSubagent(req.subagentId)
+          return { ok: true, data: result }
+        }
+
         case 'slash': {
           const s = this.sessions.get(req.sessionId)
           if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }

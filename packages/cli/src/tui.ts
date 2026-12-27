@@ -2298,6 +2298,24 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           if (selected) {
             await openSubagentInspectView(selected.sessionId)
           }
+          return
+        }
+        if ((key.sequence ?? key.name)?.toLowerCase() === 'd') {
+          const selected = agentsCtrl.getSelected()
+          if (selected) {
+            try {
+              const res = await opts.client.cleanupSubagent(
+                appState.session.sessionId,
+                selected.sessionId,
+              )
+              agentsCtrl.statusMessage = res.cleaned
+                ? `Cleaned up worktree for ${selected.sessionId}.`
+                : `Worktree for ${selected.sessionId} already cleaned.`
+            } catch (err) {
+              agentsCtrl.statusMessage = (err as Error).message
+            }
+            refreshChrome()
+          }
         }
       },
     },

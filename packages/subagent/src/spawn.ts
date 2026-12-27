@@ -57,7 +57,28 @@ export interface SpawnSubagentOptions {
   kreeyaHome: string
   repoRoot: string
   existingSessionId?: string
+  /**
+   * When false, removes the child worktree immediately on completion.
+   * Defaults to true so the parent agent can inspect, follow up, or apply changes
+   * before explicitly triggering cleanup via `cleanupSignal`, `cleanupWorktree()`,
+   * or `shouldCleanupWorktree`.
+   */
   keepWorktree?: boolean
+  /**
+   * Optional signal that triggers worktree cleanup when aborted.
+   */
+  cleanupSignal?: AbortSignal
+  /**
+   * Optional policy hook evaluated after worktree diff capture.
+   * Return true to clean up the worktree immediately; return false to retain it.
+   */
+  shouldCleanupWorktree?: (info: {
+    sessionId: string
+    interrupted: boolean
+    worktreePath: string
+    changedFiles: string[]
+    untrackedFiles: string[]
+  }) => boolean | Promise<boolean>
   baseSha?: string
   runner?: SubagentRunner
   onSpawn?: (info: {
@@ -388,8 +409,41 @@ export async function spawnSubagent(
       ts: new Date().toISOString(),
     })
 
-    const retainWorktree = Boolean(opts?.keepWorktree && ownsWorktree && provisionedWorkspace)
     const workspaceToCleanup = provisionedWorkspace
+    let cleanupPromise: Promise<void> | null = null
+    const runCleanupOnce = (): Promise<void> => {
+      if (!ownsWorktree || !workspaceToCleanup) return Promise.resolve()
+      if (!cleanupPromise) {
+        cleanupPromise = workspaceToCleanup.cleanup()
+      }
+      return cleanupPromise
+    }
+
+    // Decide whether to clean up immediately via explicit hook/opt-out, or retain until signaled
+    const explicitDelete = opts?.keepWorktree === false
+    const hookSaysCleanup =
+      !explicitDelete && opts?.shouldCleanupWorktree
+        ? await opts.shouldCleanupWorktree({
+            sessionId: childId,
+            interrupted: interrupted || abortController.signal.aborted,
+            worktreePath,
+            changedFiles,
+            untrackedFiles,
+          })
+        : false
+    const signalAlreadyAborted = Boolean(opts?.cleanupSignal?.aborted)
+
+    if (explicitDelete || hookSaysCleanup || signalAlreadyAborted) {
+      await runCleanupOnce()
+    } else if (opts?.cleanupSignal && ownsWorktree && workspaceToCleanup) {
+      opts.cleanupSignal.addEventListener(
+        'abort',
+        () => {
+          void runCleanupOnce().catch(() => {})
+        },
+        { once: true },
+      )
+    }
 
     return {
       sessionId: childId,
@@ -407,17 +461,10 @@ export async function spawnSubagent(
       untrackedFiles,
       diff,
       patchPath,
-      cleanupWorktree: retainWorktree
-        ? async () => {
-            await workspaceToCleanup?.cleanup()
-          }
-        : undefined,
+      cleanupWorktree: ownsWorktree && workspaceToCleanup ? runCleanupOnce : undefined,
     }
   } finally {
     disposeLink()
-    if (!opts?.keepWorktree && ownsWorktree && provisionedWorkspace) {
-      await provisionedWorkspace.cleanup()
-    }
     activeChildren.delete(childId)
   }
 }

@@ -33,7 +33,7 @@ import { DiscoveredSkill, SessionSkillsService, SkillRootSpec } from '@kreeya/sk
 import { spawnSubagent, SubagentResult, SubagentSpec } from '@kreeya/subagent'
 import { SessionToolsService, ShellToolOutput } from '@kreeya/tools'
 import { ReviewCycleOutcome, ReviewCycleRunners, ReviewCycleSpec } from '@kreeya/workflow-review'
-import { runHardenedWorktreeGit, WorkspaceService } from '@kreeya/workspace'
+import { runHardenedGit, runHardenedWorktreeGit, WorkspaceService } from '@kreeya/workspace'
 
 export interface ToolDiffPayload {
   tool: 'edit_file' | 'write_file'
@@ -62,11 +62,16 @@ export interface TurnContext {
   onToolDiff?: (payload: ToolDiffPayload) => void
   spawnChild?: (spec: SubagentSpec) => Promise<SubagentResult>
   messageChild?: (subagentId: string, message: string) => Promise<SubagentResult>
-  applyChildChanges?: (subagentId: string) => Promise<{
+  applyChildChanges?: (
+    subagentId: string,
+    opts?: { cleanupAfterApply?: boolean },
+  ) => Promise<{
     appliedFiles: string[]
     skippedFiles: string[]
     conflicts: string[]
+    cleanedUp: boolean
   }>
+  cleanupChild?: (subagentId: string) => Promise<{ subagentId: string; cleaned: boolean }>
 }
 
 export type TurnHandler = (ctx: TurnContext) => Promise<string>
@@ -306,13 +311,34 @@ function buildLlmToolsForSession(
       defs.push({
         name: 'apply_subagent_changes',
         description:
-          'Apply tracked diffs (3-way) and new untracked files from an isolated-write sub-agent worktree into your main session worktree without overwriting conflicting files.',
+          'Apply tracked diffs (3-way) and new untracked files from an isolated-write sub-agent worktree into your main session worktree without overwriting conflicting files. Set cleanupAfterApply=true to delete the sub-agent worktree after a conflict-free apply.',
         inputSchema: {
           type: 'object',
           properties: {
             subagentId: {
               type: 'string',
               description: 'The sessionId of the isolated-write sub-agent whose changes to apply.',
+            },
+            cleanupAfterApply: {
+              type: 'boolean',
+              description:
+                'When true, deletes the sub-agent worktree after applying cleanly with zero conflicts (default false).',
+            },
+          },
+          required: ['subagentId'],
+        },
+      })
+
+      defs.push({
+        name: 'cleanup_subagent',
+        description:
+          'Explicitly signal cleanup and deletion of a finished sub-agent worktree once you have reviewed or applied its changes.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            subagentId: {
+              type: 'string',
+              description: 'The sessionId of the finished sub-agent whose worktree to clean up.',
             },
           },
           required: ['subagentId'],
@@ -401,11 +427,16 @@ async function executeLlmToolCall(
     isRepoTrusted: boolean
     spawnChild?: (spec: SubagentSpec) => Promise<SubagentResult>
     messageChild?: (subagentId: string, message: string) => Promise<SubagentResult>
-    applyChildChanges?: (subagentId: string) => Promise<{
+    applyChildChanges?: (
+      subagentId: string,
+      opts?: { cleanupAfterApply?: boolean },
+    ) => Promise<{
       appliedFiles: string[]
       skippedFiles: string[]
       conflicts: string[]
+      cleanedUp: boolean
     }>
+    cleanupChild?: (subagentId: string) => Promise<{ subagentId: string; cleaned: boolean }>
   },
 ): Promise<{ output: string; isError: boolean }> {
   try {
@@ -638,10 +669,32 @@ async function executeLlmToolCall(
         if (!subagentId) {
           return { output: 'apply_subagent_changes requires a non-empty subagentId.', isError: true }
         }
-        const res = await extraCtx.applyChildChanges(subagentId)
+        const cleanupAfterApply = input.cleanupAfterApply === true
+        const res = await extraCtx.applyChildChanges(subagentId, { cleanupAfterApply })
         return {
           output: JSON.stringify(res),
           isError: res.conflicts.length > 0,
+        }
+      }
+      case 'cleanup_subagent': {
+        if (extraCtx && !extraCtx.isRepoTrusted) {
+          return {
+            output:
+              '[untrusted-workspace] Cleaning up subagent worktrees is disabled until the user runs /trust.',
+            isError: true,
+          }
+        }
+        if (!extraCtx?.cleanupChild) {
+          return { output: 'cleanup_subagent is not available in this session.', isError: true }
+        }
+        const subagentId = String(input.subagentId ?? '').trim()
+        if (!subagentId) {
+          return { output: 'cleanup_subagent requires a non-empty subagentId.', isError: true }
+        }
+        const res = await extraCtx.cleanupChild(subagentId)
+        return {
+          output: JSON.stringify(res),
+          isError: false,
         }
       }
       default:
@@ -922,6 +975,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
               spawnChild: turnCtx.spawnChild,
               messageChild: turnCtx.messageChild,
               applyChildChanges: turnCtx.applyChildChanges,
+              cleanupChild: turnCtx.cleanupChild,
             },
           )
           if (
@@ -1004,6 +1058,8 @@ export interface SubagentRecord {
   worktreePath: string
   worktreeGitDir?: string
   baseSha?: string
+  worktreeCleaned: boolean
+  cleanupController: AbortController
   cleanupWorktree?: () => Promise<void>
   abort?: (reason: string) => void
 }
@@ -1018,6 +1074,13 @@ export interface ManagedSessionOptions {
   turnHandler?: TurnHandler
   onSubagentUpdate?: (subagent: SubagentSummary) => void
   onSubagentDelta?: (subagentId: string, kind: 'text' | 'thinking', text: string) => void
+  shouldCleanupSubagentWorktree?: (info: {
+    sessionId: string
+    interrupted: boolean
+    worktreePath: string
+    changedFiles: string[]
+    untrackedFiles: string[]
+  }) => boolean | Promise<boolean>
 }
 
 export class ManagedSession {
@@ -1048,6 +1111,7 @@ export class ManagedSession {
     kind: 'text' | 'thinking',
     text: string,
   ) => void
+  private readonly shouldCleanupSubagentWorktree?: ManagedSessionOptions['shouldCleanupSubagentWorktree']
 
   private constructor(params: {
     sessionId: string
@@ -1066,6 +1130,7 @@ export class ManagedSession {
     unregisterBus: () => void
     onSubagentUpdate?: (subagent: SubagentSummary) => void
     onSubagentDelta?: (subagentId: string, kind: 'text' | 'thinking', text: string) => void
+    shouldCleanupSubagentWorktree?: ManagedSessionOptions['shouldCleanupSubagentWorktree']
   }) {
     this.sessionId = params.sessionId
     this.sessionCtx = params.sessionCtx
@@ -1083,6 +1148,7 @@ export class ManagedSession {
     this.unregisterBus = params.unregisterBus
     this.onSubagentUpdate = params.onSubagentUpdate
     this.onSubagentDelta = params.onSubagentDelta
+    this.shouldCleanupSubagentWorktree = params.shouldCleanupSubagentWorktree
   }
 
   static async create(opts: ManagedSessionOptions): Promise<ManagedSession> {
@@ -1278,6 +1344,7 @@ export class ManagedSession {
       unregisterBus,
       onSubagentUpdate: opts.onSubagentUpdate,
       onSubagentDelta: opts.onSubagentDelta,
+      shouldCleanupSubagentWorktree: opts.shouldCleanupSubagentWorktree,
     })
 
     if (opts.rehydratedState) {
@@ -1295,6 +1362,39 @@ export class ManagedSession {
           ev.mode === 'isolated-write'
             ? path.join(this.kreeyaHome, 'scratch', ev.childId, 'worktree')
             : this.workspace.paths.worktreePath
+        let worktreeGitDir: string | undefined
+        let baseSha: string | undefined
+        let worktreeCleaned = false
+        let cleanupWorktree: (() => Promise<void>) | undefined
+        if (ev.mode === 'isolated-write') {
+          const wtExists = await fs
+            .stat(wtPath)
+            .then((s) => s.isDirectory())
+            .catch(() => false)
+          if (wtExists) {
+            try {
+              const { stdout: gd } = await runHardenedGit(wtPath, ['rev-parse', '--git-dir'])
+              worktreeGitDir = path.resolve(wtPath, gd.trim())
+              const { stdout: sha } = await runHardenedWorktreeGit(worktreeGitDir, wtPath, [
+                'rev-parse',
+                'HEAD',
+              ])
+              baseSha = sha.trim()
+              const scratchDir = path.join(this.kreeyaHome, 'scratch', ev.childId)
+              const repoRoot = this.workspace.paths.repoRoot
+              cleanupWorktree = async () => {
+                await runHardenedGit(repoRoot, ['worktree', 'remove', '--force', wtPath]).catch(
+                  () => {},
+                )
+                await fs.rm(scratchDir, { recursive: true, force: true }).catch(() => {})
+              }
+            } catch {
+              worktreeCleaned = true
+            }
+          } else {
+            worktreeCleaned = true
+          }
+        }
         const summary: SubagentSummary = {
           sessionId: ev.childId,
           parentSessionId: this.sessionId,
@@ -1316,6 +1416,11 @@ export class ManagedSession {
           turnCount: 1,
           model: this.turnConfigRef.current.preferences.model,
           worktreePath: wtPath,
+          worktreeGitDir,
+          baseSha,
+          worktreeCleaned,
+          cleanupController: new AbortController(),
+          cleanupWorktree,
         })
       } else if (ev.type === 'subagent_complete') {
         const rec = this.subagents.get(ev.childId)
@@ -1524,6 +1629,7 @@ export class ManagedSession {
       onStreamDelta: opts?.onStreamDelta,
       onToolDiff: opts?.onToolDiff,
       spawnChild: async (spec) => {
+        const cleanupController = new AbortController()
         const res = await spawnSubagent(
           this.sessionCtx,
           {
@@ -1543,6 +1649,8 @@ export class ManagedSession {
             kreeyaHome: this.kreeyaHome,
             repoRoot: this.workspace.paths.repoRoot,
             keepWorktree: true,
+            cleanupSignal: cleanupController.signal,
+            shouldCleanupWorktree: this.shouldCleanupSubagentWorktree,
             onSpawn: ({
               sessionId: childId,
               spec: childSpec,
@@ -1577,6 +1685,8 @@ export class ManagedSession {
                 worktreePath: childWt,
                 worktreeGitDir: childWtGitDir,
                 baseSha: childBaseSha,
+                worktreeCleaned: false,
+                cleanupController,
                 abort,
               })
               this.onSubagentUpdate?.({ ...summary })
@@ -1734,7 +1844,8 @@ export class ManagedSession {
           },
         )
       },
-      applyChildChanges: (subagentId) => this.applySubagentChanges(subagentId),
+      applyChildChanges: (subagentId, opts) => this.applySubagentChanges(subagentId, opts),
+      cleanupChild: (subagentId) => this.cleanupSubagent(subagentId),
     })
 
     this.activeTurnPromise = runPromise
@@ -1892,17 +2003,40 @@ export class ManagedSession {
     }
   }
 
-  async applySubagentChanges(subagentId: string): Promise<{
+  async cleanupSubagent(subagentId: string): Promise<{ subagentId: string; cleaned: boolean }> {
+    const rec = this.subagents.get(subagentId)
+    if (!rec) {
+      throw new Error(`Unknown subagent: ${subagentId}`)
+    }
+    if (rec.summary.status === 'running') {
+      throw new Error(`Cannot clean up subagent ${subagentId} while it is still running.`)
+    }
+    if (rec.worktreeCleaned) {
+      return { subagentId, cleaned: false }
+    }
+    if (!rec.cleanupController.signal.aborted) {
+      rec.cleanupController.abort('cleanup_subagent')
+    }
+    await rec.cleanupWorktree?.().catch(() => {})
+    rec.worktreeCleaned = true
+    return { subagentId, cleaned: true }
+  }
+
+  async applySubagentChanges(
+    subagentId: string,
+    opts?: { cleanupAfterApply?: boolean },
+  ): Promise<{
     appliedFiles: string[]
     skippedFiles: string[]
     conflicts: string[]
+    cleanedUp: boolean
   }> {
     const rec = this.subagents.get(subagentId)
     if (!rec) {
       throw new Error(`Unknown subagent: ${subagentId}`)
     }
-    if (rec.summary.mode !== 'isolated-write' || !rec.worktreeGitDir || !rec.baseSha) {
-      return { appliedFiles: [], skippedFiles: [], conflicts: [] }
+    if (rec.summary.mode !== 'isolated-write' || !rec.worktreeGitDir || !rec.baseSha || rec.worktreeCleaned) {
+      return { appliedFiles: [], skippedFiles: [], conflicts: [], cleanedUp: false }
     }
 
     const parentWt = this.workspace.paths.worktreePath
@@ -1945,7 +2079,7 @@ export class ManagedSession {
     }
 
     if (conflicts.length > 0) {
-      return { appliedFiles, skippedFiles, conflicts }
+      return { appliedFiles, skippedFiles, conflicts, cleanedUp: false }
     }
 
     // 2. Apply tracked diffs from child baseSha into parent worktree via --3way (idempotent)
@@ -1998,10 +2132,17 @@ export class ManagedSession {
       appliedFiles.push(item.rel)
     }
 
+    let cleanedUp = false
+    if (opts?.cleanupAfterApply && conflicts.length === 0) {
+      const cleanRes = await this.cleanupSubagent(subagentId)
+      cleanedUp = cleanRes.cleaned
+    }
+
     return {
       appliedFiles: [...new Set(appliedFiles)],
       skippedFiles: [...new Set(skippedFiles)],
       conflicts,
+      cleanedUp,
     }
   }
 
