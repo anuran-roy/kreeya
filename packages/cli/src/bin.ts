@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { KreeyaDaemon, pruneEmptySessionsOnDisk } from '@kreeya/daemon'
 import { dispatchCliInput } from './commands'
@@ -176,9 +177,15 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
   let activeSessionId: string | null = null
   let printedResumeHint = false
 
+  const kreeyaHome = process.env.KREEYA_HOME ?? path.join(os.homedir(), '.kreeya')
+
   const printResumeOnce = () => {
     if (printedResumeHint || !activeSessionId) return
     printedResumeHint = true
+    // Skip resume hint if the session was auto-pruned on exit (no messages sent)
+    if (!fs.existsSync(path.join(kreeyaHome, 'sessions', activeSessionId, 'session.json'))) {
+      return
+    }
     try {
       fs.writeSync(1, formatResumeHint(activeSessionId))
     } catch {

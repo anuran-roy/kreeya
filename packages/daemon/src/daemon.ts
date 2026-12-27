@@ -379,11 +379,19 @@ export class KreeyaDaemon {
         }
       })
       socket.on('close', () => {
+        const detachedSessionId = this.attachedClients.get(socket)
         this.attachedClients.delete(socket)
+        if (detachedSessionId) {
+          void this.maybeAutoPruneEmptySession(detachedSessionId)
+        }
       })
       socket.on('error', () => {
+        const detachedSessionId = this.attachedClients.get(socket)
         this.attachedClients.delete(socket)
         socket.destroy()
+        if (detachedSessionId) {
+          void this.maybeAutoPruneEmptySession(detachedSessionId)
+        }
       })
     })
 
@@ -1537,6 +1545,30 @@ export class KreeyaDaemon {
     })
   }
 
+  /**
+   * Lifecycle hook: automatically prune a session (and its scratch worktree) when it exits
+   * with zero user messages, no active run, no other attached clients, and no pending modals.
+   */
+  private async maybeAutoPruneEmptySession(sessionId: string): Promise<void> {
+    const session = this.sessions.get(sessionId)
+    if (!session) return
+    if (session.getState().status === 'running') return
+    for (const sid of this.attachedClients.values()) {
+      if (sid === sessionId) return
+    }
+    if (
+      this.approvalBroker.listPending(sessionId).length > 0 ||
+      this.questionBroker.listPending(sessionId).length > 0
+    ) {
+      return
+    }
+    if (!(await session.isEmpty())) return
+    this.sessions.delete(sessionId)
+    this.checkpoints.delete(sessionId)
+    this.compactions.delete(sessionId)
+    await session.close().catch(() => {})
+  }
+
   async stop(): Promise<void> {
     this.approvalBroker.clearAll()
     this.questionBroker.clearAll()
@@ -1546,6 +1578,14 @@ export class KreeyaDaemon {
       sock.destroy()
     }
     this.attachedClients.clear()
+    for (const [sid, session] of [...this.sessions.entries()]) {
+      if (await session.isEmpty().catch(() => false)) {
+        this.sessions.delete(sid)
+        this.checkpoints.delete(sid)
+        this.compactions.delete(sid)
+        await session.close().catch(() => {})
+      }
+    }
     if (this.server) {
       await new Promise<void>((resolve) => {
         this.server!.close(() => resolve())

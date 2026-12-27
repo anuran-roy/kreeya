@@ -2683,7 +2683,14 @@ export class ManagedSession {
     }
   }
 
+  async isEmpty(): Promise<boolean> {
+    if (this.state.turnCount > 0) return false
+    const events = await this.store.readEvents().catch(() => [])
+    return !events.some((e) => e.type === 'user_message')
+  }
+
   async close(): Promise<void> {
+    const empty = await this.isEmpty()
     this.activeTurnAbort?.abort('session closed')
     this.sessionCtx.sandbox.killBySession(this.sessionId)
     for (const rec of this.subagents.values()) {
@@ -2693,7 +2700,16 @@ export class ManagedSession {
     this.unregisterBus()
     this.state.status = 'closed'
     this.state.updatedAt = new Date().toISOString()
-    await this.store.writeStateAtomic(this.getState())
     await this.workspace.cleanup()
+    if (empty) {
+      await fs
+        .rm(path.join(this.kreeyaHome, 'sessions', this.sessionId), {
+          recursive: true,
+          force: true,
+        })
+        .catch(() => {})
+    } else {
+      await this.store.writeStateAtomic(this.getState())
+    }
   }
 }
