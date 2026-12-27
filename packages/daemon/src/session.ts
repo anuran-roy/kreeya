@@ -265,6 +265,11 @@ function buildLlmToolsForSession(
             enum: ['coder', 'reviewer'],
             description: 'Optional sub-agent role.',
           },
+          model: {
+            type: 'string',
+            description:
+              'Optional LLM model ID (e.g. "openrouter/anthropic/claude-sonnet-4") to run this sub-agent on. Defaults to inheriting the parent agent\'s active model.',
+          },
         },
         required: ['task'],
       },
@@ -516,7 +521,9 @@ async function executeLlmToolCall(
         const mode = extraCtx.isRepoTrusted ? requestedMode : 'readonly'
         const role =
           input.role === 'coder' || input.role === 'reviewer' ? input.role : undefined
-        const sub = await extraCtx.spawnChild({ task, mode, role })
+        const model =
+          typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined
+        const sub = await extraCtx.spawnChild({ task, mode, role, model })
         return {
           output: JSON.stringify({
             sessionId: sub.sessionId,

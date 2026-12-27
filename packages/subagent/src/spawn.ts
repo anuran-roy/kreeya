@@ -15,6 +15,7 @@ export interface SubagentSpec {
   mode: 'readonly' | 'isolated-write'
   role?: 'coder' | 'reviewer'
   task: string
+  model?: string
   worktreePath?: string
   readOnlyWorktreePath?: string
   policyOverrides?: Record<string, unknown>
@@ -80,7 +81,17 @@ export async function spawnSubagent(
   }
 
   // Strictly monotonic attenuation from the parent's frozen turn config
-  const childConfig = mergeMonotonic(parentConfig, spec.policyOverrides ?? {}, false)
+  const baseChildConfig = mergeMonotonic(parentConfig, spec.policyOverrides ?? {}, false)
+  const requestedModel = spec.model?.trim()
+  const childConfig = requestedModel
+    ? {
+        ...baseChildConfig,
+        preferences: {
+          ...baseChildConfig.preferences,
+          model: requestedModel,
+        },
+      }
+    : baseChildConfig
   const childId = `sub_${crypto.randomUUID().slice(0, 8)}`
   const abortController = new AbortController()
   activeChildren.add(childId)
