@@ -57,6 +57,8 @@ import {
 import { KreeyaTheme, resolveEffectiveTheme } from './tui/theme'
 import {
   ApprovalInputGuard,
+  isStaleApprovalError,
+  isStaleQuestionError,
   KREEYA_TERMINAL_TITLE,
   matchTabShortcut,
   restoreTerminalTitle,
@@ -1187,13 +1189,21 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       await opts.client.respondQuestion(submission)
     } catch (err) {
       if (tabs.has(tab) && tab.epoch === epoch && removed) {
-        if (!tab.questions.some((q) => q.questionId === removed.questionId)) {
-          tab.questions.unshift(removed)
+        if (isStaleQuestionError(err)) {
+          tab.questionControllers.delete(submission.questionId)
+          appendToTab(tab, {
+            role: 'system',
+            text: `Question ${submission.questionId} already expired or was resolved.`,
+          })
+        } else {
+          if (!tab.questions.some((q) => q.questionId === removed.questionId)) {
+            tab.questions.unshift(removed)
+          }
+          appendToTab(tab, {
+            role: 'error',
+            text: `Failed to send question reply (retry in dialog): ${(err as Error).message}`,
+          })
         }
-        appendToTab(tab, {
-          role: 'error',
-          text: `Failed to send question reply (retry in dialog): ${(err as Error).message}`,
-        })
         if (tab === tabs.active) syncModalsToActiveTab()
         refreshChrome()
         renderer.requestRender()
@@ -1638,6 +1648,39 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     if (ev.usage) {
       tab.usage = ev.usage
     }
+    // Reconcile pending modals against the daemon's authoritative snapshot so reconnects
+    // or missed push events never leave stale approval/question dialogs open.
+    const pendingApprovalIds = new Set(ev.pendingApprovals.map((a) => a.approvalId))
+    const pendingQuestionIds = new Set(ev.pendingQuestions.map((q) => q.questionId))
+    let modalsChanged = false
+    if (tab.approvals.some((a) => !pendingApprovalIds.has(a.approvalId))) {
+      tab.approvals = tab.approvals.filter((a) => pendingApprovalIds.has(a.approvalId))
+      modalsChanged = true
+    }
+    for (const a of ev.pendingApprovals) {
+      if (!tab.approvals.some((p) => p.approvalId === a.approvalId)) {
+        tab.approvals.push({
+          approvalId: a.approvalId,
+          tool: a.tool,
+          command: a.command,
+          reason: a.reason,
+        })
+        modalsChanged = true
+      }
+    }
+    if (tab.questions.some((q) => !pendingQuestionIds.has(q.questionId))) {
+      for (const q of tab.questions) {
+        if (!pendingQuestionIds.has(q.questionId)) tab.questionControllers.delete(q.questionId)
+      }
+      tab.questions = tab.questions.filter((q) => pendingQuestionIds.has(q.questionId))
+      modalsChanged = true
+    }
+    for (const q of ev.pendingQuestions) {
+      if (!tab.questions.some((p) => p.questionId === q.questionId)) {
+        tab.questions.push(q)
+        modalsChanged = true
+      }
+    }
     // Preferences/security are daemon-global; only the tab on screen drives the chrome so a
     // background session's sync can't flip theme/model mid-interaction.
     if (tab !== tabs.active) {
@@ -1677,7 +1720,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     ) {
       activeClassifierMode = ev.securitySummary.classifierMode
     }
-    refreshChrome()
+    if (modalsChanged) syncModalsToActiveTab()
+    else refreshChrome()
   }
 
   if (opts.initialTranscript && opts.initialTranscript.length > 0) {
@@ -1852,6 +1896,24 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       if (onScreen) syncModalsToActiveTab()
       else refreshChrome()
       renderer.requestRender()
+    } else if (ev.event === 'approval_resolved') {
+      if (tab.approvals.some((a) => a.approvalId === ev.approvalId)) {
+        tab.approvals = tab.approvals.filter((a) => a.approvalId !== ev.approvalId)
+        if (ev.denialReason === 'timeout') {
+          appendToTab(tab, {
+            role: 'system',
+            text: `Approval ${ev.approvalId} timed out (denied).`,
+          })
+        } else if (ev.denialReason === 'aborted') {
+          appendToTab(tab, {
+            role: 'system',
+            text: `Approval ${ev.approvalId} aborted.`,
+          })
+        }
+        if (onScreen) syncModalsToActiveTab()
+        else refreshChrome()
+        renderer.requestRender()
+      }
     } else if (ev.event === 'question_request') {
       if (!tab.questions.some((q) => q.questionId === ev.questionId)) {
         tab.questions.push({
@@ -1863,6 +1925,25 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       }
       if (onScreen) syncModalsToActiveTab()
       else refreshChrome()
+    } else if (ev.event === 'question_resolved') {
+      if (tab.questions.some((q) => q.questionId === ev.questionId)) {
+        tab.questions = tab.questions.filter((q) => q.questionId !== ev.questionId)
+        tab.questionControllers.delete(ev.questionId)
+        if (ev.cancelReason === 'timeout') {
+          appendToTab(tab, {
+            role: 'system',
+            text: `Question ${ev.questionId} timed out.`,
+          })
+        } else if (ev.cancelReason === 'aborted') {
+          appendToTab(tab, {
+            role: 'system',
+            text: `Question ${ev.questionId} aborted.`,
+          })
+        }
+        if (onScreen) syncModalsToActiveTab()
+        else refreshChrome()
+        renderer.requestRender()
+      }
     } else if (ev.event === 'subagent_update') {
       // The agents list and inspect view always belong to the tab on screen.
       if (!onScreen) return
@@ -1912,15 +1993,25 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     const sessionId = tab.session.sessionId
     let conn: Awaited<ReturnType<typeof opts.client.attach>> | null = null
     let lastErr: unknown = null
+    // Buffer push events that arrive in the same socket chunk (or before the attach promise
+    // microtask resumes) so `conn.initialSync` is always applied before newer push deltas.
+    let initialSyncApplied = false
+    const bufferedPushes: DaemonPushEvent[] = []
     const backoffMs = [0, 250, 600]
     for (let attempt = 0; attempt < backoffMs.length; attempt++) {
       if (backoffMs[attempt] > 0) {
         await new Promise((r) => setTimeout(r, backoffMs[attempt]))
       }
       if (!tabs.has(tab) || tab.epoch !== epoch || shuttingDown) return
+      bufferedPushes.length = 0
       try {
         conn = await opts.client.attach(sessionId, (ev) => {
-          if (tab.epoch === epoch) handleDaemonPush(tab, ev)
+          if (tab.epoch !== epoch) return
+          if (!initialSyncApplied) {
+            bufferedPushes.push(ev)
+            return
+          }
+          handleDaemonPush(tab, ev)
         })
         lastErr = null
         break
@@ -1945,25 +2036,18 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     tab.conn = conn
     if (conn.initialSync.event === 'ui_state_sync') {
       applyUiStateSync(tab, conn.initialSync)
-      for (const a of conn.initialSync.pendingApprovals) {
-        if (!tab.approvals.some((p) => p.approvalId === a.approvalId)) {
-          tab.approvals.push({
-            approvalId: a.approvalId,
-            tool: a.tool,
-            command: a.command,
-            reason: a.reason,
-          })
-        }
-      }
-      for (const q of conn.initialSync.pendingQuestions) {
-        if (!tab.questions.some((p) => p.questionId === q.questionId)) tab.questions.push(q)
-      }
-      if (tab === tabs.active) {
-        syncModalsToActiveTab()
-        if (tab.busy) startLoader()
-      } else {
-        refreshChrome()
-      }
+    }
+    initialSyncApplied = true
+    for (const ev of bufferedPushes) {
+      if (!tabs.has(tab) || tab.epoch !== epoch || shuttingDown) break
+      handleDaemonPush(tab, ev)
+    }
+    bufferedPushes.length = 0
+    if (tab === tabs.active) {
+      syncModalsToActiveTab()
+      if (tab.busy) startLoader()
+    } else {
+      refreshChrome()
     }
   }
 
@@ -2226,7 +2310,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       try {
         await retryOnce(() => opts.client.respondApproval(approval.approvalId, 'deny-once'))
       } catch (err) {
-        cleanupFailures.push(`deny approval ${approval.approvalId}: ${(err as Error).message}`)
+        if (!isStaleApprovalError(err)) {
+          cleanupFailures.push(`deny approval ${approval.approvalId}: ${(err as Error).message}`)
+        }
       }
     }
     for (const question of pendingQuestions) {
@@ -2239,7 +2325,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           }),
         )
       } catch (err) {
-        cleanupFailures.push(`cancel question ${question.questionId}: ${(err as Error).message}`)
+        if (!isStaleQuestionError(err)) {
+          cleanupFailures.push(`cancel question ${question.questionId}: ${(err as Error).message}`)
+        }
       }
     }
     if (cleanupFailures.length > 0 && !shuttingDown) {
@@ -2891,13 +2979,21 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
             await opts.client.respondApproval(current.approvalId, decision)
           } catch (err) {
             if (tabs.has(tab) && tab.epoch === epoch) {
-              if (!tab.approvals.some((a) => a.approvalId === current.approvalId)) {
-                tab.approvals.unshift(current)
+              if (isStaleApprovalError(err)) {
+                // Approval already timed out or was resolved on the daemon — keep the modal closed.
+                appendToTab(tab, {
+                  role: 'system',
+                  text: `Approval ${current.approvalId} already expired or was resolved.`,
+                })
+              } else {
+                if (!tab.approvals.some((a) => a.approvalId === current.approvalId)) {
+                  tab.approvals.unshift(current)
+                }
+                appendToTab(tab, {
+                  role: 'error',
+                  text: `Failed to send approval ${current.approvalId} (retry in dialog): ${(err as Error).message}`,
+                })
               }
-              appendToTab(tab, {
-                role: 'error',
-                text: `Failed to send approval ${current.approvalId} (retry in dialog): ${(err as Error).message}`,
-              })
               if (tab === tabs.active) syncModalsToActiveTab()
               refreshChrome()
               renderer.requestRender()

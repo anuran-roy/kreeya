@@ -4,6 +4,8 @@ import {
   APPROVAL_INPUT_GUARD_MS,
   ApprovalInputGuard,
   displayWidth,
+  isStaleApprovalError,
+  isStaleQuestionError,
   MAX_TUI_TABS,
   KREEYA_TERMINAL_TITLE,
   KREEYA_TITLE_OSC,
@@ -340,5 +342,23 @@ describe('tab keyboard shortcuts', () => {
     expect(matchTabShortcut({ name: 'tab' })).toBeNull()
     expect(matchTabShortcut({ name: 'n' })).toBeNull()
     expect(matchTabShortcut({ name: 't' })).toBeNull()
+  })
+})
+
+describe('stale approval/question error detection', () => {
+  it('recognizes APPROVAL_NOT_FOUND code and legacy not-found messages', () => {
+    const coded = Object.assign(new Error('anything'), { code: 'APPROVAL_NOT_FOUND' })
+    expect(isStaleApprovalError(coded)).toBe(true)
+    expect(isStaleApprovalError(new Error('No pending approval found: appr_1234'))).toBe(true)
+    expect(isStaleApprovalError(new Error('IPC request timed out'))).toBe(false)
+    expect(isStaleApprovalError(null)).toBe(false)
+  })
+
+  it('recognizes QUESTION_NOT_FOUND code and legacy not-found messages', () => {
+    const coded = Object.assign(new Error('anything'), { code: 'QUESTION_NOT_FOUND' })
+    expect(isStaleQuestionError(coded)).toBe(true)
+    expect(isStaleQuestionError(new Error('No pending question found: ask_1234'))).toBe(true)
+    expect(isStaleQuestionError(new Error('ECONNREFUSED'))).toBe(false)
+    expect(isStaleQuestionError(undefined)).toBe(false)
   })
 })
