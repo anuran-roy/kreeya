@@ -201,6 +201,13 @@ export interface LaunchTuiOptions {
 }
 
 export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
+  // Branch the first session's worktree was based on (`--branch`, preserved across resume).
+  // New tabs and /new reuse it so every session in this window starts from the same branch.
+  // Captured once: switching or resuming other sessions later does not change it.
+  const launchBaseBranch = opts.session.baseBranch?.trim() || undefined
+  const createSiblingSession = (repoRoot: string) =>
+    opts.client.createSession(repoRoot, undefined, launchBaseBranch)
+  const onBranchNote = launchBaseBranch ? ` on branch "${launchBaseBranch}"` : ''
   const initialSkills = await opts.client.listSkills(opts.session.sessionId, true).catch(() => ({
     active: opts.session.approvedSkills,
     pending: [] as PendingSkillSummary[],
@@ -1956,12 +1963,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   }
 
   const startNewSession = async () => {
-    const created = await opts.client.createSession(appState.session.repoRoot)
+    const created = await createSiblingSession(appState.session.repoRoot)
     await switchToSession(
       created,
       undefined,
       undefined,
-      `Started new session ${created.sessionId}.`,
+      `Started new session ${created.sessionId}${onBranchNote}.`,
     )
   }
 
@@ -2015,7 +2022,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     }
     openingTab = true
     try {
-      const created = await opts.client.createSession(appState.session.repoRoot)
+      const created = await createSiblingSession(appState.session.repoRoot)
       if (shuttingDown) return
       saveActiveDraft()
       const tab = tabs.add(createTabRuntime(created))
@@ -2023,7 +2030,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       showActiveTab({ scanSkills: true })
       appendToTab(tab, {
         role: 'system',
-        text: `Opened tab ${tabs.indexOf(tab.id) + 1} · ${created.sessionId}.`,
+        text: `Opened tab ${tabs.indexOf(tab.id) + 1} · ${created.sessionId}${onBranchNote}.`,
       })
       await attachTab(tab)
     } finally {
@@ -2632,22 +2639,34 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
             modalStatusMsg = `Classifier mode set to "${next}"`
           } else if (selectedRow.id.startsWith('approve:')) {
             const skillId = selectedRow.id.slice('approve:'.length)
+            // Bind to the tab the approval was made in. `appState` follows whichever tab is on
+            // screen, so reading it after the awaits below could target a different session.
+            const tab = tabs.active
+            const sessionId = tab.session.sessionId
+            const epoch = tab.epoch
+            const stillOwned = () => tabs.has(tab) && tab.epoch === epoch
             await closeSettingsModal(true)
             void opts.client
-              .slash(appState.session.sessionId, `/approve ${skillId}`)
+              .slash(sessionId, `/approve ${skillId}`)
               .then(async (res) => {
-                if (res.output) appendTranscript('system', res.output)
+                if (!stillOwned()) return
+                if (res.output) appendToTab(tab, { role: 'system', text: res.output })
                 const [nextState, nextSkills] = await Promise.all([
-                  opts.client.getSession(appState.session.sessionId),
-                  opts.client.listSkills(appState.session.sessionId, false),
+                  opts.client.getSession(sessionId),
+                  opts.client.listSkills(sessionId, false),
                 ])
-                appState.session = nextState
-                appState.activeSkills = nextState.approvedSkills
-                appState.pendingSkills = nextSkills.pending
+                if (!stillOwned()) return
+                tab.session = nextState
+                tab.activeSkills = nextState.approvedSkills
+                tab.pendingSkills = nextSkills.pending
                 refreshChrome()
               })
               .catch((err) => {
-                appendTranscript('error', `Approve error: ${(err as Error).message}`)
+                if (!stillOwned()) return
+                appendToTab(tab, {
+                  role: 'error',
+                  text: `Approve error: ${(err as Error).message}`,
+                })
               })
             return
           }
