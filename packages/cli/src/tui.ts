@@ -23,7 +23,13 @@ import { ApiKeyModalController } from './tui/api-key-modal'
 import { AgentsModalController, SubagentInspectController } from './tui/agents-modal'
 import { AutoSuggestEngine } from './tui/auto-suggest'
 import { copyToClipboard } from './tui/clipboard'
-import { editInExternalEditor, ExternalEditorResult, resolveEditorCommand } from './tui/external-editor'
+import {
+  detachStdin,
+  discardBufferedStdin,
+  editInExternalEditor,
+  ExternalEditorResult,
+  resolveEditorCommand,
+} from './tui/external-editor'
 import { HistoryEntry, PromptHistoryNavigator } from './tui/history-navigator'
 import {
   ApprovalModalData,
@@ -3357,14 +3363,21 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       return
     }
     externalEditorOpen = true
+    // renderer.suspend() pauses its own reader, but any other stdin listener (or Bun's eager
+    // TTY reads) keeps pulling bytes, so the editor and the TUI split the input between them and
+    // each stolen newline was submitted as a separate queued prompt. Detach stdin entirely.
+    const reattachStdin = detachStdin(process.stdin)
     try {
       result = await editInExternalEditor({ initialText })
     } catch (err) {
       result = { status: 'failed', editor: resolveEditorCommand(), message: (err as Error).message }
     } finally {
-      externalEditorOpen = false
+      // Anything buffered while the editor owned the terminal belongs to the editor, not the prompt.
+      discardBufferedStdin(process.stdin)
       if (!shuttingDown) {
         await renderer.resume()
+        reattachStdin()
+        promptInput.value = ''
         applyTerminalTitle()
         termWidth = process.stdout.columns ?? renderer.terminalWidth ?? 100
         termHeight = process.stdout.rows ?? renderer.terminalHeight ?? 30
@@ -3374,6 +3387,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         refreshChrome()
         renderer.requestRender()
       }
+      externalEditorOpen = false
     }
     if (shuttingDown) return
     if (result.status === 'failed') {
@@ -3388,6 +3402,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   }
 
   promptInput.on(InputRenderableEvents.ENTER, async (submitted: string) => {
+    // Keystrokes meant for the external editor must never be submitted as prompts.
+    if (externalEditorOpen) return
     const front = resolveFrontmostLayer(getUiLayers())
     if (front && front.id !== 'mainWorkspace' && front.id !== 'suggest') return
     const text = (submitted ?? promptInput.value).trim()

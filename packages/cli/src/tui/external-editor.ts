@@ -37,6 +37,44 @@ export function normalizeEditedPrompt(raw: string): string {
   return raw.replace(/\r\n?/g, '\n').trim()
 }
 
+/**
+ * Fully releases the parent's hold on stdin while a child editor owns the TTY.
+ *
+ * Pausing the renderer is not enough on its own: any remaining `data`/`readable` listener keeps
+ * the stream flowing (and under Bun, a paused stdin can keep reading), so the parent and the
+ * editor race for the same bytes. The parent's share ends up in the prompt input, where every
+ * newline acts as Enter and gets queued as a separate prompt. This detaches every listener,
+ * pauses the stream, and returns a restore function that hands the listeners back (skipping any
+ * the renderer already re-attached on resume). Call `discardBufferedStdin` before resuming.
+ */
+export function detachStdin(stdin: NodeJS.ReadStream = process.stdin): () => void {
+  const events = ['data', 'readable'] as const
+  const saved = events.map((event) => {
+    const listeners = stdin.listeners(event) as ((...args: unknown[]) => void)[]
+    for (const fn of listeners) stdin.removeListener(event, fn)
+    return { event, listeners }
+  })
+  stdin.pause()
+  return () => {
+    for (const { event, listeners } of saved) {
+      for (const fn of listeners) {
+        if (!stdin.listeners(event).includes(fn)) stdin.on(event, fn)
+      }
+    }
+  }
+}
+
+/** Drops bytes that were read into the stream buffer while the editor owned the terminal. */
+export function discardBufferedStdin(stdin: NodeJS.ReadStream = process.stdin): void {
+  try {
+    while (stdin.readableLength > 0 && stdin.read() !== null) {
+      // discard
+    }
+  } catch {
+    // Best effort: some stream states disallow read(); nothing useful to drop then.
+  }
+}
+
 function runEditor(editor: string, file: string, platform: NodeJS.Platform, cwd?: string) {
   return new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>((resolve) => {
     // Like git, run the editor through the shell so `$EDITOR` can carry arguments
