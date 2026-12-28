@@ -79,3 +79,5 @@ const turn = await client.sendPrompt(session.sessionId, '!git status --short')
 ### Adding a slash command (`dispatchCliInput`)
 
 Add a branch in `packages/cli/src/commands.ts` returning `CommandExecutionResult` (`{ output, shouldExit?, state?, pendingSkills?, activeSkills? }`). `launchKreeyaTui` merges any returned `state`, `activeSkills`, or `pendingSkills` into `TuiAppState` and refreshes the header and sidebar immediately.
+
+Commands that need the raw terminal, like `/edit`, are intercepted in the TUI's `promptInput` ENTER handler before `dispatchCliInput` runs. `/edit` calls `renderer.suspend()`, runs `editInExternalEditor()` from `packages/cli/src/tui/external-editor.ts` (temp file mode `0600`, editor resolved like git: `$VISUAL` then `$EDITOR`), then calls `renderer.resume()` and submits the edited text through the normal prompt path. `dispatchCliInput` only returns a "TUI only" message for `/edit`.
