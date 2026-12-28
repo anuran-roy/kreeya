@@ -3227,9 +3227,16 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     preventDefault?: () => void
   }
 
+  // /edit lifecycle flags (declared before the keypress handler, which consults them).
+  let externalEditorOpen = false
+  let externalEditorResuming = false
+
   renderer.keyInput.on('keypress', async (key: TuiKeyPress) => {
     // Ctrl+C copies active text selection if present; otherwise exits cleanly
     if (key.ctrl && key.name === 'c') {
+      // While /edit hands the terminal to $EDITOR, Ctrl+C belongs to the editor; never exit
+      // Kreeya (and lose the draft) because of a stray keypress that slipped through.
+      if (externalEditorOpen || externalEditorResuming) return
       if (renderer.hasSelection) {
         const copied = await copyCurrentSelection(true)
         if (copied) return
@@ -3351,8 +3358,6 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   }
 
   // /edit: hand the terminal to $VISUAL/$EDITOR for a long, multi-line prompt, then submit it.
-  let externalEditorOpen = false
-  let externalEditorResuming = false
   const openExternalEditor = async (initialText: string) => {
     if (externalEditorOpen || externalEditorResuming || shuttingDown) return
     // Guard before awaiting suspend() so another Enter cannot start a concurrent editor

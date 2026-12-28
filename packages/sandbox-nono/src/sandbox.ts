@@ -69,7 +69,10 @@ function createNoTmpNonoProfile(isLinux: boolean): string {
     filesystem: {
       write_file: writeFiles.filter((p) => fs.existsSync(p)),
       write: writeDirs.filter((p) => fs.existsSync(p)),
-      deny: ['$WORKDIR/.kreeya/skills', '$WORKDIR/.agents/skills'],
+      // NOTE: no `deny` of skill dirs here. Linux Landlock cannot deny a sub-path of an
+      // allowed directory, so nono refuses to start any command with such a rule. Skill
+      // dirs are instead kept out of the worktree entirely (see @kreeya/workspace
+      // hideSkillDirsInWorktree / materializeSkillView), which works on every OS.
     },
   }
   fs.writeFileSync(profilePath, `${JSON.stringify(profile, null, 2)}\n`, {

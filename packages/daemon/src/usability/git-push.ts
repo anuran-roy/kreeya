@@ -5,10 +5,18 @@ import { runHardenedGit, runHardenedWorktreeGit } from '@kreeya/workspace'
 const SENSITIVE_FILE_PATTERNS: RegExp[] = [
   /(^|\/)\.env($|\.)/i,
   /\.(pem|key|p12|pfx|jks|keystore)$/i,
-  /(^|\/)(id_rsa|id_ed25519|id_ecdsa|id_dsa)(\.pub)?$/i,
+  /(^|\/)(id_rsa|id_ed25519|id_ecdsa|id_dsa)[^/]*$/i,
   /(^|\/)(\.npmrc|\.pypirc|\.netrc)$/i,
   /(^|\/).*?(secret|credential|credentials|token|apikey|api_key).*$/i,
 ]
+
+export function isSensitivePath(file: string): boolean {
+  const norm = file.replace(/\\/g, '/')
+  return SENSITIVE_FILE_PATTERNS.some((re) => re.test(norm))
+}
+
+/** Max commits rendered in the push preview; the rest are summarised as "...and N more". */
+export const PUSH_PREVIEW_COMMIT_CAP = 50
 
 export function stripRemoteCredentials(rawUrl: string): string {
   const trimmed = rawUrl.trim()
@@ -30,7 +38,10 @@ export interface PushPreview {
   sanitizedRemoteUrl: string
   sourceBranch: string
   targetBranch: string
+  /** `<short-sha> <subject>` for commits that will be sent, newest first (capped for display). */
   commits: string[]
+  /** Total number of commits that will be sent (may exceed `commits.length`). */
+  commitCount: number
   changedFiles: string[]
   warnings: string[]
   diverged: boolean
@@ -68,31 +79,25 @@ export async function preparePushPreview(opts: {
   }
   const sanitizedRemoteUrl = stripRemoteCredentials(rawRemoteUrl)
 
-  // Check if remote target branch exists and whether it has diverged (never force-push)
-  let compareBase = opts.baseSha
+  const git = (args: string[]) =>
+    runHardenedWorktreeGit(opts.worktreeGitDir, opts.worktreePath, args)
+
+  // Check if remote target branch exists and whether it has diverged (never force-push).
+  let remoteTipSha: string | undefined
   let diverged = false
   let divergedMessage: string | undefined
 
   try {
-    const { stdout: lsOut } = await runHardenedWorktreeGit(
-      opts.worktreeGitDir,
-      opts.worktreePath,
-      ['ls-remote', '--heads', remoteName, opts.targetBranch],
-    )
-    const remoteSha = lsOut.trim().split(/\s+/)[0]
-    if (remoteSha && /^[0-9a-f]{40}$/i.test(remoteSha)) {
-      await runHardenedWorktreeGit(opts.worktreeGitDir, opts.worktreePath, [
-        'fetch',
-        '--no-tags',
-        remoteName,
-        `refs/heads/${opts.targetBranch}`,
-      ])
-      const isAncestor = await runHardenedWorktreeGit(opts.worktreeGitDir, opts.worktreePath, [
-        'merge-base',
-        '--is-ancestor',
-        'FETCH_HEAD',
-        'HEAD',
-      ])
+    const targetRef = `refs/heads/${opts.targetBranch}`
+    const { stdout: lsOut } = await git(['ls-remote', '--heads', remoteName, targetRef])
+    // ls-remote patterns match ref suffixes; only accept the exact target ref.
+    const remoteSha = lsOut
+      .split('\n')
+      .map((l) => l.trim().split(/\s+/))
+      .find(([, ref]) => ref === targetRef)?.[0]
+    if (remoteSha && /^[0-9a-f]{40,64}$/i.test(remoteSha)) {
+      await git(['fetch', '--no-tags', remoteName, targetRef])
+      const isAncestor = await git(['merge-base', '--is-ancestor', remoteSha, 'HEAD'])
         .then(() => true)
         .catch(() => false)
 
@@ -100,47 +105,73 @@ export async function preparePushPreview(opts: {
         diverged = true
         divergedMessage = `Refused to push: remote branch ${remoteName}/${opts.targetBranch} (${remoteSha.slice(0, 8)}) has diverged from ${opts.sourceBranch}. Rebase or merge the remote changes first; Kreeya never force-pushes.`
       } else {
-        compareBase = 'FETCH_HEAD'
+        remoteTipSha = remoteSha
       }
     }
   } catch {
-    // If remote is unreachable during preview, let push surface the real error or fall back to baseSha
+    // Remote unreachable during preview: fall back to the conservative "not on any
+    // remote-tracking ref" range below; the push itself will surface the real error.
   }
 
-  const { stdout: logOut } = await runHardenedWorktreeGit(opts.worktreeGitDir, opts.worktreePath, [
+  const range = await resolvePushRange(git, remoteName, remoteTipSha)
+
+  const commitCount = Number.parseInt(
+    (await git(['rev-list', '--count', ...range.revArgs]).catch(() => ({ stdout: '0' }))).stdout.trim(),
+    10,
+  ) || 0
+
+  const { stdout: logOut } = await git([
     'log',
-    '--oneline',
-    `${compareBase}..HEAD`,
+    `--max-count=${PUSH_PREVIEW_COMMIT_CAP}`,
+    '--format=%h %s',
+    ...range.revArgs,
   ]).catch(() => ({ stdout: '' }))
   const commits = logOut
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean)
 
-  const { stdout: filesOut } = await runHardenedWorktreeGit(
-    opts.worktreeGitDir,
-    opts.worktreePath,
-    ['diff', '--name-only', `${compareBase}..HEAD`],
-  ).catch(() => ({ stdout: '' }))
+  const filesArgs = range.filesBase
+    ? ['diff', '--name-only', '--no-renames', range.filesBase, 'HEAD']
+    : ['ls-tree', '-r', '--name-only', 'HEAD']
+  const { stdout: filesOut } = commitCount > 0
+    ? await git(filesArgs).catch(() => ({ stdout: '' }))
+    : { stdout: '' }
   const changedFiles = filesOut
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean)
 
+  // Scan every path touched by every commit that will be sent, not just the net diff:
+  // a secret added in one commit and deleted in a later one is still pushed in history.
+  const touched = commitCount > 0 ? await collectTouchedPaths(git, range.revArgs) : new Map()
+  const { stdout: headTreeOut } = await git(['ls-tree', '-r', '-z', '--name-only', 'HEAD']).catch(
+    () => ({ stdout: '' }),
+  )
+  const presentAtHead = new Set(headTreeOut.split('\0').filter(Boolean))
+
   const worktreeIncludes = await readWorktreeIncludeEntries(opts.repoRoot)
   const warnings: string[] = []
-  for (const file of changedFiles) {
+  for (const [file, touch] of touched) {
     const norm = file.replace(/\\/g, '/')
     const reasons: string[] = []
     if (worktreeIncludes.has(norm)) {
       reasons.push('listed in .worktreeinclude')
     }
-    if (SENSITIVE_FILE_PATTERNS.some((re) => re.test(norm))) {
+    if (isSensitivePath(norm)) {
       reasons.push('looks like a secret/env/key/credential file')
     }
-    if (reasons.length > 0) {
-      warnings.push(`⚠ WARNING: ${norm} (${reasons.join('; ')})`)
+    if (reasons.length === 0) continue
+    let where: string
+    if (touch.introducedBy) {
+      where = `introduced in ${touch.introducedBy}`
+      if (!presentAtHead.has(file)) {
+        where += `; deleted later${touch.deletedBy ? ` in ${touch.deletedBy}` : ''} but still in pushed history`
+      }
+    } else {
+      where = `deleted in ${touch.deletedBy ?? 'a pushed commit'}`
     }
+    warnings.push(`⚠ WARNING: ${norm} (${reasons.join('; ')}; ${where})`)
   }
 
   return {
@@ -149,6 +180,7 @@ export async function preparePushPreview(opts: {
     sourceBranch: opts.sourceBranch,
     targetBranch: opts.targetBranch,
     commits,
+    commitCount,
     changedFiles,
     warnings,
     diverged,
@@ -156,14 +188,103 @@ export async function preparePushPreview(opts: {
   }
 }
 
+type GitRunner = (args: string[]) => Promise<{ stdout: string; stderr: string }>
+
+/**
+ * Determines exactly which commits `git push` will send:
+ * - target branch exists on the remote: `<remoteTip>..HEAD`
+ * - otherwise: `HEAD --not --remotes=<remote>` (everything not reachable from any
+ *   remote-tracking ref of that remote; if it has none, all of HEAD's history).
+ * `filesBase` is the commit the file list is diffed against (undefined = all files at HEAD).
+ */
+async function resolvePushRange(
+  git: GitRunner,
+  remoteName: string,
+  remoteTipSha: string | undefined,
+): Promise<{ revArgs: string[]; filesBase?: string }> {
+  if (remoteTipSha) {
+    return { revArgs: [`${remoteTipSha}..HEAD`], filesBase: remoteTipSha }
+  }
+
+  const revArgs = ['HEAD', '--not', `--remotes=${remoteName}`]
+  const { stdout: refsOut } = await git([
+    'for-each-ref',
+    '--format=%(objectname)',
+    `refs/remotes/${remoteName}/`,
+  ]).catch(() => ({ stdout: '' }))
+  const remoteTips = [...new Set(refsOut.split('\n').map((l) => l.trim()).filter(Boolean))]
+
+  // Pick the merge-base with the remote that is closest to HEAD (fewest commits in between).
+  let best: { sha: string; distance: number } | undefined
+  for (const tip of remoteTips) {
+    const mb = (await git(['merge-base', 'HEAD', tip]).catch(() => ({ stdout: '' }))).stdout.trim()
+    if (!mb) continue
+    const distance = Number.parseInt(
+      (await git(['rev-list', '--count', `${mb}..HEAD`]).catch(() => ({ stdout: '' }))).stdout.trim(),
+      10,
+    )
+    if (Number.isNaN(distance)) continue
+    if (!best || distance < best.distance) best = { sha: mb, distance }
+  }
+  return { revArgs, filesBase: best?.sha }
+}
+
+interface PathTouch {
+  /** Oldest pushed commit that added/modified the path (`<short-sha> <subject>`). */
+  introducedBy?: string
+  /** Newest pushed commit that deleted the path. */
+  deletedBy?: string
+}
+
+async function collectTouchedPaths(git: GitRunner, revArgs: string[]): Promise<Map<string, PathTouch>> {
+  const { stdout } = await git([
+    'log',
+    '-m',
+    '--no-renames',
+    '--name-status',
+    '-z',
+    '--format=%x01%h %s',
+    ...revArgs,
+  ]).catch(() => ({ stdout: '' }))
+
+  const touched = new Map<string, PathTouch>()
+  // git log is newest-first; walk oldest-first so the first add/modify wins as "introduced".
+  const chunks = stdout.split('\x01').filter(Boolean).reverse()
+  for (const chunk of chunks) {
+    const headerEnd = chunk.indexOf('\0')
+    const commit = (headerEnd === -1 ? chunk : chunk.slice(0, headerEnd)).trim()
+    if (headerEnd === -1) continue
+    const fields = chunk
+      .slice(headerEnd + 1)
+      .split('\0')
+      .map((f) => f.replace(/^\n+/, ''))
+      .filter(Boolean)
+    for (let i = 0; i + 1 < fields.length; i += 2) {
+      const status = fields[i]!
+      const file = fields[i + 1]!
+      const entry = touched.get(file) ?? {}
+      if (status.startsWith('D')) {
+        entry.deletedBy = commit
+      } else {
+        entry.introducedBy ??= commit
+      }
+      touched.set(file, entry)
+    }
+  }
+  return touched
+}
+
 export function formatPushPreview(preview: PushPreview): string {
   const lines = [
     `Push ${preview.sourceBranch} -> ${preview.remoteName}/${preview.targetBranch}`,
     `Remote: ${preview.sanitizedRemoteUrl}`,
-    `Commits (${preview.commits.length}):`,
+    `Commits (${preview.commitCount}):`,
     ...(preview.commits.length > 0
       ? preview.commits.map((c) => `  ${c}`)
       : ['  (none)']),
+    ...(preview.commitCount > preview.commits.length
+      ? [`  ...and ${preview.commitCount - preview.commits.length} more`]
+      : []),
     `Changed files (${preview.changedFiles.length}):`,
     ...(preview.changedFiles.length > 0
       ? preview.changedFiles.map((f) => `  ${f}`)

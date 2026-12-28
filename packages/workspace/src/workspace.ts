@@ -89,6 +89,111 @@ export async function runHardenedWorktreeGitBuffer(
   )
 }
 
+/**
+ * Repo-relative skill directories. They are kept OUT of every model-writable worktree
+ * (tracked entries are marked skip-worktree and removed from disk) because Linux Landlock
+ * cannot deny a sub-path of an allowed directory. Skills are discovered from a host-owned
+ * view materialized from git objects instead (see `materializeSkillView`).
+ */
+export const SKILL_DIR_RELPATHS = ['.kreeya/skills', '.agents/skills'] as const
+
+/** Pathspecs excluding the skill directories, for host-side git index/checkout operations. */
+export const SKILL_EXCLUDE_PATHSPECS: string[] = SKILL_DIR_RELPATHS.map((p) => `:(exclude)${p}`)
+
+export function isSkillDirPath(rel: string): boolean {
+  const norm = rel.replace(/\\/g, '/').replace(/^\.\//, '')
+  return SKILL_DIR_RELPATHS.some((p) => norm === p || norm.startsWith(`${p}/`))
+}
+
+function isInsideOrEqualPath(target: string, root: string): boolean {
+  const rel = path.relative(root, target)
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
+}
+
+/**
+ * Marks every tracked file under the skill directories skip-worktree (so git status/add/commit
+ * treat them as unchanged and they stay in history and pushes) and deletes the directories from
+ * the worktree, so no sandboxed process can read them. Idempotent; safe on resume.
+ */
+export async function hideSkillDirsInWorktree(
+  worktreeGitDir: string,
+  worktreePath: string,
+): Promise<void> {
+  const git = (args: string[]) => runHardenedWorktreeGit(worktreeGitDir, worktreePath, args)
+  const { stdout } = await git(['ls-files', '-z', '--', ...SKILL_DIR_RELPATHS]).catch(() => ({
+    stdout: '',
+  }))
+  const tracked = stdout.split('\0').filter(Boolean)
+  for (let i = 0; i < tracked.length; i += 200) {
+    await git(['update-index', '--skip-worktree', '--', ...tracked.slice(i, i + 200)])
+  }
+
+  const realWorktree = await fs.realpath(worktreePath).catch(() => path.resolve(worktreePath))
+  for (const rel of SKILL_DIR_RELPATHS) {
+    const abs = path.join(worktreePath, rel)
+    const lst = await fs.lstat(abs).catch(() => null)
+    if (!lst) continue
+    if (lst.isSymbolicLink()) {
+      // Remove the link itself, never what it points at
+      await fs.rm(abs, { force: true })
+      continue
+    }
+    // Refuse to follow an escaping parent symlink (e.g. `.kreeya -> /somewhere`)
+    const realParent = await fs.realpath(path.dirname(abs)).catch(() => null)
+    if (!realParent || !isInsideOrEqualPath(realParent, realWorktree)) continue
+    await fs.rm(abs, { recursive: true, force: true })
+  }
+}
+
+/**
+ * Writes the skill directories of `ref` (from git objects, never the worktree) into a
+ * host-owned directory outside every sandbox grant, preserving the repo-relative layout so
+ * relative symlinks such as `.kreeya/skills/x -> ../../.agents/skills/x` keep resolving.
+ */
+export async function materializeSkillView(
+  worktreeGitDir: string,
+  worktreePath: string,
+  viewRoot: string,
+  ref = 'HEAD',
+): Promise<void> {
+  await fs.rm(viewRoot, { recursive: true, force: true }).catch(() => {})
+  await fs.mkdir(viewRoot, { recursive: true, mode: 0o700 })
+  const { stdout } = await runHardenedWorktreeGit(worktreeGitDir, worktreePath, [
+    'ls-tree',
+    '-r',
+    '-z',
+    '--full-tree',
+    ref,
+    '--',
+    ...SKILL_DIR_RELPATHS,
+  ]).catch(() => ({ stdout: '' }))
+
+  const realView = await fs.realpath(viewRoot)
+  for (const record of stdout.split('\0').filter(Boolean)) {
+    const tab = record.indexOf('\t')
+    if (tab === -1) continue
+    const [mode, type, sha] = record.slice(0, tab).split(' ')
+    const rel = record.slice(tab + 1)
+    if (type !== 'blob' || !sha || !isSkillDirPath(rel)) continue
+    if (rel.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) continue
+    const dst = path.join(realView, rel)
+    if (!isInsideOrEqualPath(dst, realView)) continue
+    await fs.mkdir(path.dirname(dst), { recursive: true, mode: 0o700 })
+    const realDir = await fs.realpath(path.dirname(dst)).catch(() => null)
+    if (!realDir || !isInsideOrEqualPath(realDir, realView)) continue
+    const { stdout: blob } = await runHardenedWorktreeGitBuffer(worktreeGitDir, worktreePath, [
+      'cat-file',
+      'blob',
+      sha,
+    ])
+    if (mode === '120000') {
+      await fs.symlink(blob.toString('utf8'), dst).catch(() => {})
+    } else {
+      await fs.writeFile(dst, blob, { mode: mode === '100755' ? 0o700 : 0o600 })
+    }
+  }
+}
+
 export interface ApplyWorktreeChangesResult {
   appliedFiles: string[]
   skippedFiles: string[]
@@ -158,6 +263,10 @@ export async function applyWorktreeChanges(opts: {
     if (normRel === 'node_modules' || normRel.startsWith('node_modules/')) {
       continue
     }
+    // Skill dirs never flow out of a sandbox-writable worktree (they are host-owned)
+    if (isSkillDirPath(normRel)) {
+      continue
+    }
     if (isBlockedControlFile(normRel)) {
       conflicts.push(`${rel} (git control file blocked)`)
       continue
@@ -189,7 +298,7 @@ export async function applyWorktreeChanges(opts: {
   try {
     const idxEnv = { GIT_INDEX_FILE: tmpIndex }
     await runSrcGit(['read-tree', 'HEAD'], idxEnv)
-    await runSrcGit(['add', '-u', '--', '.', ':!node_modules'], idxEnv)
+    await runSrcGit(['add', '-u', '--', '.', ':!node_modules', ...SKILL_EXCLUDE_PATHSPECS], idxEnv)
     const { stdout: treeShaRaw } = await runSrcGit(['write-tree'], idxEnv)
     if (treeShaRaw.trim()) {
       diffTreeRef = treeShaRaw.trim()
@@ -207,6 +316,7 @@ export async function applyWorktreeChanges(opts: {
     '--',
     '.',
     ':!node_modules',
+    ...SKILL_EXCLUDE_PATHSPECS,
   ])
 
   const plannedWrites: Array<{ rel: string; dst: string; content: Buffer }> = []
@@ -337,6 +447,8 @@ export interface SessionWorkspacePaths {
   parentGitDir: string
   worktreeGitDir: string
   gitViewDir: string
+  /** Host-owned, sandbox-invisible copy of the repo's skill dirs (repo-relative layout). */
+  skillViewDir: string
   baseSha: string
   sessionBranch?: string
   baseBranch?: string
@@ -605,6 +717,17 @@ export interface ChildWorktreeHandle {
   cleanup: () => Promise<void>
 }
 
+/** True when `worktreePath` is a Kreeya-owned scratch worktree (never the user's own checkout). */
+async function isKreeyaScratchWorktree(kreeyaHome: string, worktreePath: string): Promise<boolean> {
+  const scratchBase = await fs
+    .realpath(path.join(kreeyaHome, 'scratch'))
+    .catch(() => path.resolve(kreeyaHome, 'scratch'))
+  const real = await fs.realpath(worktreePath).catch(() => null)
+  if (!real) return false
+  const rel = path.relative(scratchBase, real)
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)
+}
+
 export class WorkspaceService extends Service {
   readonly paths: SessionWorkspacePaths
 
@@ -734,12 +857,21 @@ export class WorkspaceService extends Service {
     ])
     const baseSha = baseShaRaw.trim()
 
+    // Build the host-owned skill view from git objects, then keep skill dirs out of
+    // any writable Kreeya worktree so sandboxed shells cannot read them on any OS.
+    const skillViewDir = path.join(opts.kreeyaHome, 'skill-views', opts.sessionId)
+    await materializeSkillView(worktreeGitDir, worktreePath, skillViewDir, baseSha)
+    if (!readOnly && (await isKreeyaScratchWorktree(opts.kreeyaHome, worktreePath))) {
+      await hideSkillDirsInWorktree(worktreeGitDir, worktreePath)
+    }
+
     const svc = new WorkspaceService(ctx, {
       sessionId: opts.sessionId,
       repoRoot: opts.repoRoot,
       parentGitDir,
       worktreeGitDir,
       gitViewDir,
+      skillViewDir,
       baseSha,
       sessionBranch,
       baseBranch,
@@ -772,6 +904,7 @@ export class WorkspaceService extends Service {
     const worktreeGitDir = path.resolve(worktreePath, wtGitDirRaw.trim())
     const gitViewDir = path.join(kreeyaHome, 'git-views', childId)
     await buildReadOnlyGitView(this.paths.parentGitDir, gitViewDir)
+    await hideSkillDirsInWorktree(worktreeGitDir, worktreePath)
 
     return {
       childId,
@@ -822,6 +955,7 @@ export class WorkspaceService extends Service {
       }
     }
     await fs.rm(this.paths.gitViewDir, { recursive: true, force: true }).catch(() => {})
+    await fs.rm(this.paths.skillViewDir, { recursive: true, force: true }).catch(() => {})
     await fs.rm(this.paths.scratchRoot, { recursive: true, force: true }).catch(() => {})
   }
 }

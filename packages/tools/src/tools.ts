@@ -5,7 +5,7 @@ import { InstructionEntry } from '@kreeya/instructions'
 import { PolicyDecision } from '@kreeya/policy'
 import { KreeyaConfig } from '@kreeya/protocol'
 import { ExecResult } from '@kreeya/sandbox-nono'
-import { runHardenedGit, runHardenedWorktreeGit } from '@kreeya/workspace'
+import { runHardenedGit, runHardenedWorktreeGit, SKILL_EXCLUDE_PATHSPECS } from '@kreeya/workspace'
 
 declare module 'cordis' {
   interface Context {
@@ -295,7 +295,7 @@ export class SessionToolsService extends Service {
     if (this.opts.readOnly) {
       throw new Error('Mutating git tools are stripped in readonly mode')
     }
-    await this.runWtGit(worktreePath, ['add', '-A', '--', '.'])
+    await this.runWtGit(worktreePath, ['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS])
     await this.runWtGit(worktreePath, ['reset', '-q', '--', 'node_modules']).catch(() => {})
     const { stdout: treeSha } = await this.runWtGit(worktreePath, ['write-tree'])
     const { stdout: parentSha } = await this.runWtGit(worktreePath, ['rev-parse', 'HEAD'])
@@ -321,7 +321,7 @@ export class SessionToolsService extends Service {
     if (this.opts.readOnly) {
       throw new Error('Mutating git tools are stripped in readonly mode')
     }
-    await this.runWtGit(cwd, ['add', '-A', '--', '.'])
+    await this.runWtGit(cwd, ['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS])
     await this.runWtGit(cwd, ['reset', '-q', '--', 'node_modules']).catch(() => {})
     // Also unstage any symlinked workspace package node_modules
     try {

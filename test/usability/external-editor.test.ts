@@ -2,7 +2,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   AutoSuggestEngine,
   detachStdin,
@@ -10,6 +10,7 @@ import {
   dispatchCliInput,
   editInExternalEditor,
   HELP_TEXT,
+  ignoreTerminalSignals,
   KreeyaIpcClient,
   normalizeEditedPrompt,
   resolveEditorCommand,
@@ -61,6 +62,89 @@ describe.skipIf(process.platform === 'win32')('/edit external editor', () => {
     const aborted = await editInExternalEditor({ env: { EDITOR: await fakeEditor(`printf 'x' > "$1"; exit 1`) } })
     expect(aborted.status).toBe('failed')
     if (aborted.status === 'failed') expect(aborted.message).toMatch(/exit code 1/)
+  })
+
+  describe('terminal signals while the editor runs', () => {
+    const signals = ['SIGINT', 'SIGQUIT'] as const
+    const snapshot = () => signals.map((s) => process.rawListeners(s))
+
+    it('ignoreTerminalSignals swaps in a no-op listener and restores the exact original set', () => {
+      const before = snapshot()
+      const exitSpy = vi.fn()
+      process.once('SIGINT', exitSpy)
+      const withSentinel = snapshot()
+
+      const restore = ignoreTerminalSignals()
+      for (const s of signals) expect(process.listenerCount(s)).toBe(1)
+      expect(process.emit('SIGINT')).toBe(true)
+      process.emit('SIGQUIT')
+      expect(exitSpy).not.toHaveBeenCalled()
+
+      restore()
+      restore() // idempotent
+      expect(snapshot()).toEqual(withSentinel)
+      process.emit('SIGINT') // the original `once` wrapper still works afterwards
+      expect(exitSpy).toHaveBeenCalledTimes(1)
+      expect(snapshot()).toEqual(before)
+    })
+
+    it('a real SIGINT/SIGQUIT sent to Kreeya while the editor is open does not exit or reach old handlers', async () => {
+      const before = snapshot()
+      const original = vi.fn()
+      process.on('SIGINT', original)
+      try {
+        const editor = await fakeEditor(
+          `kill -INT ${process.pid}; kill -QUIT ${process.pid}; sleep 0.3; printf 'survived' > "$1"`,
+        )
+        const pending = editInExternalEditor({ env: { EDITOR: editor } })
+        // While the editor is running only the no-op listener is installed.
+        await vi.waitFor(() => expect(process.rawListeners('SIGINT')).not.toContain(original), { timeout: 5_000 })
+        expect(process.emit('SIGINT')).toBe(true)
+        const res = await pending
+        expect(res).toMatchObject({ status: 'ok', text: 'survived' })
+        expect(original).not.toHaveBeenCalled()
+        expect(process.rawListeners('SIGINT')).toEqual([...before[0], original])
+        expect(process.rawListeners('SIGQUIT')).toEqual(before[1])
+      } finally {
+        process.removeListener('SIGINT', original)
+      }
+      expect(snapshot()).toEqual(before)
+    })
+
+    it('restores listeners on spawn error, non-zero exit, and signal death', async () => {
+      const before = snapshot()
+
+      const spawnErr = await editInExternalEditor({
+        env: { EDITOR: 'vi' },
+        cwd: path.join(os.tmpdir(), 'kreeya-definitely-missing-dir', String(Date.now())),
+      })
+      expect(spawnErr.status).toBe('failed')
+      if (spawnErr.status === 'failed') expect(spawnErr.message).toMatch(/Could not start editor/)
+      expect(snapshot()).toEqual(before)
+
+      const nonZero = await editInExternalEditor({ env: { EDITOR: await fakeEditor(`printf 'x' > "$1"; exit 3`) } })
+      expect(nonZero.status).toBe('failed')
+      if (nonZero.status === 'failed') expect(nonZero.message).toMatch(/exit code 3; prompt discarded/)
+      expect(snapshot()).toEqual(before)
+
+      const killedEmpty = await editInExternalEditor({ env: { EDITOR: await fakeEditor(`kill -INT $$`) } })
+      expect(killedEmpty.status).toBe('failed')
+      if (killedEmpty.status === 'failed') expect(killedEmpty.message).toMatch(/signal SIGINT; prompt discarded/)
+      expect(snapshot()).toEqual(before)
+    })
+
+    it('keeps the draft file when the editor is killed by a signal after writing content', async () => {
+      const res = await editInExternalEditor({
+        env: { EDITOR: await fakeEditor(`printf 'precious draft' > "$1"; kill -INT $$`) },
+      })
+      expect(res.status).toBe('failed')
+      if (res.status !== 'failed') return
+      const m = /draft kept at (.+)$/.exec(res.message)
+      expect(m).not.toBeNull()
+      const file = m![1]!
+      cleanup.push(path.dirname(file))
+      expect(await fs.readFile(file, 'utf8')).toBe('precious draft')
+    })
   })
 
   it('is listed in help and autosuggest, and is refused outside the TUI', async () => {

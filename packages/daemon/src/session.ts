@@ -1985,14 +1985,16 @@ export class ManagedSession {
         allowedTargetRoots: [hostGlobalSkills, hostAgentsSkills],
       },
       {
-        dir: path.join(workspace.paths.worktreePath, '.kreeya', 'skills'),
+        // Repo skills come from the host-owned view (built from git objects), never the
+        // sandbox-writable worktree, which keeps them out of reach of shell commands.
+        dir: path.join(workspace.paths.skillViewDir, '.kreeya', 'skills'),
         source: 'repo-committed',
-        allowedTargetRoots: [workspace.paths.worktreePath],
+        allowedTargetRoots: [workspace.paths.skillViewDir],
       },
       {
-        dir: path.join(workspace.paths.worktreePath, '.agents', 'skills'),
+        dir: path.join(workspace.paths.skillViewDir, '.agents', 'skills'),
         source: 'repo-locked',
-        allowedTargetRoots: [workspace.paths.worktreePath],
+        allowedTargetRoots: [workspace.paths.skillViewDir],
       },
     ]
 
