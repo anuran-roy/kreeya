@@ -34,7 +34,7 @@ export const HELP_TEXT = [
   '  /compact [focus]             Summarize and compact conversation history',
   '  /apply                       Apply worktree changes back to the main repository',
   '  /commit [message]            Commit worktree changes to the session branch',
-  '  /push [--to <branch>]        Preview and push session commits (interactive approval required)',
+  '  /push [--to <branch>]        Push session commits; without --to, asks which branch (--branch base first)',
   '  /sessions [prune [--dry-run]] Open recent sessions dialog, or prune empty sessions',
   '  /agents                      Open dialog to inspect or interrupt subagents',
   '  /new                         Start a brand-new session in the current repo',
