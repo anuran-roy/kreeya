@@ -16,6 +16,7 @@ export const HELP_TEXT = [
   'kreeya commands:',
   '  <prompt>                     Send a turn to the active session',
   '  !<command>                   Run a shell command through ExecPolicy + nono sandbox',
+  '  /edit [text]                 Write a multi-line prompt in $VISUAL/$EDITOR, sent on save & quit',
   '  /trust                       Trust the current repo (enables edits, commits, shell, repo config)',
   '  /classifier [off|shadow|enforce] View or switch shell classifier mode',
   '  /login <provider> <api-key>  Store an API key in ~/.kreeya/auth.json (mode 0600)',
@@ -91,6 +92,12 @@ export async function dispatchCliInput(
 
   if (input === '/help') {
     return { output: HELP_TEXT }
+  }
+
+  // The TUI intercepts /edit before dispatch (it needs to suspend the renderer). Anything that
+  // reaches here (headless --prompt, queued input) has no terminal to hand to an editor.
+  if (input === '/edit' || input.startsWith('/edit ') || input.startsWith('/edit\n')) {
+    return { output: '/edit is only available in the interactive TUI.' }
   }
 
   if (input === '/status') {
