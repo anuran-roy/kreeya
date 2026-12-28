@@ -18,11 +18,15 @@ export interface PendingQuestion {
   multiSelect: boolean
 }
 
+export type QuestionCancelReason = 'no-client' | 'timeout' | 'aborted' | 'cleared' | 'user'
+
 export interface QuestionAnswer {
   questionId: string
   selectedOptions: string[]
   customText?: string
   cancelled: boolean
+  /** Why the question was cancelled (only set when `cancelled` is true). */
+  cancelReason?: QuestionCancelReason
 }
 
 interface PendingEntry extends PendingQuestion {
@@ -63,7 +67,7 @@ export class QuestionBrokerService extends Service {
     for (const [id, entry] of [...this.pending.entries()]) {
       if (entry.sessionId === sessionId) {
         this.pending.delete(id)
-        entry.resolve({ questionId: id, selectedOptions: [], cancelled: true })
+        entry.resolve({ questionId: id, selectedOptions: [], cancelled: true, cancelReason: 'cleared' })
       }
     }
   }
@@ -71,7 +75,7 @@ export class QuestionBrokerService extends Service {
   clearAll() {
     for (const [id, entry] of [...this.pending.entries()]) {
       this.pending.delete(id)
-      entry.resolve({ questionId: id, selectedOptions: [], cancelled: true })
+      entry.resolve({ questionId: id, selectedOptions: [], cancelled: true, cancelReason: 'cleared' })
     }
   }
 
@@ -85,10 +89,10 @@ export class QuestionBrokerService extends Service {
   }): Promise<QuestionAnswer> {
     const questionId = `ask_${crypto.randomUUID().slice(0, 8)}`
     if (params.signal?.aborted) {
-      return Promise.resolve({ questionId, selectedOptions: [], cancelled: true })
+      return Promise.resolve({ questionId, selectedOptions: [], cancelled: true, cancelReason: 'aborted' })
     }
     if (this.opts?.hasAttachedClient && !this.opts.hasAttachedClient(params.sessionId)) {
-      return Promise.resolve({ questionId, selectedOptions: [], cancelled: true })
+      return Promise.resolve({ questionId, selectedOptions: [], cancelled: true, cancelReason: 'no-client' })
     }
 
     const info: PendingQuestion = {
@@ -108,7 +112,7 @@ export class QuestionBrokerService extends Service {
       const onAbort = () => {
         if (this.pending.delete(questionId)) {
           cleanup()
-          resolve({ questionId, selectedOptions: [], cancelled: true })
+          resolve({ questionId, selectedOptions: [], cancelled: true, cancelReason: 'aborted' })
         }
       }
       const timer =
@@ -116,7 +120,7 @@ export class QuestionBrokerService extends Service {
           ? setTimeout(() => {
               if (this.pending.delete(questionId)) {
                 cleanup()
-                resolve({ questionId, selectedOptions: [], cancelled: true })
+                resolve({ questionId, selectedOptions: [], cancelled: true, cancelReason: 'timeout' })
               }
             }, timeoutMs)
           : null
@@ -150,6 +154,7 @@ export class QuestionBrokerService extends Service {
       selectedOptions: payload.selectedOptions,
       customText: payload.customText,
       cancelled: Boolean(payload.cancelled),
+      ...(payload.cancelled ? { cancelReason: 'user' as const } : {}),
     })
     return {
       questionId: entry.questionId,

@@ -248,6 +248,106 @@ describe('Phase 2: Host-Owned Git (real git repos)', () => {
     conn.detach()
   })
 
+  it('2e. bare /push always asks for a target branch, offers the --branch base first, accepts Other… names, and refuses headless or invalid targets', async () => {
+    const { repo, remote } = await initTempRepoWithRemote()
+    // Publish feature/other so it is a real remote branch the session can fast-forward
+    execFileSync('git', ['push', 'origin', 'feature/other'], { cwd: repo })
+    const home = await makeWorkspaceTempDir('kreeya-p2-pushq-home-')
+
+    const daemon = new KreeyaDaemon({
+      kreeyaHome: home,
+      repoRoot: repo,
+      turnHandler: async () => 'ok',
+    })
+    await daemon.start()
+    cleanups.push(async () => {
+      await daemon.stop()
+      await fs.rm(path.dirname(repo), { recursive: true, force: true })
+      await fs.rm(home, { recursive: true, force: true })
+    })
+
+    const client = new KreeyaIpcClient(daemon.socketPath)
+    const s = await (
+      client.createSession as (r: string, id?: string, branch?: string) => Promise<{
+        sessionId: string
+        worktreePath: string
+      }>
+    )(repo, 'p2-pushq', 'feature/other')
+    await client.slash('p2-pushq', '/trust')
+    await fs.writeFile(path.join(s.worktreePath, 'q.ts'), 'export const q = 1\n', 'utf8')
+    await client.slash('p2-pushq', '/commit add q')
+
+    // 1. Headless bare /push: refused before any question or push
+    const headless = await client.slash('p2-pushq', '/push')
+    expect(headless.output).toContain('[policy:no-approval-channel]')
+
+    // 2. Interactive: answer the branch question by label, auto-approve the push preview
+    let answer: { selectedOptions: string[]; customText?: string; cancelled?: boolean } | null = null
+    const questions: Array<{ question: string; options: string[] }> = []
+    let approvals = 0
+    const conn = await client.attach('p2-pushq', (ev) => {
+      if (ev.event === 'question_request') {
+        questions.push({ question: ev.question, options: ev.options })
+        if (answer) void client.respondQuestion({ questionId: ev.questionId, ...answer })
+      }
+      if (ev.event === 'approval_request') {
+        approvals++
+        void client.respondApproval(ev.approvalId, 'allow-once')
+      }
+    })
+    await new Promise((r) => setTimeout(r, 40))
+
+    answer = { selectedOptions: ['feature/other (from --branch)'] }
+    const pushBase = await client.slash('p2-pushq', '/push')
+    expect(questions).toHaveLength(1)
+    expect(questions[0].options).toEqual([
+      'feature/other (from --branch)',
+      'kreeya/p2-pushq (session branch)',
+    ])
+    expect(approvals).toBe(1)
+    expect(pushBase.output).toContain('Pushed kreeya/p2-pushq -> origin/feature/other')
+    const { stdout: remoteTip } = await runHardenedGit(remote, ['rev-parse', 'refs/heads/feature/other'])
+    const { stdout: sessionTip } = await runHardenedGit(repo, ['rev-parse', 'refs/heads/kreeya/p2-pushq'])
+    expect(remoteTip.trim()).toBe(sessionTip.trim())
+
+    // 3. Other… with a custom branch name pushes there (dialog still shown every time)
+    answer = { selectedOptions: ['Other…'], customText: 'review/q-feature' }
+    const pushCustom = await client.slash('p2-pushq', '/push')
+    expect(questions).toHaveLength(2)
+    expect(pushCustom.output).toContain('origin/review/q-feature')
+
+    // 4. Invalid custom names are refused before git sees them
+    answer = { selectedOptions: ['Other…'], customText: '--delete' }
+    expect((await client.slash('p2-pushq', '/push')).output).toMatch(/Refused to push: Invalid branch name/)
+    answer = { selectedOptions: ['Other…'], customText: 'bad name..x' }
+    expect((await client.slash('p2-pushq', '/push')).output).toMatch(/Refused to push: Invalid branch name/)
+
+    // 5. Cancelling the dialog never pushes
+    const approvalsBefore = approvals
+    answer = { selectedOptions: [], cancelled: true }
+    expect((await client.slash('p2-pushq', '/push')).output).toContain('No target branch chosen')
+    expect(approvals).toBe(approvalsBefore)
+
+    // 6. --to skips the dialog but still requires approval
+    const qBefore = questions.length
+    const pushTo = await client.slash('p2-pushq', '/push --to feature/other')
+    expect(questions).toHaveLength(qBefore)
+    expect(pushTo.output).toContain('Pushed')
+
+    conn.detach()
+  })
+
+  it('2e-unit. buildPushTargetChoices lists the --branch base first and omits it when absent', async () => {
+    const { buildPushTargetChoices } = await import('@kreeya/daemon')
+    expect(buildPushTargetChoices({ sessionBranch: 'kreeya/s1', baseBranch: 'feat/x' })).toEqual([
+      { label: 'feat/x (from --branch)', branch: 'feat/x' },
+      { label: 'kreeya/s1 (session branch)', branch: 'kreeya/s1' },
+    ])
+    expect(buildPushTargetChoices({ sessionBranch: 'kreeya/s1' })).toEqual([
+      { label: 'kreeya/s1 (session branch)', branch: 'kreeya/s1' },
+    ])
+  })
+
   it('2f. README, docs, and tools no longer advise allowing github.com for git push', async () => {
     const readme = await fs.readFile(path.join(import.meta.dirname, '..', '..', 'README.md'), 'utf8')
     const refDoc = await fs.readFile(
