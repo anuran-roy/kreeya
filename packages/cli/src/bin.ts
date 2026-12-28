@@ -12,10 +12,14 @@ export interface CliArgs {
   command?: 'prune'
   dryRun: boolean
   repoRoot: string
+  branch?: string
   socketPath?: string
   sessionId?: string
   resumeSessionId?: string
   prompt?: string
+  trust: boolean
+  yesInSandbox: boolean
+  apply: boolean
   theme?: string
   embeddedDaemon: boolean
   showHelp: boolean
@@ -31,10 +35,14 @@ export function parseCliArgs(argv: string[]): CliArgs {
   let command: 'prune' | undefined
   let dryRun = false
   let repoRoot = process.cwd()
+  let branch: string | undefined
   let socketPath: string | undefined
   let sessionId: string | undefined
   let resumeSessionId: string | undefined
   let prompt: string | undefined
+  let trust = false
+  let yesInSandbox = false
+  let apply = false
   let theme: string | undefined
   let embeddedDaemon = false
   let showHelp = false
@@ -55,6 +63,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
       noColor = true
     } else if (arg === '--repo' && argv[i + 1]) {
       repoRoot = path.resolve(argv[++i])
+    } else if (arg === '--branch' && argv[i + 1]) {
+      branch = argv[++i]
     } else if (arg === '--socket' && argv[i + 1]) {
       socketPath = argv[++i]
     } else if ((arg === '-r' || arg === '--resume') && argv[i + 1]) {
@@ -63,6 +73,12 @@ export function parseCliArgs(argv: string[]): CliArgs {
       sessionId = argv[++i]
     } else if ((arg === '-p' || arg === '--prompt') && argv[i + 1]) {
       prompt = argv[++i]
+    } else if (arg === '--trust') {
+      trust = true
+    } else if (arg === '--yes-in-sandbox') {
+      yesInSandbox = true
+    } else if (arg === '--apply') {
+      apply = true
     } else if (arg === '--theme' && argv[i + 1]) {
       theme = argv[++i]
     } else if (arg === '--embedded') {
@@ -74,10 +90,14 @@ export function parseCliArgs(argv: string[]): CliArgs {
     command,
     dryRun,
     repoRoot,
+    branch,
     socketPath,
     sessionId,
     resumeSessionId,
     prompt,
+    trust,
+    yesInSandbox,
+    apply,
     theme,
     embeddedDaemon,
     showHelp,
@@ -93,11 +113,10 @@ export function isFailedPromptOutput(output: string): boolean {
     trimmed.startsWith('Authentication required for ') ||
     trimmed.startsWith('LLM request failed (') ||
     trimmed.includes('No LLM model selected yet') ||
-    trimmed.startsWith('[policy:deny]') ||
-    trimmed.startsWith('[policy:no-approval-channel]') ||
-    trimmed.startsWith('[policy:denied-by-user]') ||
-    trimmed.startsWith('[policy:approval-timeout]') ||
-    trimmed.startsWith('[policy:untrusted-repo]') ||
+    trimmed.startsWith('[untrusted-workspace]') ||
+    trimmed.startsWith('[policy:') ||
+    trimmed.startsWith('Refused to ') ||
+    trimmed.startsWith('Commit failed:') ||
     trimmed.startsWith('Error:')
   )
 }
@@ -135,7 +154,11 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
         'Options:',
         '  -r, --resume <id>     Resume a previous session by ID (restores transcript & state)',
         '  -p, --prompt <text>   Run a single prompt or slash command non-interactively',
+        '  --trust               (--prompt only) Trust this repo for this run only (saves nothing)',
+        '  --yes-in-sandbox      (--prompt only) Skip approval prompts; keeps nono sandbox & hardDeny',
+        '  --apply               (--prompt only) Apply worktree changes to repo when turn ends',
         '  --repo <path>         Target git repository (default: current directory)',
+        '  --branch <name>       Base the session worktree on this branch',
         '  --session <id>        Attach to an active session ID',
         '  --theme <name>        Override TUI theme for this window',
         '  --socket <path>       Override kreeyad Unix socket path',
@@ -166,6 +189,10 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
       `${[header, ...res.pruned.map((p) => `  ${p.sessionId}  (${p.repoRoot})`)].join('\n')}\n`,
     )
     return
+  }
+
+  if ((args.trust || args.yesInSandbox || args.apply) && !args.prompt) {
+    throw new Error('--trust, --yes-in-sandbox, and --apply can only be used with --prompt.')
   }
 
   if (!args.resumeSessionId && !args.sessionId) {
@@ -245,7 +272,10 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
     } else if (args.sessionId) {
       session = await client.getSession(args.sessionId)
     } else {
-      session = await client.createSession(args.repoRoot)
+      session = await client.createSession(args.repoRoot, undefined, args.branch, {
+        ephemeralTrust: args.trust || undefined,
+        autoApproveInSandbox: args.yesInSandbox || undefined,
+      })
     }
 
     activeSessionId = session.sessionId
@@ -257,6 +287,16 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
       }
       if (isFailedPromptOutput(res.output)) {
         process.exitCode = 1
+        return
+      }
+      if (args.apply) {
+        const applyRes = await client.slash(session.sessionId, '/apply')
+        if (applyRes.output) {
+          process.stdout.write(`${applyRes.output}\n`)
+        }
+        if (isFailedPromptOutput(applyRes.output ?? '')) {
+          process.exitCode = 1
+        }
       }
       return
     }

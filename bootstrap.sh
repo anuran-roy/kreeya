@@ -57,7 +57,6 @@ if [[ ! -f "$KREEYA_HOME/config.json" ]]; then
   cat >"$KREEYA_HOME/config.json" <<'EOF'
 {
   "security": {
-    "allowDomains": [],
     "hardDeny": ["rm -rf /"],
     "askCheckpoints": ["git push"],
     "blockedPaths": ["~/.ssh", "~/.aws", "~/.gnupg", "~/.kreeya"]

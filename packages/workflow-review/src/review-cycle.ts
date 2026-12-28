@@ -103,6 +103,8 @@ export async function runReviewCycle(
         scratchRoot: coderWorktree.scratchRoot,
         worktreeDir: coderWorktree.path,
         parentGitDir: coderWorktree.parentGitDir,
+        worktreeGitDir: coderWorktree.worktreeGitDir,
+        gitViewDir: coderWorktree.gitViewDir,
         allowDomains: [],
         memoryLimitMb: coordConfig.security.memoryLimitMb,
         timeoutMs: coordConfig.security.timeoutMs,

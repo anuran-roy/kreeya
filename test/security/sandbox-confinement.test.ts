@@ -84,13 +84,15 @@ describe('NonoCliSandbox security confinement & orphan reaping', () => {
       const intact = await fs.readFile(path.join(kreeyaHome, 'config.json'), 'utf8')
       expect(intact).toBe('{"ok":true}\n')
 
-      // 3. GIT_OPTIONAL_LOCKS=0 allows read-only git status inside worktree
+      // 3. GIT_OPTIONAL_LOCKS=0 + read-only git view allows read-only git status inside worktree
       const gitStatus = await sandbox.run({
         sessionId: 'sec-1',
         command: 'git status --short && echo ok',
         scratchRoot: ws.paths.scratchRoot,
         worktreeDir: ws.paths.worktreePath,
         parentGitDir: ws.paths.parentGitDir,
+        worktreeGitDir: ws.paths.worktreeGitDir,
+        gitViewDir: ws.paths.gitViewDir,
         allowDomains: [],
         memoryLimitMb: 512,
         timeoutMs: 10_000,

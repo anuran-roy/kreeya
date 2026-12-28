@@ -2632,17 +2632,24 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
             modalStatusMsg = `Classifier mode set to "${next}"`
           } else if (selectedRow.id.startsWith('approve:')) {
             const skillId = selectedRow.id.slice('approve:'.length)
-            const pending = appState.pendingSkills.find((s) => s.id === skillId)
-            if (pending) {
-              const pin = await opts.client.enableSkill(
-                appState.session.sessionId,
-                pending.id,
-                pending.sha256,
-              )
-              appState.activeSkills = [...appState.activeSkills, pin]
-              appState.pendingSkills = appState.pendingSkills.filter((s) => s.id !== skillId)
-              modalStatusMsg = `Approved skill "${skillId}"`
-            }
+            await closeSettingsModal(true)
+            void opts.client
+              .slash(appState.session.sessionId, `/approve ${skillId}`)
+              .then(async (res) => {
+                if (res.output) appendTranscript('system', res.output)
+                const [nextState, nextSkills] = await Promise.all([
+                  opts.client.getSession(appState.session.sessionId),
+                  opts.client.listSkills(appState.session.sessionId, false),
+                ])
+                appState.session = nextState
+                appState.activeSkills = nextState.approvedSkills
+                appState.pendingSkills = nextSkills.pending
+                refreshChrome()
+              })
+              .catch((err) => {
+                appendTranscript('error', `Approve error: ${(err as Error).message}`)
+              })
+            return
           }
           refreshChrome()
         }

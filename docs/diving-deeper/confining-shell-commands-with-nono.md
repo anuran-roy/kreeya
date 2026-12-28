@@ -10,11 +10,15 @@
 
 `nono` applies Landlock/seccomp (Linux) or Seatbelt (macOS) irreversibly to the calling process. Applying it to `kreeyad` would block LLM API calls, plugin reloads, and writes to `~/.kreeya/sessions/`. Each `shell()` call therefore spawns a detached `nono run` child process while `kreeyad` stays on the host.
 
-### Mounting parent `.git` read-only with `GIT_OPTIONAL_LOCKS=0`
+### Hiding `.git/config` via a host-owned read-only git view
 
-A linked git worktree stores a `.git` file pointing back to `<repo>/.git/worktrees/<name>`. Granting write access to `<repo>/.git` lets a sandboxed process overwrite `.git/hooks/pre-commit` or `.git/config` and gain host execution the next time `git` runs outside the sandbox.
+A linked git worktree stores a `.git` file pointing back to `<repo>/.git/worktrees/<name>`. Granting write access to `<repo>/.git` lets a sandboxed process poison `.git/hooks/pre-commit` or `.git/config`, and even mounting `<repo>/.git` read-only wholesale would expose credentials or tokens stored in `.git/config`.
 
-`NonoCliSandbox` mounts `<repo>/.git` read-only (`--read <parentGitDir>`) and injects `GIT_OPTIONAL_LOCKS=0` so `git status`, `git diff`, and `git log` succeed without creating `index.lock`.
+`WorkspaceService` builds a host-owned read-only git view (`~/.kreeya/git-views/<session-id>`) outside `scratch/` containing symlinks to `objects`, `refs`, `packed-refs`, and `HEAD`, plus a clean `config` with only `core.repositoryformatversion` and `extensions.*` (no remotes, URLs, or credentials). `NonoCliSandbox` mounts only the git view, `objects`, `refs`, `packed-refs`, `HEAD`, and this session's `worktrees/<name>` read-only, and injects `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, and `GIT_OPTIONAL_LOCKS=0`. `git status`, `git diff`, and `git log` succeed while `.git/config` stays unreadable and all git writes fail.
+
+### Blocking `/tmp`, blocking skill dirs, and enabling `pipefail`
+
+`NonoCliSandbox` generates a host-owned `nono` profile (cleaned up via `ctx.effect()`) that excludes `system_write_macos` and `system_write_linux` so `/tmp` is not writable (redirecting `$TMPDIR` to `scratchRoot/tmp`), and denies `$WORKDIR/.kreeya/skills` and `$WORKDIR/.agents/skills` at the kernel level so `load_skill` is the sole route to approved skills. Every sandboxed shell invocation enables `set -o pipefail 2>/dev/null || true` so failing pipeline stages are never hidden.
 
 ### Pinning host-side git and blocking git control file writes
 
@@ -41,7 +45,7 @@ Setting `HOME=<scratchRoot>` on the `nono` binary itself causes `nono` to check 
 
 ### Building sandbox arguments (`buildNonoArgs`)
 
-`buildNonoArgs(spec, { isLinux, supportsDenyFlag })` translates a `NonoShellSpec` into an `argv` array. On Linux it appends `--memory <memoryLimitMb>M` for cgroup v2 memory enforcement. On macOS it relies on the host supervisor's timeout, output byte cap, and `-pid` reaping.
+`buildNonoArgs(spec, { isLinux, supportsMemoryFlag, profilePath })` translates a `NonoShellSpec` into an `argv` array. On Linux it appends `--memory <memoryLimitMb>M` when cgroup v2 memory enforcement is supported. On macOS it relies on the host supervisor's timeout, output byte cap, and `-pid` reaping.
 
 ### Executing and reaping commands (`NonoCliSandbox`)
 
