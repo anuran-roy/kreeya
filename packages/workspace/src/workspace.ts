@@ -677,9 +677,8 @@ export interface SessionWorkspacePaths {
   /** Host-owned, sandbox-invisible copy of the repo's skill dirs (repo-relative layout). */
   skillViewDir: string
   /**
-   * True when skill dirs were removed from this (Kreeya-owned) worktree, so sandboxed shells
-   * cannot read repo skills. When false (read-only sessions on a user checkout, or worktrees
-   * outside ~/.kreeya/scratch), the sandbox refuses to run if skill dirs are present.
+   * Informational: whether skill dirs were absent from the worktree after provisioning. The
+   * sandbox never trusts this; it refuses any command while a skill dir is reachable.
    */
   skillDirsHidden: boolean
   /** Skill dirs whose on-disk contents differed from git and were moved here instead of deleted. */
@@ -1113,9 +1112,10 @@ export class WorkspaceService extends Service {
       )
       skillDirBackups = hidden.backedUp
     }
-    // Read-only sessions on a Kreeya scratch worktree inherit the owner's hiding. Anything else
-    // (user checkout, foreign path) is NOT vouched for: the sandbox guard checks it per command.
-    const skillDirsHidden = isScratch
+    // Informational: true only if skill dirs are verifiably absent right now. The sandbox does
+    // not rely on it; it re-checks reachability before every command (read-only sessions,
+    // worktrees outside ~/.kreeya/scratch, and later-recreated dirs are all caught there).
+    const skillDirsHidden = (await presentSkillDirs(worktreePath)).length === 0
 
     const svc = new WorkspaceService(ctx, {
       sessionId: opts.sessionId,

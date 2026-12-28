@@ -22,9 +22,10 @@ export interface NonoShellSpec {
   gitViewDir?: string // Host-owned read-only git common-dir view outside scratchRoot
   extraReadPaths?: string[] // Additional host paths mounted READ-ONLY (e.g. repo node_modules)
   /**
-   * True only when the host removed repo skill dirs from `worktreeDir` (Kreeya scratch worktree).
-   * Otherwise the sandbox refuses to run while `.kreeya/skills` or `.agents/skills` is reachable
-   * there, because Linux Landlock cannot deny a sub-path of an allowed directory.
+   * Informational only: whether the host hid skill dirs at provisioning time. It NEVER skips the
+   * per-command check below. Every command is refused while `.kreeya/skills` or `.agents/skills`
+   * is reachable in `worktreeDir`, because Linux Landlock cannot deny a sub-path of an allowed
+   * directory, and a flag set at provisioning can go stale (read-only sessions, recreated dirs).
    */
   skillDirsHidden?: boolean
   allowDomains: string[]
@@ -325,16 +326,15 @@ export class NonoCliSandbox extends Service {
       return { code: null, stdout: '', stderr: '', timedOut: false, aborted: true }
     }
 
-    if (!spec.skillDirsHidden) {
-      const exposed = reachableSkillDirs(spec.worktreeDir)
-      if (exposed.length > 0) {
-        return {
-          code: 126,
-          stdout: '',
-          stderr: `[sandbox:skills] Refused to run: ${exposed.join(', ')} is reachable in ${spec.worktreeDir}, and the sandbox cannot hide it on every OS. Repository skills are only readable via load_skill. Run this session on a Kreeya-managed worktree (the default) instead of the repository checkout.\n`,
-          timedOut: false,
-          aborted: false,
-        }
+    // Checked on EVERY command, regardless of any provisioning-time flag (fail closed).
+    const exposed = reachableSkillDirs(spec.worktreeDir)
+    if (exposed.length > 0) {
+      return {
+        code: 126,
+        stdout: '',
+        stderr: `[sandbox:skills] Refused to run: ${exposed.join(', ')} is reachable in ${spec.worktreeDir}, and the sandbox cannot hide it on every OS. Repository skills are only readable via load_skill. Remove that directory from the worktree, or run this session on a Kreeya-managed worktree (the default) instead of the repository checkout.\n`,
+        timedOut: false,
+        aborted: false,
       }
     }
 

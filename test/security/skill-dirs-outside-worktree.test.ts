@@ -153,6 +153,68 @@ describe('Skill dirs are kept out of sandbox-writable worktrees (works without L
     expect(reachableSkillDirs(repo)).toEqual(['.agents/skills'])
   })
 
+  it('sandbox re-checks every command even when the workspace claims skills are hidden', async () => {
+    const repo = await repoWithSkills()
+    const home = await fs.mkdtemp(path.join(SCRATCH_BASE, 'kreeya-skilldirs-home-'))
+    dirs.push(repo, home)
+    const ws = await WorkspaceService.provision(new Context(), {
+      kreeyaHome: home,
+      sessionId: 'stale-flag',
+      repoRoot: repo,
+      mode: 'root',
+    })
+    try {
+      expect(ws.paths.skillDirsHidden).toBe(true)
+      // A skill dir reappears inside the Kreeya scratch worktree after provisioning.
+      const back = path.join(ws.paths.worktreePath, '.agents', 'skills', 'audit')
+      await fs.mkdir(back, { recursive: true })
+      await fs.writeFile(path.join(back, 'SKILL.md'), '# Audit Skill\n')
+      const sandbox = new NonoCliSandbox(new Context())
+      const res = await sandbox.run({
+        sessionId: 'stale-flag',
+        command: 'cat .agents/skills/audit/SKILL.md',
+        scratchRoot: ws.paths.scratchRoot,
+        worktreeDir: ws.paths.worktreePath,
+        parentGitDir: ws.paths.parentGitDir,
+        allowDomains: [],
+        memoryLimitMb: 512,
+        timeoutMs: 10_000,
+        maxOutputBytes: 65_536,
+        skillDirsHidden: true, // stale/forged flag must not bypass the check
+      })
+      expect(res.code).toBe(126)
+      expect(res.stdout).toBe('')
+      expect(res.stderr).toMatch(/\[sandbox:skills\] Refused to run: \.agents\/skills/)
+    } finally {
+      await ws.cleanup()
+    }
+  })
+
+  it('read-only session on a Kreeya scratch worktree with skills present is not vouched for', async () => {
+    const repo = await repoWithSkills()
+    const home = await fs.mkdtemp(path.join(SCRATCH_BASE, 'kreeya-skilldirs-home-'))
+    dirs.push(repo, home)
+    // A scratch-located checkout that still has skills (never hidden because it is read-only).
+    const scratchWt = path.join(home, 'scratch', 'ro-scratch', 'worktree')
+    await fs.mkdir(path.dirname(scratchWt), { recursive: true })
+    await runHardenedGit(repo, ['worktree', 'add', '--detach', scratchWt, 'HEAD'])
+    const ws = await WorkspaceService.provision(new Context(), {
+      kreeyaHome: home,
+      sessionId: 'ro-scratch',
+      repoRoot: repo,
+      mode: 'readonly',
+      existingWorktreePath: scratchWt,
+    })
+    try {
+      expect(await fs.readFile(path.join(scratchWt, '.agents', 'skills', 'audit', 'SKILL.md'), 'utf8')).toContain('Audit')
+      expect(ws.paths.skillDirsHidden).toBe(false)
+      expect(reachableSkillDirs(scratchWt).sort()).toEqual(['.agents/skills', '.kreeya/skills'])
+    } finally {
+      await ws.cleanup()
+      await runHardenedGit(repo, ['worktree', 'remove', '--force', scratchWt]).catch(() => {})
+    }
+  })
+
   it('never follows a symlinked parent component when hiding (H2) and backs up local edits', async () => {
     const repo = await repoWithSkills()
     const outside = await fs.mkdtemp(path.join(SCRATCH_BASE, 'kreeya-skilldirs-outside-'))
