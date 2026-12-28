@@ -9,7 +9,23 @@ Exports shared Zod schemas and TypeScript types (`packages/protocol/src/types.ts
 - **`SecurityPolicySchema`** / **`SecurityPolicy`**
   Fields: `allowDomains` (defaults to package registries: `registry.npmjs.org`, `registry.yarnpkg.com`, `pypi.org`, `files.pythonhosted.org`, `crates.io`, `static.crates.io`, `index.crates.io`; set `[]` for full `--block-net`), `allowRead`, `allowedPlugins`, `hardDeny`, `askCheckpoints`, `blockedPaths` (default `['~/.ssh', '~/.aws', '~/.gnupg', '~/.kreeya']`), `timeoutMs` (`60_000`), `memoryLimitMb` (`2048`), `maxOutputBytes` (`128 * 1024`), `maxConsecutiveBlocks` (`3`), `maxSessionBlocks` (`20`), `maxSubagentDepth` (`1`), `maxConcurrentSubagents` (`3`), `maxProjectInstructionBytes` (`64 * 1024`), `maxReviewRounds` (`3`).
 - **`KreeyaConfigSchema`** / **`KreeyaConfig`**
-  Top-level keys: `security`, `preferences` (`model`, `temperature`, `thinkingLevel`, `maxToolCalls` where `-1` = unlimited, `drainGraceMs`, `allowGlobalClaudeMdFallback`, `ui`), `rootServices` (`classifierSocket`, `classifierMode: 'off' | 'shadow' | 'enforce'`, `mcpServers`, `plugins`).
+  Top-level keys:
+  - `security`
+  - `preferences`:
+    - `model` (default `'default'`)
+    - `modelAliases` (`Record<string, string>`, default `{}`)
+    - `temperature` (`0.2`)
+    - `thinkingLevel` (`'off'`)
+    - `maxToolCalls` (`200`; `-1` means unlimited)
+    - `drainGraceMs` (`15_000`)
+    - `allowGlobalClaudeMdFallback` (`false`)
+    - `ui`: `theme` (`'kreeya-dark'`), `themeOverrides`, `compactMode`, `showThinking`, `showTokenCounter`, `historyScope: 'session' | 'repo' | 'global'`
+  - `rootServices`:
+    - `classifierSocket` (`'~/.kreeya/run/classifier.sock'`)
+    - `classifierMode: 'off' | 'shadow' | 'enforce'`. The schema default is **`'enforce'`**; `bootstrap.sh` writes `'shadow'` into the initial `~/.kreeya/config.json`.
+    - `providers` (`Record<string, unknown>`, default `{}`)
+    - `mcpServers` (reserved; not wired yet)
+    - `plugins` (`string[]`; only loaded if also listed in `security.allowedPlugins`; see [Loading user Cordis plugins](../diving-deeper/merging-config-and-propagating-control-signals.md#loading-user-cordis-plugins-rootservicesplugins))
 - **`SkillSourceSchema`** / **`SkillSource`**: `'host-global' | 'repo-locked' | 'repo-committed' | 'worktree-untracked'`.
 - **`ApprovedSkillPinSchema`** / **`ApprovedSkillPin`**: `{ id, canonicalDir, sha256, source, approvedAtTurn, description?, extraFileCount? }`.
 - **`PendingSkillSummarySchema`** / **`PendingSkillSummary`**: `{ id, canonicalDir, sha256, source, description, extraFiles?, extraFileCount? }`.
@@ -19,7 +35,7 @@ Exports shared Zod schemas and TypeScript types (`packages/protocol/src/types.ts
 - **`SubagentSummarySchema`** / **`SubagentSummary`**: `{ sessionId, parentSessionId, rootSessionId, depth, mode, role?, task, status: 'running' | 'completed' | 'interrupted', startedAt, updatedAt, outputPreview }`.
 - **`SessionEvent`**: Discriminated union for `events.jsonl` entries (`turn_start`, `user_message`, `assistant_message`, `tool_call`, `tool_result`, `classifier_verdict`, `subagent_spawn`, `subagent_complete`, `review_verdict`, `skill_enabled`, `skill_revoked`, `instruction_updated`, `turn_interrupted`, `checkpoint_created`, `compaction_created`, `usage_recorded`, `model_switched`).
 - **`IpcRequestSchema`** / **`IpcRequest`**: Discriminated union on `op` (`ping`, `create_session` with optional `branch`, `ephemeralTrust`, `autoApproveInSandbox`, `list_sessions`, `list_saved_sessions`, `get_session`, `resume_session`, `send_prompt`, `interrupt_turn`, `list_subagents`, `get_subagent`, `interrupt_subagent`, `cleanup_subagent`, `run_shell`, `list_skills`, `list_files`, `enable_skill`, `run_cycle`, `reload_config`, `auth_status`, `auth_set`, `list_models`, `config_patch`, `slash`, `approval_respond`, `question_respond`, `history_list`, `history_search`, `attach`, `close_session`, `shutdown`).
-- **`DaemonPushEvent`**: Server-pushed JSON frames over `attach` (`ui_state_sync`, `ui_config_updated`, `approval_request`, `question_request`, `stream_delta`, `tool_diff`, `subagent_update`, `subagent_delta`, `control_alert`).
+- **`DaemonPushEvent`**: Server-pushed JSON frames over `attach` (`ui_state_sync`, `ui_config_updated`, `approval_request`, `question_request`, `stream_delta`, `tool_diff`, `tool_result`, `subagent_update`, `subagent_delta`, `control_alert`).
 - **`IpcResponseSchema`** / **`IpcResponse`**: `{ ok: true, data }` or `{ ok: false, error, code? }`.
 
 ---
