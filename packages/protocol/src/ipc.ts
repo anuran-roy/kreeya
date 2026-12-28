@@ -7,6 +7,8 @@ export const PendingSkillSummarySchema = z.object({
   sha256: z.string(),
   source: SkillSourceSchema,
   description: z.string(),
+  extraFiles: z.array(z.string()).optional(),
+  extraFileCount: z.number().int().min(0).optional(),
 })
 
 export type PendingSkillSummary = z.infer<typeof PendingSkillSummarySchema>

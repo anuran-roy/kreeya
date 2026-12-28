@@ -1242,6 +1242,80 @@ export class KreeyaDaemon {
       }
     })
 
+    reg('approve', async (args, session) => {
+      const skillId = args.trim()
+      if (!skillId) {
+        return { kind: 'control', output: 'Usage: /approve <skill-id>' }
+      }
+      let candidate = session.skills.getPendingSkills().find((p) => p.id === skillId)
+      if (!candidate) {
+        const refreshed = await session.listSkills(true)
+        candidate = refreshed.pending.find((p) => p.id === skillId)
+      }
+      if (!candidate) {
+        return {
+          kind: 'control',
+          output: `Skill "${skillId}" is not pending approval. Run /skills refresh.`,
+        }
+      }
+
+      let info
+      try {
+        info = await session.skills.inspectPendingSkill(skillId)
+      } catch (err) {
+        return {
+          kind: 'control',
+          output: `Refused to approve skill "${skillId}": ${(err as Error).message}`,
+        }
+      }
+
+      const otherFilesBlock =
+        info.extraFiles.length > 0
+          ? info.extraFiles.map((f) => `  - ${f}`).join('\n')
+          : '  (none)'
+      const preview = [
+        `Approve skill "${info.id}" (${info.source}, sha256:${info.sha256.slice(0, 12)})`,
+        `Description: ${info.description}`,
+        `Other files in skill folder (${info.extraFileCount} extra file(s) withheld from model; only SKILL.md is loaded):`,
+        otherFilesBlock,
+        '',
+        '--- SKILL.md ---',
+        info.skillMd,
+      ].join('\n')
+
+      const approval = await this.approvalBroker.requestApproval({
+        sessionId: session.sessionId,
+        tool: 'approve_skill',
+        command: `/approve ${info.id}`,
+        reason: preview,
+        skipAllowlist: true,
+      })
+
+      if (approval.decision !== 'allow-once' && approval.decision !== 'allow-session') {
+        const why =
+          approval.denialReason === 'no-approval-channel'
+            ? '[policy:no-approval-channel] No interactive user attached to approve skill.'
+            : approval.denialReason === 'timeout'
+              ? '[policy:approval-timeout] Skill approval timed out.'
+              : 'User denied skill approval.'
+        return {
+          kind: 'control',
+          output: `Refused to approve skill "${info.id}": ${why}\n\n${preview}`,
+        }
+      }
+
+      const pin = await session.enableSkill(info.id, info.sha256)
+      this.pushToSessionClients(session.sessionId, this.buildUiStateSync(session))
+      const extraNote =
+        info.extraFileCount > 0
+          ? `; ${info.extraFileCount} extra file(s) withheld from model`
+          : ''
+      return {
+        kind: 'control',
+        output: `Approved skill "${pin.id}" (sha256:${pin.sha256.slice(0, 12)}, source=${pin.source}${extraNote}).`,
+      }
+    })
+
     reg('reload', async (_args, session) => {
       const res = await this.reloadConfig(session.workspace.paths.repoRoot)
       return { kind: 'control', output: `Reloaded config (gen=${res.snapshot.generation}).` }

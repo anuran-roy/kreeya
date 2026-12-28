@@ -104,14 +104,23 @@ export async function dispatchCliInput(
     const res = await client.listSkills(sessionId, refresh)
     const activeLines =
       res.active.length > 0
-        ? res.active.map((s) => `  [active]  ${s.id} (${s.source}) sha256:${s.sha256.slice(0, 12)}`)
+        ? res.active.map((s) => {
+            const extra =
+              typeof s.extraFileCount === 'number' && s.extraFileCount > 0
+                ? ` [${s.extraFileCount} extra file(s) withheld]`
+                : ''
+            return `  [active]  ${s.id} (${s.source}) sha256:${s.sha256.slice(0, 12)}${extra}`
+          })
         : ['  (no active skills)']
     const pendingLines =
       res.pending.length > 0
-        ? res.pending.map(
-            (s) =>
-              `  [pending] ${s.id} (${s.source}) sha256:${s.sha256.slice(0, 12)} — ${s.description}`,
-          )
+        ? res.pending.map((s) => {
+            const extra =
+              typeof s.extraFileCount === 'number' && s.extraFileCount > 0
+                ? ` [${s.extraFileCount} extra file(s) withheld]`
+                : ''
+            return `  [pending] ${s.id} (${s.source}) sha256:${s.sha256.slice(0, 12)}${extra} — ${s.description}`
+          })
         : ['  (no pending skills)']
     return {
       output: ['Active skills:', ...activeLines, 'Pending approval:', ...pendingLines].join('\n'),
@@ -121,24 +130,16 @@ export async function dispatchCliInput(
   }
 
   if (input.startsWith('/approve ')) {
-    const skillId = input.slice('/approve '.length).trim()
-    let pending = cachedPending
-    let candidate = pending.find((p) => p.id === skillId)
-    if (!candidate) {
-      const refreshed = await client.listSkills(sessionId, true)
-      pending = refreshed.pending
-      candidate = pending.find((p) => p.id === skillId)
-    }
-    if (!candidate) {
-      return { output: `Skill "${skillId}" is not pending approval. Run /skills refresh.` }
-    }
-    const pin = await client.enableSkill(sessionId, candidate.id, candidate.sha256)
-    const state = await client.getSession(sessionId)
+    const res = await client.slash(sessionId, input)
+    const [state, skills] = await Promise.all([
+      client.getSession(sessionId),
+      client.listSkills(sessionId, false),
+    ])
     return {
-      output: `Approved skill "${pin.id}" (sha256:${pin.sha256.slice(0, 12)}, source=${pin.source}).`,
+      output: res.output ?? '',
       state,
       activeSkills: state.approvedSkills,
-      pendingSkills: pending.filter((p) => p.id !== pin.id),
+      pendingSkills: skills.pending,
     }
   }
 

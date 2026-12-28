@@ -105,6 +105,8 @@ export const ApprovedSkillPinSchema = z.object({
   sha256: z.string(),
   source: SkillSourceSchema,
   approvedAtTurn: z.number().int().min(0),
+  description: z.string().optional(),
+  extraFileCount: z.number().int().min(0).optional(),
 })
 
 export type ApprovedSkillPin = z.infer<typeof ApprovedSkillPinSchema>

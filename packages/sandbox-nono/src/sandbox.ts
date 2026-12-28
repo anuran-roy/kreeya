@@ -69,6 +69,7 @@ function createNoTmpNonoProfile(isLinux: boolean): string {
     filesystem: {
       write_file: writeFiles.filter((p) => fs.existsSync(p)),
       write: writeDirs.filter((p) => fs.existsSync(p)),
+      deny: ['$WORKDIR/.kreeya/skills', '$WORKDIR/.agents/skills'],
     },
   }
   fs.writeFileSync(profilePath, `${JSON.stringify(profile, null, 2)}\n`, {
@@ -89,7 +90,7 @@ export function buildNonoArgs(
   const args: string[] = ['run', '--silent', '--no-diagnostics']
 
   if (opts.profilePath) {
-    args.push('--profile', opts.profilePath)
+    args.push('--profile', opts.profilePath, '--workdir', spec.worktreeDir)
   }
 
   args.push('--allow', spec.scratchRoot)

@@ -32,6 +32,16 @@ function isInsideOrEqual(target: string, root: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
 }
 
+function isBlockedSkillPath(relFromWorktree: string): boolean {
+  const norm = relFromWorktree.replace(/\\/g, '/').replace(/^\.\//, '')
+  return (
+    norm === '.kreeya/skills' ||
+    norm.startsWith('.kreeya/skills/') ||
+    norm === '.agents/skills' ||
+    norm.startsWith('.agents/skills/')
+  )
+}
+
 export class SessionToolsService extends Service {
   static readonly inject = ['execPolicy', 'sandbox', 'workspace'] as const
 
@@ -79,9 +89,18 @@ export class SessionToolsService extends Service {
       throw new Error(`Path escapes worktree boundary: ${relOrAbs}`)
     }
 
+    // Block all file-tool access (read & write) to .kreeya/skills and .agents/skills so
+    // load_skill is the only route to approved skills (and only SKILL.md is ever exposed).
+    const relFromWorktree = path.relative(worktreeRoot, resolved)
+    const candidateRelFromWorktree = path.relative(worktreeRoot, candidate)
+    if (isBlockedSkillPath(relFromWorktree) || isBlockedSkillPath(candidateRelFromWorktree)) {
+      throw new Error(
+        `Access to skill directory "${relOrAbs}" is blocked; use load_skill("<skillId>") to read approved skills (only SKILL.md is accessible).`,
+      )
+    }
+
     if (forWrite) {
       // Block writes to git control files (.git, .git/*, .gitattributes, .gitmodules)
-      const relFromWorktree = path.relative(worktreeRoot, resolved)
       const segments = relFromWorktree.split(path.sep).filter(Boolean)
       const leaf = segments[segments.length - 1]
       if (
@@ -190,6 +209,7 @@ export class SessionToolsService extends Service {
         if (entry.name === '.git' || entry.name === 'node_modules') continue
         const full = path.join(dir, entry.name)
         const rel = path.relative(worktreeRoot, full)
+        if (isBlockedSkillPath(rel)) continue
         if (entry.isDirectory()) {
           await walk(full)
         } else if (entry.isFile() && regex.test(rel)) {
@@ -227,7 +247,9 @@ export class SessionToolsService extends Service {
       const entries = await fs.readdir(real, { withFileTypes: true }).catch(() => [])
       for (const entry of entries) {
         if (entry.name === '.git' || entry.name === 'node_modules') continue
-        await walk(path.join(real, entry.name))
+        const nextPath = path.join(real, entry.name)
+        if (isBlockedSkillPath(path.relative(worktreeRoot, nextPath))) continue
+        await walk(nextPath)
       }
     }
 

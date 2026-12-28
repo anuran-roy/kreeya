@@ -711,7 +711,8 @@ async function executeLlmToolCall(
         const skillId = String(input.skillId ?? '').trim()
         if (!skillId) return { output: 'load_skill requires a non-empty skillId.', isError: true }
         const content = await tools.load_skill(skillId)
-        return { output: truncateWithNotice(content, 64_000), isError: false }
+        // Never trim load_skill results
+        return { output: content, isError: false }
       }
       case 'git_status': {
         const st = await tools.gitStatus()
@@ -970,6 +971,40 @@ export function reconstructHistoryFromEvents(
         content: `[Previous conversation compacted (${comp.compactedCount} messages)]\n${comp.summary}`,
       })
     }
+
+    // Restore any load_skill results that were loaded before compaction (unless later revoked or reloaded)
+    const callIdToSkillId = new Map<string, string>()
+    const preCompactionSkills = new Map<string, string>()
+    for (let k = 0; k < lastCompactionIdx; k++) {
+      const ev = events[k]
+      if (ev.type === 'tool_call' && ev.tool === 'load_skill') {
+        const args = ev.args as Record<string, unknown> | undefined
+        const skillId = typeof args?.skillId === 'string' ? args.skillId : ''
+        if (ev.callId && skillId) callIdToSkillId.set(ev.callId, skillId)
+      } else if (ev.type === 'tool_result' && ev.tool === 'load_skill' && ev.ok) {
+        const skillId = (ev.callId ? callIdToSkillId.get(ev.callId) : undefined) ?? `skill_${k}`
+        preCompactionSkills.set(skillId, ev.output)
+      } else if (ev.type === 'skill_revoked') {
+        preCompactionSkills.delete(ev.id)
+      }
+    }
+    // Exclude any skills revoked or reloaded after compaction
+    for (let k = lastCompactionIdx + 1; k < events.length; k++) {
+      const ev = events[k]
+      if (ev.type === 'skill_revoked') {
+        preCompactionSkills.delete(ev.id)
+      } else if (ev.type === 'tool_call' && ev.tool === 'load_skill') {
+        const args = ev.args as Record<string, unknown> | undefined
+        const skillId = typeof args?.skillId === 'string' ? args.skillId : ''
+        if (skillId) preCompactionSkills.delete(skillId)
+      }
+    }
+    for (const [skillId, output] of preCompactionSkills.entries()) {
+      history.push({
+        role: 'user',
+        content: `[Restored loaded skill "${skillId}" after compaction (untrimmed)]\n${output}`,
+      })
+    }
   }
 
   const slice = events.slice(lastCompactionIdx + 1)
@@ -1048,10 +1083,11 @@ export function trimHistoryToTokenBudget(
   let total = msgs.reduce((sum, m) => sum + estimateMessageTokens(m), 0)
   if (total <= tokenBudget) return msgs
 
-  // Pass 1: shrink oldest tool_result outputs first while keeping tool_call/tool_result pairing valid
+  // Pass 1: shrink oldest tool_result outputs first while keeping tool_call/tool_result pairing valid.
+  // Never trim load_skill results.
   for (let i = 0; i < msgs.length && total > tokenBudget; i++) {
     const m = msgs[i]
-    if (m.role === 'tool_result' && m.output.length > 400) {
+    if (m.role === 'tool_result' && m.name !== 'load_skill' && m.output.length > 400) {
       const prevTokens = estimateMessageTokens(m)
       m.output = `${m.output.slice(0, 300)}\n\n[trimmed earlier tool output (${m.output.length} chars) to fit context budget]`
       total -= prevTokens - estimateMessageTokens(m)
@@ -1059,7 +1095,9 @@ export function trimHistoryToTokenBudget(
   }
   if (total <= tokenBudget) return msgs
 
-  // Pass 2: drop oldest complete user-turn groups (always starting on a user message so no orphaned tool_results)
+  // Pass 2: drop oldest complete user-turn groups (always starting on a user message so no orphaned tool_results),
+  // preserving any load_skill results that would otherwise be dropped.
+  const preservedSkillOutputs: string[] = []
   while (total > tokenBudget && msgs.length > 2) {
     let nextUserIdx = -1
     for (let j = 1; j < msgs.length; j++) {
@@ -1070,7 +1108,18 @@ export function trimHistoryToTokenBudget(
     }
     if (nextUserIdx === -1) break
     const dropped = msgs.splice(0, nextUserIdx)
-    for (const d of dropped) total -= estimateMessageTokens(d)
+    for (const d of dropped) {
+      total -= estimateMessageTokens(d)
+      if (d.role === 'tool_result' && d.name === 'load_skill' && !d.isError) {
+        preservedSkillOutputs.push(d.output)
+      }
+    }
+  }
+  for (const output of preservedSkillOutputs) {
+    msgs.unshift({
+      role: 'user',
+      content: `[Restored loaded skill after context trimming (untrimmed)]\n${output}`,
+    })
   }
 
   return msgs
@@ -1170,21 +1219,58 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     ].join('\n')
   }
 
+  const formatApprovedSkillLine = (pin: ApprovedSkillPin): string => {
+    const desc = (pin.description ?? 'No description').trim()
+    const extra =
+      typeof pin.extraFileCount === 'number' && pin.extraFileCount > 0
+        ? ` (${pin.extraFileCount} extra file(s) withheld; only SKILL.md is accessible via load_skill)`
+        : ''
+    return `- ${pin.id}: ${desc}${extra}`
+  }
+
+  const SKILL_ADHERENCE_RULE =
+    'Skills: Before acting on a request, check whether any approved skill matches the task. If one matches, call load_skill("<skillId>") first, follow its steps in order, and explicitly state which step was skipped and why if you skip any step.'
+
+  const isSubagent = (turnCtx.depth ?? 0) > 0
+  const startSkills = isSubagent
+    ? activeSkills
+    : activeSkills.filter((s) => s.approvedAtTurn === 0)
+  const lateSkills = isSubagent
+    ? []
+    : activeSkills.filter((s) => s.approvedAtTurn > 0)
+
   const worktreePath = sessionCtx.workspace?.paths.worktreePath ?? process.cwd()
   const systemParts = [
     'You are kreeya, a local-first coding assistant running inside a confined harness.',
     `Session worktree root: ${worktreePath}`,
     'Git: .git is read-only in run_shell. Do not run checkout, add, commit, stash or push there. Use git_commit to commit. To publish, ask the user to run /push. If the task needs another branch, ask the user to restart with --branch.',
+    SKILL_ADHERENCE_RULE,
     isRepoTrusted
       ? 'When the user asks you to create, edit, or inspect files, you MUST call the provided tools (write_file, edit_file, read_file, glob_files, grep_files, run_shell) and keep working across tool calls until the entire task is complete—do not stop after only reading files or describing a plan. Note that write_file and edit_file are strictly confined to the session worktree root; if a requested path is outside the worktree (such as ~/Desktop), report that clearly or write inside the worktree and state the exact file path.'
       : 'WORKSPACE UNTRUSTED: File edits, commits, and shell commands are disabled until the user explicitly runs /trust. You may only inspect files using read-only tools and inform the user to run /trust if they want changes applied.',
     ...instructions.map((entry) => formatInstructionBlock(entry)),
   ]
-  if (activeSkills.length > 0) {
-    systemParts.push(`Approved skills: ${activeSkills.map((s) => s.id).join(', ')}.`)
+  if (startSkills.length > 0) {
+    systemParts.push(
+      `Approved skills:\n${startSkills.map(formatApprovedSkillLine).join('\n')}`,
+    )
   }
-  const tailContext =
-    turnCtx.tailNotices.length > 0 ? turnCtx.tailNotices.join('\n') : undefined
+
+  const tailLines: string[] = [...turnCtx.tailNotices]
+  if (lateSkills.length > 0) {
+    const alreadyAnnounced = new Set<string>()
+    for (const notice of turnCtx.tailNotices) {
+      const m = notice.match(/^\[skill_enabled\] Skill "([^"]+)"/)
+      if (m) alreadyAnnounced.add(m[1])
+    }
+    const unannouncedLate = lateSkills.filter((s) => !alreadyAnnounced.has(s.id))
+    if (unannouncedLate.length > 0) {
+      tailLines.push(
+        `Additionally approved skills (check for a match before acting, call load_skill("<skillId>") first, follow steps in order, and state which step was skipped and why):\n${unannouncedLate.map(formatApprovedSkillLine).join('\n')}`,
+      )
+    }
+  }
+  const tailContext = tailLines.length > 0 ? tailLines.join('\n') : undefined
 
   const llmTools = buildLlmToolsForSession(tools, {
     hasQuestionBroker: Boolean(sessionCtx.questionBroker),
@@ -1308,6 +1394,17 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
       summary = dropped.map((m) => `- ${formatMessageForSummary(m).replace(/\s+/g, ' ').slice(0, 400)}`).join('\n')
     }
 
+    // Preserve any untrimmed load_skill results from dropped messages across in-turn compaction
+    const restoredSkillMessages: CanonicalMessage[] = []
+    for (const d of dropped) {
+      if (d.role === 'tool_result' && d.name === 'load_skill' && !d.isError) {
+        restoredSkillMessages.push({
+          role: 'user',
+          content: `[Restored loaded skill after in-turn compaction (untrimmed)]\n${d.output}`,
+        })
+      }
+    }
+
     messages.splice(
       0,
       messages.length,
@@ -1315,6 +1412,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
         role: 'user',
         content: `[In-turn context compacted (${dropped.length} earlier messages summarized)]\n${summary}`,
       },
+      ...restoredSkillMessages,
       ...keepTail,
     )
     return true
@@ -1894,9 +1992,16 @@ export class ManagedSession {
           turn: pin.approvedAtTurn,
           ts: new Date().toISOString(),
         })
-        managedRef.tailNotices.push(
-          `[skill_enabled] Skill "${pin.id}" is now approved; call load_skill("${pin.id}") to read it.`,
-        )
+        if (pin.approvedAtTurn > 0) {
+          const desc = (pin.description ?? 'No description').trim()
+          const extra =
+            typeof pin.extraFileCount === 'number' && pin.extraFileCount > 0
+              ? ` (${pin.extraFileCount} extra file(s) withheld; only SKILL.md is accessible via load_skill)`
+              : ''
+          managedRef.tailNotices.push(
+            `[skill_enabled] Skill "${pin.id}" is now approved: ${desc}${extra}. Check for a match before acting, call load_skill("${pin.id}") first, follow its steps in order, and state which step was skipped and why.`,
+          )
+        }
       },
       async (id, reason) => {
         if (!managedRef) return
@@ -2355,7 +2460,7 @@ export class ManagedSession {
                 history: [],
                 config: rt.childConfig,
                 tools: rt.childCtx.tools,
-                activeSkills: [],
+                activeSkills: rt.childCtx.sessionSkills?.getApprovedPins() ?? [],
                 instructions: rt.childCtx.sessionInstructions?.getLoadedInstructions() ?? [],
                 tailNotices: [],
                 signal: rt.signal,
@@ -2460,7 +2565,7 @@ export class ManagedSession {
                 history: priorHistory,
                 config: rt.childConfig,
                 tools: rt.childCtx.tools,
-                activeSkills: [],
+                activeSkills: rt.childCtx.sessionSkills?.getApprovedPins() ?? [],
                 instructions: rt.childCtx.sessionInstructions?.getLoadedInstructions() ?? [],
                 tailNotices: [],
                 signal: rt.signal,

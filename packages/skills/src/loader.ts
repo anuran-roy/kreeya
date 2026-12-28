@@ -16,6 +16,19 @@ export interface DiscoveredSkill {
   sha256: string
   source: SkillSource
   description: string
+  extraFiles: string[]
+  extraFileCount: number
+}
+
+export interface InspectedSkill {
+  id: string
+  canonicalDir: string
+  sha256: string
+  source: SkillSource
+  description: string
+  skillMd: string
+  extraFiles: string[]
+  extraFileCount: number
 }
 
 export interface TurnSkillScanResult {
@@ -99,10 +112,166 @@ export async function hashResolvedSkillDir(canonicalSkillDir: string): Promise<s
   return hash.digest('hex')
 }
 
-async function extractSafeDescription(skillMdPath: string): Promise<string> {
+export async function listSkillExtraFiles(canonicalSkillDir: string): Promise<string[]> {
+  const extras: string[] = []
+  const visitedDirs = new Set<string>([canonicalSkillDir])
+
+  async function walk(cur: string) {
+    const entries = await fs.readdir(cur, { withFileTypes: true }).catch(() => [])
+    for (const entry of entries) {
+      const full = path.join(cur, entry.name)
+      const real = await fs.realpath(full).catch(() => null)
+      if (!real || !isInsideOrEqual(real, canonicalSkillDir)) continue
+      const targetStat = await fs.stat(real).catch(() => null)
+      if (!targetStat) continue
+      if (targetStat.isDirectory()) {
+        if (visitedDirs.has(real)) continue
+        visitedDirs.add(real)
+        await walk(full)
+      } else if (targetStat.isFile()) {
+        const rel = path.relative(canonicalSkillDir, full).replace(/\\/g, '/')
+        if (rel !== 'SKILL.md') {
+          extras.push(rel)
+        }
+      }
+    }
+  }
+
+  await walk(canonicalSkillDir)
+  return extras.sort((a, b) => a.localeCompare(b))
+}
+
+const MAX_SKILL_DESCRIPTION_CHARS = 1024
+
+function unquoteYamlScalar(raw: string): string {
+  const s = raw.trim()
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    return s
+      .slice(1, -1)
+      .replace(/\\n/g, '\n')
+      .replace(/\\r/g, '\r')
+      .replace(/\\t/g, '\t')
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, '\\')
+  }
+  if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) {
+    return s.slice(1, -1).replace(/''/g, "'")
+  }
+  return s
+}
+
+/**
+ * Parses the YAML frontmatter `description` field from a SKILL.md document,
+ * supporting plain scalars, single/double-quoted strings, literal (`|`, `|-`, `|+`)
+ * and folded (`>`, `>-`, `>+`) multi-line block scalars, and multi-line indented
+ * continuations. Enforces a 1024-character maximum.
+ */
+export function parseSkillFrontmatterDescription(raw: string): string {
+  const normalized = raw.replace(/\r\n/g, '\n')
+  const fmMatch = normalized.match(/^---\s*\n([\s\S]*?)\n---(?:\s*\n|$)/)
+  const searchArea = fmMatch ? fmMatch[1] : normalized
+  const lines = searchArea.split('\n')
+
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^description\s*:\s*(.*)$/)
+    if (!m) continue
+    const rest = m[1].trim()
+
+    // Block scalar: |, |-, |+, >, >-, >+
+    const blockMatch = rest.match(/^([|>])([+-])?(?:\d+)?(?:\s+#.*)?$/)
+    if (blockMatch) {
+      const style = blockMatch[1]
+      const chomp = blockMatch[2] ?? ''
+      const blockLines: string[] = []
+      let baseIndent: number | null = null
+
+      for (let j = i + 1; j < lines.length; j++) {
+        const line = lines[j]
+        if (line.trim() === '') {
+          blockLines.push('')
+          continue
+        }
+        const indent = line.length - line.trimStart().length
+        if (indent === 0) break
+        if (baseIndent === null) baseIndent = indent
+        if (indent < baseIndent) break
+        blockLines.push(line.slice(baseIndent))
+      }
+
+      // Trim trailing blank lines unless chomp === '+'
+      if (chomp !== '+') {
+        while (blockLines.length > 0 && blockLines[blockLines.length - 1] === '') {
+          blockLines.pop()
+        }
+      }
+
+      let value: string
+      if (style === '|') {
+        value = blockLines.join('\n')
+      } else {
+        // Folded scalar (>): single newlines become spaces, blank lines become newlines
+        const paragraphs: string[] = []
+        let cur: string[] = []
+        for (const bl of blockLines) {
+          if (bl === '') {
+            if (cur.length > 0) {
+              paragraphs.push(cur.join(' '))
+              cur = []
+            }
+            paragraphs.push('')
+          } else {
+            cur.push(bl.trim())
+          }
+        }
+        if (cur.length > 0) paragraphs.push(cur.join(' '))
+        value = paragraphs.join('\n').replace(/\n{3,}/g, '\n\n')
+      }
+
+      const trimmed = value.trim()
+      return (trimmed || 'No description').slice(0, MAX_SKILL_DESCRIPTION_CHARS)
+    }
+
+    // Inline scalar (possibly with indented continuation lines)
+    if (rest.length > 0) {
+      const parts = [rest]
+      const isQuoted =
+        (rest.startsWith('"') && rest.endsWith('"') && rest.length >= 2) ||
+        (rest.startsWith("'") && rest.endsWith("'") && rest.length >= 2)
+      if (!isQuoted) {
+        for (let j = i + 1; j < lines.length; j++) {
+          const line = lines[j]
+          if (line.trim() === '') break
+          const indent = line.length - line.trimStart().length
+          if (indent === 0) break
+          parts.push(line.trim())
+        }
+      }
+      const joined = unquoteYamlScalar(parts.join(' '))
+      const trimmed = joined.trim()
+      return (trimmed || 'No description').slice(0, MAX_SKILL_DESCRIPTION_CHARS)
+    }
+
+    // Empty after `description:` with indented continuation on next line(s)
+    const cont: string[] = []
+    for (let j = i + 1; j < lines.length; j++) {
+      const line = lines[j]
+      if (line.trim() === '') break
+      const indent = line.length - line.trimStart().length
+      if (indent === 0) break
+      cont.push(line.trim())
+    }
+    if (cont.length > 0) {
+      const joined = unquoteYamlScalar(cont.join(' ')).trim()
+      return (joined || 'No description').slice(0, MAX_SKILL_DESCRIPTION_CHARS)
+    }
+  }
+
+  return 'No description'
+}
+
+export async function extractSafeDescription(skillMdPath: string): Promise<string> {
   const raw = await fs.readFile(skillMdPath, 'utf8')
-  const match = raw.match(/^description:\s*(.+)$/m)
-  return (match?.[1] ?? 'No description').trim().slice(0, 160)
+  return parseSkillFrontmatterDescription(raw)
 }
 
 export class SessionSkillsService extends Service {
@@ -158,12 +327,18 @@ export class SessionSkillsService extends Service {
 
         seenCanonical.add(canonicalDir)
         if (!seenById.has(entry.name)) {
+          const [description, extraFiles] = await Promise.all([
+            extractSafeDescription(skillMd),
+            listSkillExtraFiles(canonicalDir),
+          ])
           seenById.set(entry.name, {
             id: entry.name,
             canonicalDir,
             sha256,
             source: root.source,
-            description: await extractSafeDescription(skillMd),
+            description,
+            extraFiles,
+            extraFileCount: extraFiles.length,
           })
         }
       }
@@ -178,7 +353,14 @@ export class SessionSkillsService extends Service {
         tampered.push({ pin, actualSha256: current?.sha256 ?? null })
         if (current) this.pending.set(id, current)
       } else {
-        active.push(pin)
+        // Backfill description & extraFileCount for rehydrated pins
+        const enriched: ApprovedSkillPin = {
+          ...pin,
+          description: pin.description ?? current.description,
+          extraFileCount: pin.extraFileCount ?? current.extraFileCount,
+        }
+        this.approved.set(id, enriched)
+        active.push(enriched)
       }
     }
 
@@ -190,6 +372,32 @@ export class SessionSkillsService extends Service {
     }
 
     return { active, pending: [...this.pending.values()], tampered }
+  }
+
+  async inspectPendingSkill(skillId: string): Promise<InspectedSkill> {
+    const candidate = this.pending.get(skillId)
+    if (!candidate) throw new Error(`Skill not pending approval: ${skillId}`)
+
+    const freshHash = await hashResolvedSkillDir(candidate.canonicalDir)
+    if (freshHash !== candidate.sha256) {
+      throw new Error(`Skill "${skillId}" changed on disk before inspection; run /skills refresh`)
+    }
+
+    const [skillMd, extraFiles] = await Promise.all([
+      fs.readFile(path.join(candidate.canonicalDir, 'SKILL.md'), 'utf8'),
+      listSkillExtraFiles(candidate.canonicalDir),
+    ])
+
+    return {
+      id: candidate.id,
+      canonicalDir: candidate.canonicalDir,
+      sha256: freshHash,
+      source: candidate.source,
+      description: candidate.description,
+      skillMd,
+      extraFiles,
+      extraFileCount: extraFiles.length,
+    }
   }
 
   // Invoked ONLY by host CLI/UI over kreeyad.sock, never exposed as an LLM tool
@@ -208,6 +416,8 @@ export class SessionSkillsService extends Service {
       sha256: freshHash,
       source: candidate.source,
       approvedAtTurn: currentTurn,
+      description: candidate.description,
+      extraFileCount: candidate.extraFileCount,
     }
 
     this.approved.set(skillId, pin)
@@ -228,6 +438,13 @@ export class SessionSkillsService extends Service {
       throw new Error(`Skill "${skillId}" failed SHA-256 verification and was revoked`)
     }
 
-    return fs.readFile(path.join(pin.canonicalDir, 'SKILL.md'), 'utf8')
+    const [content, extraFiles] = await Promise.all([
+      fs.readFile(path.join(pin.canonicalDir, 'SKILL.md'), 'utf8'),
+      listSkillExtraFiles(pin.canonicalDir),
+    ])
+    if (extraFiles.length > 0) {
+      return `${content}\n\n[kreeya:skills] Note: ${extraFiles.length} extra file(s) in this skill directory are withheld; only SKILL.md is loaded.`
+    }
+    return content
   }
 }
