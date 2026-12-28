@@ -39,7 +39,23 @@ Optional, opt-in Cordis service mounted on `rootCtx` to expose `run(...)`.
 
 ## `@kreeya/daemon`
 
-Exports `KreeyaDaemon`, `ManagedSession`, `defaultTurnHandler`, `resolveOrSynthesizeModelSpec`, and `stripToolNoticeLines` (`packages/daemon/src/daemon.ts`, `packages/daemon/src/session.ts`, `packages/daemon/src/bin.ts`).
+Exports `KreeyaDaemon`, `ManagedSession`, `defaultTurnHandler`, `resolveOrSynthesizeModelSpec`, `stripToolNoticeLines`, `pruneEmptySessionsOnDisk`, `loadConfiguredPlugins`, `SessionAutoNamingPlugin`, and `EmptySessionAutoPrunePlugin` (`packages/daemon/src/daemon.ts`, `packages/daemon/src/session.ts`, `packages/daemon/src/usability/`, `packages/daemon/src/bin.ts`).
+
+### `pruneEmptySessionsOnDisk(opts?)`
+
+- `opts: { kreeyaHome?, dryRun?, excludeSessionIds? }` → `Promise<PruneEmptySessionsResult>`.
+- Removes saved sessions that have `0` turns and `0` recorded events, together with their scratch worktrees, and prunes stale git worktree metadata in repos that still exist. Sessions in `excludeSessionIds` or with `status === 'running'` are skipped. Backs `kreeya prune [--dry-run]` and `/sessions prune [--dry-run]`.
+
+### Built-in lifecycle plugins
+
+`KreeyaDaemon` mounts two Cordis plugins on `rootCtx` (`packages/daemon/src/usability/session-lifecycle-plugins.ts`). They communicate through typed events: `session/turn-completed`, `session/renamed`, `session/client-detached`, and `daemon/stopping`.
+
+- **`SessionAutoNamingPlugin`** (`session-auto-naming`): After a root session's second completed turn, if it has no name yet, the plugin asks the active LLM for a 3–6 word title, using up to six opening user/assistant lines. This is best-effort: it times out after 15 s, retries at most once, and is aborted if the plugin is disposed. The title is capped at 60 characters and stored with `session.setName()`.
+- **`EmptySessionAutoPrunePlugin`** (`empty-session-auto-prune`): On `session/client-detached`, it closes and removes an empty session, but only if the session is not running, has no attached clients, and has no pending approval or question. On `daemon/stopping`, it removes every empty session without those checks.
+
+### `loadConfiguredPlugins(rootCtx, config, opts?)`
+
+Loads user Cordis plugins listed in `rootServices.plugins` (`packages/daemon/src/usability/plugin-loader.ts`). `KreeyaDaemon.start()` calls it once, after the initial config load. Each rejected plugin is reported as a `control/alert` `warning`. The function returns `{ loaded, rejected, disposeAll() }`, and `disposeAll()` disposes the plugin forks in LIFO order. See [Loading user Cordis plugins](../diving-deeper/merging-config-and-propagating-control-signals.md#loading-user-cordis-plugins-rootservicesplugins) for the allowlist rules.
 
 ### `KreeyaDaemon`
 
@@ -65,12 +81,25 @@ Exports `KreeyaDaemon`, `ManagedSession`, `defaultTurnHandler`, `resolveOrSynthe
 
 ## `@kreeya/cli`
 
-Exports `KreeyaIpcClient`, `dispatchCliInput`, `launchKreeyaTui`, `AgentsModalController`, `SubagentInspectController`, `SessionsModalController`, `SettingsModalController`, `cycleMaxToolCalls`, `ModelPickerController`, `QuestionModalController`, `ApiKeyModalController`, `AutoSuggestEngine`, `copyToClipboard`, `resolveFrontmostLayer`, `resolveFrontmostEscLayer`, `parseCliArgs`, and `runCli` (`packages/cli/src/`).
+Exports `KreeyaIpcClient`, `dispatchCliInput`, `launchKreeyaTui`, `AgentsModalController`, `SubagentInspectController`, `SessionsModalController`, `SettingsModalController`, `cycleMaxToolCalls`, `ModelPickerController`, `QuestionModalController`, `ApiKeyModalController`, `AutoSuggestEngine`, `copyToClipboard`, `resolveFrontmostLayer`, `resolveFrontmostEscLayer`, `parseCliArgs`, `runCli`, and the session-tab helpers from `tui/tui-tabs.ts` (`packages/cli/src/`).
+
+### Session tabs (`tui/tui-tabs.ts`)
+
+- **`TuiTabsController<T extends TuiTabData>`** — `new TuiTabsController(initial, { maxTabs? })`. Members: `count`, `active`, `activeIdx`, `canAdd`, `maxTabs`, `list()`, `at(i)`, `indexOf(id)`, `has(tab)`, `setActiveIndex(i)`, `add(tab, currentDraft?)`, `close(index?)` (returns `{ removed, active }`, or `null` when only the last tab is left), `cycle(±1)`, `selectByNumber(n)`, `setDraft()`, `setSession()`, `appendTranscript()`, `clearTranscript()`, and `renderBar({ width, activeIndex, busyIndices?, attentionIndices?, hint? })`. The tab bar always keeps the active tab visible and shows hidden tabs as `+N`.
+- **`TuiTabData`** — `{ id, session, transcript: TuiTabSnapshot[], draft, label? }`. **`TuiTabSnapshot`** is a union of text (`system`/`user`/`assistant`/`error`), `thinking`, `diff`, and `tool_result` entries.
+- **`matchTabShortcut(key): TabShortcutAction | null`** — Returns `{ kind: 'new' | 'close' }`, `{ kind: 'cycle', delta }`, or `{ kind: 'select', index }`.
+- **`ApprovalInputGuard`** — `markShown(approvalId | null)` and `accepts('letter' | 'escape')`.
+- Constants: `MAX_TUI_TABS` (`9`), `APPROVAL_INPUT_GUARD_MS` (`400`), `TUI_TAB_SHORTCUT_HINT`, `KREEYA_TERMINAL_TITLE`, `KREEYA_TITLE_OSC`, `TERMINAL_TITLE_PUSH`, `TERMINAL_TITLE_POP`.
+- Terminal title: `setTerminalTitle()`, `saveTerminalTitle()`, and `restoreTerminalTitle()`. These do nothing on non-TTY streams.
 
 ### `KreeyaIpcClient`
 
 - `new KreeyaIpcClient(socketPath?)`
 - Methods: `ping()`, `createSession(repoRoot, sessionId?, branch?, opts?)`, `listSessions()`, `listSavedSessions(opts?)`, `getSession(sessionId)`, `resumeSession(sessionId, repoRoot?)`, `sendPrompt(sessionId, prompt, timeoutMs?)`, `interruptTurn(sessionId, reason?)`, `listSubagents(sessionId)`, `getSubagent(sessionId, subagentId)`, `interruptSubagent(sessionId, subagentId, reason?)`, `cleanupSubagent(sessionId, subagentId)`, `runShell(...)`, `listSkills(sessionId, refresh?)`, `listFiles(sessionId, pattern?)`, `enableSkill(sessionId, skillId, expectedSha256)`, `runCycle(params)`, `reloadConfig()`, `configPatch(scope, patch, repoRoot?)`, `authStatus()`, `setAuth(provider, token)`, `listModels(provider?, refresh?)`, `slash(sessionId, raw)`, `respondApproval(approvalId, decision)`, `respondQuestion(params)`, `listHistory(opts?)`, `searchHistory(query, limit?)`, `attach(sessionId, onPush)`, `closeSession(sessionId)`, `shutdown()`.
+
+### Subcommands (`kreeya`)
+
+- `kreeya prune [--dry-run]`: Removes empty sessions (0 turns, 0 events) and their worktrees via `pruneEmptySessionsOnDisk`. With `--dry-run`, it only lists them.
 
 ### CLI Flags (`kreeya`)
 
@@ -84,3 +113,31 @@ Exports `KreeyaIpcClient`, `dispatchCliInput`, `launchKreeyaTui`, `AgentsModalCo
 - `--yes-in-sandbox`: (`--prompt` only) Skip interactive approval prompts while keeping `nono` confinement and `hardDeny` rules enforced (`/push` and `/approve` stay unavailable).
 - `--apply`: (`--prompt` only) Apply worktree changes to the main repository when the turn succeeds (exits non-zero if apply fails).
 - `--embedded`: Force an in-process `KreeyaDaemon` for the invocation.
+- `--theme <name>`: Override the TUI theme for this window.
+- `--no-color`: Disable color output (sets `NO_COLOR=1`; monochrome fallback).
+- `-v, --version`: Print the version and exit.
+- `-h, --help`: Print usage and exit.
+
+### Slash commands and shortcuts
+
+`HELP_TEXT` in `packages/cli/src/commands.ts` is the canonical list (shown by `/help`).
+
+| Command | Purpose |
+|---|---|
+| `<prompt>` / `!<command>` | Send a turn / run a shell command through ExecPolicy and the `nono` sandbox |
+| `/trust` | Trust the current repo (enables edits, commits, shell, and repo config) |
+| `/classifier [off\|shadow\|enforce]` | View or switch the shell classifier mode |
+| `/login <provider> <api-key>` / `/logout <provider>` | Store or remove a provider API key in `~/.kreeya/auth.json` (plain JSON, mode `0600`) |
+| `/settings` (`Ctrl+,`) / `/models` (`Ctrl+M`) / `/model [provider/id]` | Settings dialog, model picker, view or switch the model |
+| `/thinking [off\|low\|medium\|high]` | Set the reasoning level |
+| `/theme [name\|list]` / `/tokens [on\|off\|toggle]` | Switch theme live / toggle the token counter |
+| `/status` / `/cost` | Session, config generation, and breaker status / token usage and estimated USD cost |
+| `/diff` / `/undo [turns]` / `/compact [focus]` | Worktree diff / revert to a checkpoint / summarize history |
+| `/apply` / `/commit [message]` / `/push [--to <branch>]` | Apply to the main repo / commit to the session branch / preview and push (interactive approval) |
+| `/sessions [prune [--dry-run]]` / `/new` / `/resume <id>` / `/export [path]` | Sessions dialog or empty-session prune / new session in this tab / resume in this tab / Markdown export |
+| `/agents` | Inspect or interrupt sub-agents |
+| `/skills [refresh]` / `/approve <skill-id>` | List skills (turn-boundary scan) / approve with SHA-256 pin |
+| `/cycle <verify> -- <task>` | Run the opt-in coder/reviewer cycle |
+| `/reload` / `/redraw` (`Ctrl+L`) / `/help` / `/quit` | Reload config / redraw the terminal / help / exit |
+
+Tab shortcuts: `Ctrl+T` new tab · `Alt+N`/`Alt+P` (or `Ctrl+Tab` where supported) next/previous · `Alt+1..9` jump · `Alt+W` close. Other keys: `Ctrl+O` toggles thinking and full diffs, `Esc` interrupts a turn, and `Ctrl+C` copies the selection or exits.

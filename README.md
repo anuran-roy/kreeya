@@ -51,7 +51,7 @@ I have had enough of AI agents or swarms, or whatever you call it, messing up co
 - **Safety classifier model** - A stateless `kreeya-classifier` sits between shell commands and execution (fail-closed in `enforce` mode) that ships by default, and you can bring your own local classifier model (unlike some mis-anthropists 😎).
 - **Explicit skill use approval** - In Kreeya, the user must approve the skills that they are willing to use in the workspace. Skills cannot auto-download other skills and run them without the user's explicit consent. That reduces your chances of getting compromised from the new generation of [skill-based supply chain attacks](https://www.stepsecurity.io/blog/fake-ai-agent-skills-topped-skills-sh-and-dropped-a-windows-infostealer).
 - **Explicit workspace trust requirement** - Yes, every workspace is assumed to be untrusted by default. And yes, you have to explicitly trust a workspace with the `/trust` command.
-- **Multi-provider, OpenCode-style TUI** - Streaming Markdown, interleaved thinking, red/green unified diffs (`Ctrl+O` to expand/collapse), `@file` workspace mentions, message queuing, `Esc` turn interruption, session resume (`--resume`, `/sessions`, `/new`, `/export`), and searchable model switching (`Ctrl+M`) across **OpenRouter, OpenAI, Anthropic, Google Gemini Studio, Google Vertex AI, and Amazon Bedrock**.
+- **Multi-provider, OpenCode-style TUI** - Streaming Markdown, interleaved thinking, red/green unified diffs (`Ctrl+O` to expand/collapse), `@file` workspace mentions, message queuing, `Esc` turn interruption, multi-session tabs (`Ctrl+T`), session resume (`--resume`, `/sessions`, `/new`, `/export`), and searchable model switching (`Ctrl+M`) across **OpenRouter, OpenAI, Anthropic, Google Gemini Studio, Google Vertex AI, and Amazon Bedrock**.
 
 ## Quirks
 
@@ -108,11 +108,15 @@ kreeya --resume <SESSION_ID>
 
 # Non-interactive / unattended one-shot mode (keeps nono sandbox & hardDeny; /push unavailable)
 kreeya --prompt "Fix failing tests" --trust --yes-in-sandbox --apply
+
+# Remove empty saved sessions and their worktrees (add --dry-run to preview)
+kreeya prune
 ```
 
 Inside the TUI:
 - Press **`Ctrl+M`** (or `/models`) to pick a provider/model - if an API key is missing, a prompt opens to store it host-only in `~/.kreeya/auth.json` (mode `0600`).
 - Press **`Ctrl+,`** for Settings, **`Ctrl+O`** to toggle thinking & full diffs, **`@`** to reference workspace files, and **`/`** for commands (`/sessions`, `/new`, `/diff`, `/undo`, `/commit`, `/push`, `/apply`, `/approve`, `/export`, `/help`).
+- Run several sessions side by side in tabs: **`Ctrl+T`** opens a new tab (up to 9). **`Alt+N`/`Alt+P`** switch between tabs, **`Alt+1`–`Alt+9`** jumps to one, and **`Alt+W`** closes the current tab. Every tab is its own session with its own branch and worktree, and new tabs start from the same `--branch` as the window. Closing a tab interrupts its turn and denies anything still waiting for approval.
 
 To uninstall runtime files and symlinks while keeping `~/.kreeya/sessions/` and your source checkout:
 
