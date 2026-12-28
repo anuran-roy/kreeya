@@ -1993,15 +1993,25 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     const sessionId = tab.session.sessionId
     let conn: Awaited<ReturnType<typeof opts.client.attach>> | null = null
     let lastErr: unknown = null
+    // Buffer push events that arrive in the same socket chunk (or before the attach promise
+    // microtask resumes) so `conn.initialSync` is always applied before newer push deltas.
+    let initialSyncApplied = false
+    const bufferedPushes: DaemonPushEvent[] = []
     const backoffMs = [0, 250, 600]
     for (let attempt = 0; attempt < backoffMs.length; attempt++) {
       if (backoffMs[attempt] > 0) {
         await new Promise((r) => setTimeout(r, backoffMs[attempt]))
       }
       if (!tabs.has(tab) || tab.epoch !== epoch || shuttingDown) return
+      bufferedPushes.length = 0
       try {
         conn = await opts.client.attach(sessionId, (ev) => {
-          if (tab.epoch === epoch) handleDaemonPush(tab, ev)
+          if (tab.epoch !== epoch) return
+          if (!initialSyncApplied) {
+            bufferedPushes.push(ev)
+            return
+          }
+          handleDaemonPush(tab, ev)
         })
         lastErr = null
         break
@@ -2026,12 +2036,18 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     tab.conn = conn
     if (conn.initialSync.event === 'ui_state_sync') {
       applyUiStateSync(tab, conn.initialSync)
-      if (tab === tabs.active) {
-        syncModalsToActiveTab()
-        if (tab.busy) startLoader()
-      } else {
-        refreshChrome()
-      }
+    }
+    initialSyncApplied = true
+    for (const ev of bufferedPushes) {
+      if (!tabs.has(tab) || tab.epoch !== epoch || shuttingDown) break
+      handleDaemonPush(tab, ev)
+    }
+    bufferedPushes.length = 0
+    if (tab === tabs.active) {
+      syncModalsToActiveTab()
+      if (tab.busy) startLoader()
+    } else {
+      refreshChrome()
     }
   }
 

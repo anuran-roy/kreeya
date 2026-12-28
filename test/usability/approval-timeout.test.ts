@@ -21,6 +21,46 @@ async function initTempGitRepo(): Promise<string> {
   return dir
 }
 
+function createPushCollector() {
+  const events: DaemonPushEvent[] = []
+  const waiters: Array<{
+    predicate: (ev: DaemonPushEvent) => boolean
+    resolve: (ev: DaemonPushEvent) => void
+  }> = []
+
+  const onPush = (ev: DaemonPushEvent) => {
+    events.push(ev)
+    for (let i = waiters.length - 1; i >= 0; i--) {
+      if (waiters[i].predicate(ev)) {
+        const [waiter] = waiters.splice(i, 1)
+        waiter.resolve(ev)
+      }
+    }
+  }
+
+  const waitFor = (
+    predicate: (ev: DaemonPushEvent) => boolean,
+    timeoutMs = 2_000,
+  ): Promise<DaemonPushEvent> => {
+    const existing = events.find(predicate)
+    if (existing) return Promise.resolve(existing)
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = waiters.findIndex((w) => w.resolve === onMatch)
+        if (idx !== -1) waiters.splice(idx, 1)
+        reject(new Error(`Timed out after ${timeoutMs}ms waiting for expected push event`))
+      }, timeoutMs)
+      const onMatch = (ev: DaemonPushEvent) => {
+        clearTimeout(timer)
+        resolve(ev)
+      }
+      waiters.push({ predicate, resolve: onMatch })
+    })
+  }
+
+  return { events, onPush, waitFor }
+}
+
 describe('Approval & question timeout resolution pushes', () => {
   const cleanups: Array<() => Promise<void>> = []
 
@@ -48,10 +88,8 @@ describe('Approval & question timeout resolution pushes', () => {
     const client = new KreeyaIpcClient(daemon.socketPath)
     const session = await client.createSession(repo, 'sess-timeout')
 
-    const pushed: DaemonPushEvent[] = []
-    const conn = await client.attach(session.sessionId, (ev) => {
-      pushed.push(ev)
-    })
+    const pushes = createPushCollector()
+    const conn = await client.attach(session.sessionId, pushes.onPush)
     cleanups.push(async () => {
       conn.detach()
     })
@@ -68,13 +106,10 @@ describe('Approval & question timeout resolution pushes', () => {
     expect(outcome.decision).toBe('deny-once')
     expect(outcome.denialReason).toBe('timeout')
 
-    // Wait briefly for the push line to arrive over the socket
-    await new Promise((r) => setTimeout(r, 40))
-
-    const reqEvent = pushed.find(
+    const reqEvent = await pushes.waitFor(
       (ev) => ev.event === 'approval_request' && ev.approvalId === outcome.approvalId,
     )
-    const resEvent = pushed.find(
+    const resEvent = await pushes.waitFor(
       (ev) => ev.event === 'approval_resolved' && ev.approvalId === outcome.approvalId,
     )
     expect(reqEvent).toBeDefined()
@@ -107,18 +142,18 @@ describe('Approval & question timeout resolution pushes', () => {
       signal: ac.signal,
       timeoutMs: 10_000,
     })
-    await new Promise((r) => setTimeout(r, 20))
+    await pushes.waitFor(
+      (ev) => ev.event === 'approval_request' && ev.command === 'git push --force',
+    )
     ac.abort()
     const abortOutcome = await abortPromise
     expect(abortOutcome.decision).toBe('deny-once')
     expect(abortOutcome.denialReason).toBe('aborted')
 
-    await new Promise((r) => setTimeout(r, 40))
-    expect(
-      pushed.find(
-        (ev) => ev.event === 'approval_resolved' && ev.approvalId === abortOutcome.approvalId,
-      ),
-    ).toEqual({
+    const abortResEvent = await pushes.waitFor(
+      (ev) => ev.event === 'approval_resolved' && ev.approvalId === abortOutcome.approvalId,
+    )
+    expect(abortResEvent).toEqual({
       event: 'approval_resolved',
       approvalId: abortOutcome.approvalId,
       sessionId: session.sessionId,
@@ -145,10 +180,8 @@ describe('Approval & question timeout resolution pushes', () => {
     const client = new KreeyaIpcClient(daemon.socketPath)
     const session = await client.createSession(repo, 'sess-q-timeout')
 
-    const pushed: DaemonPushEvent[] = []
-    const conn = await client.attach(session.sessionId, (ev) => {
-      pushed.push(ev)
-    })
+    const pushes = createPushCollector()
+    const conn = await client.attach(session.sessionId, pushes.onPush)
     cleanups.push(async () => {
       conn.detach()
     })
@@ -163,11 +196,10 @@ describe('Approval & question timeout resolution pushes', () => {
     expect(answer.cancelled).toBe(true)
     expect(answer.cancelReason).toBe('timeout')
 
-    await new Promise((r) => setTimeout(r, 40))
-
-    expect(
-      pushed.find((ev) => ev.event === 'question_resolved' && ev.questionId === answer.questionId),
-    ).toEqual({
+    const resEvent = await pushes.waitFor(
+      (ev) => ev.event === 'question_resolved' && ev.questionId === answer.questionId,
+    )
+    expect(resEvent).toEqual({
       event: 'question_resolved',
       questionId: answer.questionId,
       sessionId: session.sessionId,
