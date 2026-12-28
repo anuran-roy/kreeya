@@ -866,6 +866,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let apiKeyCtrl: ApiKeyModalController | null = null
   let questionCtrl: QuestionModalController | null = null
   let modalStatusMsg = ''
+  const skillApprovalsInFlight = new Set<string>()
 
   const getModalViewData = (): SettingsModalViewData => ({
     session: appState.session,
@@ -2923,13 +2924,19 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
             modalStatusMsg = `Classifier mode set to "${next}"`
           } else if (selectedRow.id.startsWith('approve:')) {
             const skillId = selectedRow.id.slice('approve:'.length)
+            // Ignore repeat Enter presses while this skill's approval round-trip is in flight.
+            if (skillApprovalsInFlight.has(skillId)) return
             // Bind to the tab the approval was made in. `appState` follows whichever tab is on
             // screen, so reading it after the awaits below could target a different session.
             const tab = tabs.active
             const sessionId = tab.session.sessionId
             const epoch = tab.epoch
             const stillOwned = () => tabs.has(tab) && tab.epoch === epoch
-            await closeSettingsModal(true)
+            // Keep the Settings dialog open: the approval dialog (higher zIndex) stacks on top of
+            // it, and once answered the user lands back on the Skills tab to approve the next one.
+            skillApprovalsInFlight.add(skillId)
+            modalStatusMsg = `Requesting approval for "${skillId}"…`
+            refreshChrome()
             void opts.client
               .slash(sessionId, `/approve ${skillId}`)
               .then(async (res) => {
@@ -2943,7 +2950,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
                 tab.session = nextState
                 tab.activeSkills = nextState.approvedSkills
                 tab.pendingSkills = nextSkills.pending
-                refreshChrome()
+                if (settingsCtrl && settingsModalBox.visible) {
+                  const approved = nextState.approvedSkills.some((s) => s.id === skillId)
+                  modalStatusMsg = approved
+                    ? `Approved skill "${skillId}"`
+                    : `Skill "${skillId}" was not approved`
+                }
               })
               .catch((err) => {
                 if (!stillOwned()) return
@@ -2951,6 +2963,14 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
                   role: 'error',
                   text: `Approve error: ${(err as Error).message}`,
                 })
+                if (settingsCtrl && settingsModalBox.visible) {
+                  modalStatusMsg = `Approve error: ${(err as Error).message}`
+                }
+              })
+              .finally(() => {
+                skillApprovalsInFlight.delete(skillId)
+                refreshChrome()
+                renderer.requestRender()
               })
             return
           }
