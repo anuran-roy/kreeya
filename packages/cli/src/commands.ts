@@ -18,8 +18,8 @@ export const HELP_TEXT = [
   '  !<command>                   Run a shell command through ExecPolicy + nono sandbox',
   '  /trust                       Trust the current repo (enables edits, commits, shell, repo config)',
   '  /classifier [off|shadow|enforce] View or switch shell classifier mode',
-  '  /login <provider> <api-key>  Store an API key in the encrypted vault',
-  '  /logout <provider>           Remove a stored API key from the vault',
+  '  /login <provider> <api-key>  Store an API key in ~/.kreeya/auth.json (mode 0600)',
+  '  /logout <provider>           Remove a stored API key from ~/.kreeya/auth.json',
   '  /settings                    Open interactive settings dialog (Ctrl+,)',
   '  /models                      Open interactive model picker dialog (Ctrl+M)',
   '  /model [provider/id]         View or switch active model',
@@ -46,6 +46,12 @@ export const HELP_TEXT = [
   '  /redraw                      Clear and redraw the entire terminal window (Ctrl+L)',
   '  /help                        Show this help message',
   '  /quit                        Exit kreeya TUI',
+  '',
+  'session tabs:',
+  '  Ctrl+T                       Open a new tab with a fresh session',
+  '  Alt+N / Alt+P                Next / previous tab (Ctrl+Tab where the terminal supports it)',
+  '  Alt+1..9                     Jump to tab N',
+  '  Alt+W                        Close the current tab (interrupts its running turn)',
 ].join('\n')
 
 export async function dispatchCliInput(

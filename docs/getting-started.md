@@ -52,15 +52,39 @@ Inside any git repository, start the interactive OpenTUI client:
 kreeya
 ```
 
-`kreeya` creates a root session under `~/.kreeya/sessions/<session-id>/` and provisions a linked git worktree under `~/.kreeya/scratch/<session-id>/worktree/`. The OpenTUI layout stacks five regions vertically:
+`kreeya` creates a root session under `~/.kreeya/sessions/<session-id>/` and provisions a linked git worktree under `~/.kreeya/scratch/<session-id>/worktree/`. The OpenTUI layout stacks these regions vertically:
 
 - **Top status strip:** Displays the session ID, network boundary (`nono:block-net`), active classifier mode, skill counts, and live busy state.
+- **Tab bar:** A one-line strip of open session tabs with shortcut hints. Only shown when more than one tab is open (see [Working with multiple sessions (tabs)](#working-with-multiple-sessions-tabs)).
 - **Transcript pane:** Streams interleaved thinking blocks (toggleable with `Ctrl+O`), markdown responses, and colored unified diffs from `edit_file` and `write_file`.
 - **Inline loader and auto-suggest popup:** Shows turn progress and completes slash commands, `@file` paths, and prompt history.
 - **Prompt box:** Accepts prompts, `@file` mentions, `!cmd` shell requests, and host slash commands (`/settings`, `/models`, `/sessions`, `/agents`, `/apply`, `/undo`, `/compact`).
 - **Footer bar:** Shows the active model, toggleable token/USD counter, and keybinding hints.
 
-Selecting text in the terminal copies it automatically to the system clipboard via OSC 52 and native OS clipboard tools.
+Selecting text in the terminal copies it automatically to the system clipboard via OSC 52 and native OS clipboard tools. While `kreeya` is running, the terminal title is set to `kreeya`. Your previous title is restored on exit in terminals that support a title stack.
+
+Other useful launch flags: `--theme <name>` overrides the TUI theme for that window, `--no-color` forces a monochrome fallback, `-v`/`--version` prints the version, and `-h`/`--help` lists all options. Run `/help` inside the TUI for the full slash-command list.
+
+### Working with multiple sessions (tabs)
+
+One `kreeya` window can hold several sessions side by side as tabs:
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+T` | Open a new tab with a fresh session |
+| `Alt+N` / `Alt+P` (or `Alt+]` / `Alt+[`) | Next / previous tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab, in terminals that report it (e.g. the kitty keyboard protocol) |
+| `Alt+1` … `Alt+9` | Jump to tab N |
+| `Alt+W` | Close the current tab |
+
+Closing uses `Alt+W`, not `Ctrl+W`, because the prompt box uses `Ctrl+W` to delete the previous word.
+
+- **Each tab is its own root session.** It has its own `kreeya/<session-id>` branch, worktree, and scratch directory. At most **9** tabs can be open at once, which limits disk usage and matches the `Alt+1..9` keys.
+- **New tabs start from the window's launch branch.** Tabs opened with `Ctrl+T`, and sessions started with `/new`, are based on the branch the window was launched with (`--branch`, which is kept across `--resume`). They are not based on whichever session happens to be on screen.
+- **State is per tab.** Each tab keeps its own transcript, unsent prompt draft, queued prompts, pending approvals and questions, and token usage. A turn keeps running in a background tab while you work in another. In the tab bar, `⋯` marks a busy tab and `!` marks a tab waiting on you (an approval or question).
+- **Closing a tab is fail-closed.** It interrupts the tab's running turn, denies its pending approvals, and cancels its pending questions. The session is saved and can be reopened with `/sessions`. The last tab cannot be closed; use `/quit` to exit.
+- `/new` and `/resume` replace the session in the current tab. Both refuse while that tab is running a turn: interrupt it with `Esc` or open a new tab instead.
+- When an approval dialog appears, for its first 400 ms it ignores the `y`/`s`/`n` keys. That way, keystrokes meant for the prompt can't approve something by accident. `Esc` (deny) always works immediately.
 
 For one-shot scripting or CI verification, pass `--prompt` (optionally with `--trust`, `--yes-in-sandbox`, and `--apply`):
 
@@ -84,7 +108,9 @@ New repositories start untrusted. Until you trust the repository, `kreeya` restr
    !git status --short
    ```
 
-Because `bootstrap.sh` defaults `rootServices.classifierMode` to `"shadow"`, `ExecPolicyService` queries `kreeya-classifier`, writes the verdict and latency to `~/.kreeya/sessions/<session-id>/events.jsonl`, and returns `ask`. `ApprovalBrokerService` opens an interactive approval modal in the TUI (`y` allow once, `s` allow session, `n`/`Esc` deny).
+Because `bootstrap.sh` writes `rootServices.classifierMode: "shadow"` into the default config, `ExecPolicyService` queries `kreeya-classifier`, writes the verdict and latency to `~/.kreeya/sessions/<session-id>/events.jsonl`, and returns `ask`. `ApprovalBrokerService` opens an interactive approval modal in the TUI (`y` allow once, `s` allow session, `n`/`Esc` deny).
+
+> **Note:** `shadow` is only the bootstrap default. If `~/.kreeya/config.json` is missing or does not set `classifierMode`, the schema default applies, which is `"enforce"`. Use `/classifier [off|shadow|enforce]` to view or switch the mode.
 
 When `classifierMode` is `"enforce"` and the classifier returns `low` risk, `NonoCliSandbox` runs `nono run --profile <profile> --workdir <worktreeDir> --allow <scratchRoot>` with selective read-only git mounts (`~/.kreeya/git-views/<session-id>`, `objects`, `refs`, `packed-refs`, `HEAD`, and `worktrees/<name>` — hiding `<repo>/.git/config`), `/tmp` and skill directories (`.kreeya/skills`, `.agents/skills`) denied via the profile, package-registry `allowDomains` (or `--block-net` when `allowDomains: []`), and `pipefail` enabled inside the sandboxed shell.
 
@@ -100,6 +126,7 @@ When `classifierMode` is `"enforce"` and the classifier returns `low` risk, `Non
 All edits stay isolated inside the session worktree until you apply them back to your main repository:
 
 - Run `/diff` to inspect worktree changes, `/undo [n]` to restore a previous turn checkpoint (removing untracked files created after it), or `/apply` to merge tracked diffs (`git apply --3way`) and new untracked files into the main repository without reverting mid-session commits or overwriting conflicting files.
+- Empty sessions (zero turns and zero recorded events) are pruned automatically when their last client detaches and when the daemon stops. To clean up saved empty sessions and their worktrees by hand, run `kreeya prune` from your shell or `/sessions prune` in the TUI. Add `--dry-run` to either one to list what would be removed without deleting anything.
 - Run `/agents` at any time (including while a turn is busy) to list spawned sub-agents. Selecting a sub-agent opens a read-only live progress view with typing disabled; press `Esc` to interrupt a running sub-agent or return to the main session, or press `d` in the `/agents` list to clean up a finished sub-agent's worktree.
 
 ## Approving a repository skill
