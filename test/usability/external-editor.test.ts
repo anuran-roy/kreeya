@@ -1,9 +1,12 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   AutoSuggestEngine,
+  detachStdin,
+  discardBufferedStdin,
   dispatchCliInput,
   editInExternalEditor,
   HELP_TEXT,
@@ -68,5 +71,40 @@ describe.skipIf(process.platform === 'win32')('/edit external editor', () => {
     const client = {} as KreeyaIpcClient // must not be touched
     const res = await dispatchCliInput(client, 's1', '/edit')
     expect(res.output).toMatch(/only available in the interactive TUI/)
+  })
+
+  it('detaches stdin listeners, preserves repeated handler multiplicity, and skips re-attached duplicates', () => {
+    const fakeStdin = new PassThrough() as unknown as NodeJS.ReadStream
+    const rendererListener = () => {}
+    const repeatedListener = () => {}
+
+    fakeStdin.on('data', rendererListener)
+    fakeStdin.on('data', repeatedListener)
+    fakeStdin.on('data', repeatedListener)
+
+    const reattach = detachStdin(fakeStdin)
+    expect(fakeStdin.listeners('data')).toEqual([])
+
+    // Simulate renderer.resume() re-attaching its own listener and one copy of repeatedListener
+    fakeStdin.on('data', rendererListener)
+    fakeStdin.on('data', repeatedListener)
+
+    reattach()
+    // Calling reattach twice must be a no-op
+    reattach()
+
+    const dataListeners = fakeStdin.listeners('data')
+    expect(dataListeners.filter((fn) => fn === rendererListener)).toHaveLength(1)
+    expect(dataListeners.filter((fn) => fn === repeatedListener)).toHaveLength(2)
+  })
+
+  it('discards buffered bytes on stdin', () => {
+    const fakeStdin = new PassThrough()
+    fakeStdin.pause()
+    fakeStdin.write('stale editor keystrokes\n')
+    expect(fakeStdin.readableLength).toBeGreaterThan(0)
+
+    discardBufferedStdin(fakeStdin as unknown as NodeJS.ReadStream)
+    expect(fakeStdin.readableLength).toBe(0)
   })
 })

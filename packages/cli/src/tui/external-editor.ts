@@ -55,10 +55,24 @@ export function detachStdin(stdin: NodeJS.ReadStream = process.stdin): () => voi
     return { event, listeners }
   })
   stdin.pause()
+  let restored = false
   return () => {
+    if (restored) return
+    restored = true
     for (const { event, listeners } of saved) {
+      // Track how many times each listener was already re-attached (e.g. by renderer.resume())
+      // so we restore the original multiplicity without duplicating re-attached handlers.
+      const currentCounts = new Map<(...args: unknown[]) => void, number>()
+      for (const fn of stdin.listeners(event) as ((...args: unknown[]) => void)[]) {
+        currentCounts.set(fn, (currentCounts.get(fn) ?? 0) + 1)
+      }
       for (const fn of listeners) {
-        if (!stdin.listeners(event).includes(fn)) stdin.on(event, fn)
+        const alreadyPresent = currentCounts.get(fn) ?? 0
+        if (alreadyPresent > 0) {
+          currentCounts.set(fn, alreadyPresent - 1)
+        } else {
+          stdin.on(event, fn)
+        }
       }
     }
   }

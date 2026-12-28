@@ -3352,17 +3352,21 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   // /edit: hand the terminal to $VISUAL/$EDITOR for a long, multi-line prompt, then submit it.
   let externalEditorOpen = false
+  let externalEditorResuming = false
   const openExternalEditor = async (initialText: string) => {
-    if (externalEditorOpen || shuttingDown) return
+    if (externalEditorOpen || externalEditorResuming || shuttingDown) return
+    // Guard before awaiting suspend() so another Enter cannot start a concurrent editor
+    // lifecycle or submit text while the terminal is being released.
+    externalEditorOpen = true
     let result: ExternalEditorResult
     renderer.clearSelection()
     try {
       await renderer.suspend()
     } catch (err) {
+      externalEditorOpen = false
       appendTranscript('error', `Could not release the terminal for the editor: ${(err as Error).message}`)
       return
     }
-    externalEditorOpen = true
     // renderer.suspend() pauses its own reader, but any other stdin listener (or Bun's eager
     // TTY reads) keeps pulling bytes, so the editor and the TUI split the input between them and
     // each stolen newline was submitted as a separate queued prompt. Detach stdin entirely.
@@ -3374,10 +3378,26 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     } finally {
       // Anything buffered while the editor owned the terminal belongs to the editor, not the prompt.
       discardBufferedStdin(process.stdin)
+      // Clear any stale draft and re-enable Enter before resuming input so keystrokes typed
+      // while renderer.resume() is completing are neither erased nor ignored.
+      promptInput.value = ''
+      externalEditorOpen = false
+      externalEditorResuming = true
+      let resumeErr: unknown = null
+      try {
+        if (!shuttingDown) {
+          await renderer.resume()
+        }
+      } catch (err) {
+        resumeErr = err
+      } finally {
+        if (!shuttingDown) reattachStdin()
+        externalEditorResuming = false
+      }
       if (!shuttingDown) {
-        await renderer.resume()
-        reattachStdin()
-        promptInput.value = ''
+        if (resumeErr) {
+          appendTranscript('error', `Could not resume terminal after editor: ${(resumeErr as Error).message}`)
+        }
         applyTerminalTitle()
         termWidth = process.stdout.columns ?? renderer.terminalWidth ?? 100
         termHeight = process.stdout.rows ?? renderer.terminalHeight ?? 30
@@ -3387,7 +3407,6 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         refreshChrome()
         renderer.requestRender()
       }
-      externalEditorOpen = false
     }
     if (shuttingDown) return
     if (result.status === 'failed') {
