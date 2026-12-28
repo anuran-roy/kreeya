@@ -46,7 +46,7 @@ Exports `KreeyaDaemon`, `ManagedSession`, `defaultTurnHandler`, `resolveOrSynthe
 - `new KreeyaDaemon({ kreeyaHome?, socketPath?, repoRoot?, enableReviewWorkflow?, reviewRunners?, turnHandler?, watchConfig?, nonoBin?, autoStartClassifier? })`
 - `start(): Promise<void>` — Loads config, optionally auto-starts the built-in classifier, watches `~/.kreeya/config.json`, rehydrates non-closed root sessions from `session.json`, and binds mode `0600` UDS at `kreeyad.sock`.
 - `reloadConfig(repoRoot?): Promise<ConfigReloadResult>` — Stages config reload and broadcasts `ControlBus` signals.
-- `createSession(repoRoot, sessionId?): Promise<ManagedSession>`
+- `createSession(repoRoot, sessionId?, branch?, opts?): Promise<ManagedSession>` — Provisions a root session on branch `kreeya/<session-id>` (optionally based on `branch`), with optional transient `ephemeralTrust` and `autoApproveInSandbox`.
 - `resumeSession(sessionId, repoRoot?): Promise<{ session, transcript, tamperedSkills }>`
 - `getSession(sessionId): ManagedSession | undefined`
 - `stop(): Promise<void>` — Stops watcher, kills active sandbox PIDs, closes UDS server, and removes `kreeyad.sock`.
@@ -70,13 +70,17 @@ Exports `KreeyaIpcClient`, `dispatchCliInput`, `launchKreeyaTui`, `AgentsModalCo
 ### `KreeyaIpcClient`
 
 - `new KreeyaIpcClient(socketPath?)`
-- Methods: `ping()`, `createSession(repoRoot, sessionId?)`, `listSessions()`, `listSavedSessions(opts?)`, `getSession(sessionId)`, `resumeSession(sessionId, repoRoot?)`, `sendPrompt(sessionId, prompt, timeoutMs?)`, `interruptTurn(sessionId, reason?)`, `listSubagents(sessionId)`, `getSubagent(sessionId, subagentId)`, `interruptSubagent(sessionId, subagentId, reason?)`, `cleanupSubagent(sessionId, subagentId)`, `runShell(...)`, `listSkills(sessionId, refresh?)`, `listFiles(sessionId, pattern?)`, `enableSkill(sessionId, skillId, expectedSha256)`, `runCycle(params)`, `reloadConfig()`, `configPatch(scope, patch, repoRoot?)`, `authStatus()`, `setAuth(provider, token)`, `listModels(provider?, refresh?)`, `slash(sessionId, raw)`, `respondApproval(approvalId, decision)`, `respondQuestion(params)`, `listHistory(opts?)`, `searchHistory(query, limit?)`, `attach(sessionId, onPush)`, `closeSession(sessionId)`, `shutdown()`.
+- Methods: `ping()`, `createSession(repoRoot, sessionId?, branch?, opts?)`, `listSessions()`, `listSavedSessions(opts?)`, `getSession(sessionId)`, `resumeSession(sessionId, repoRoot?)`, `sendPrompt(sessionId, prompt, timeoutMs?)`, `interruptTurn(sessionId, reason?)`, `listSubagents(sessionId)`, `getSubagent(sessionId, subagentId)`, `interruptSubagent(sessionId, subagentId, reason?)`, `cleanupSubagent(sessionId, subagentId)`, `runShell(...)`, `listSkills(sessionId, refresh?)`, `listFiles(sessionId, pattern?)`, `enableSkill(sessionId, skillId, expectedSha256)`, `runCycle(params)`, `reloadConfig()`, `configPatch(scope, patch, repoRoot?)`, `authStatus()`, `setAuth(provider, token)`, `listModels(provider?, refresh?)`, `slash(sessionId, raw)`, `respondApproval(approvalId, decision)`, `respondQuestion(params)`, `listHistory(opts?)`, `searchHistory(query, limit?)`, `attach(sessionId, onPush)`, `closeSession(sessionId)`, `shutdown()`.
 
 ### CLI Flags (`kreeya`)
 
 - `--repo <path>`: Target git repository (default `process.cwd()`).
+- `--branch <name>`: Base the session worktree on `<name>` (starts untrusted if different from the checked-out branch; `/trust` is then session-scoped to that base commit).
 - `--socket <path>`: Override `kreeyad.sock` path.
 - `--session <id>`: Attach to an existing session.
 - `-r, --resume <id>`: Resume a saved session by ID.
-- `-p, --prompt <text>`: Run one prompt or slash command headlessly and exit.
+- `-p, --prompt <text>`: Run one prompt or slash command headlessly and exit (exits non-zero on failure or refusal).
+- `--trust`: (`--prompt` only) Trust this repository for this run only without persisting anything to `~/.kreeya/trusted-repos.json`.
+- `--yes-in-sandbox`: (`--prompt` only) Skip interactive approval prompts while keeping `nono` confinement and `hardDeny` rules enforced (`/push` and `/approve` stay unavailable).
+- `--apply`: (`--prompt` only) Apply worktree changes to the main repository when the turn succeeds (exits non-zero if apply fails).
 - `--embedded`: Force an in-process `KreeyaDaemon` for the invocation.

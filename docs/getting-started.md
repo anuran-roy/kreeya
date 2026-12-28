@@ -62,11 +62,14 @@ kreeya
 
 Selecting text in the terminal copies it automatically to the system clipboard via OSC 52 and native OS clipboard tools.
 
-For one-shot scripting or CI verification, pass `--prompt`:
+For one-shot scripting or CI verification, pass `--prompt` (optionally with `--trust`, `--yes-in-sandbox`, and `--apply`):
 
 ```bash
 kreeya --prompt "/status"
+kreeya --prompt "Run tests and fix lint errors" --trust --yes-in-sandbox --apply
 ```
+
+`--trust`, `--yes-in-sandbox`, and `--apply` are only valid with `--prompt`. `--trust` trusts the repo for that run only without writing to `~/.kreeya/trusted-repos.json`; `--yes-in-sandbox` skips interactive approval prompts while keeping `nono` confinement and `hardDeny` rules enforced; `/push` and `/approve` stay unavailable headlessly. Non-zero exit codes are returned on failed turns, refused work, or failed `/apply`.
 
 ## Trusting a repository and running a confined shell command
 
@@ -83,7 +86,14 @@ New repositories start untrusted. Until you trust the repository, `kreeya` restr
 
 Because `bootstrap.sh` defaults `rootServices.classifierMode` to `"shadow"`, `ExecPolicyService` queries `kreeya-classifier`, writes the verdict and latency to `~/.kreeya/sessions/<session-id>/events.jsonl`, and returns `ask`. `ApprovalBrokerService` opens an interactive approval modal in the TUI (`y` allow once, `s` allow session, `n`/`Esc` deny).
 
-When `classifierMode` is `"enforce"` and the classifier returns `low` risk, `NonoCliSandbox` runs `nono run --allow <scratchRoot> --read <parentGitDir> --block-net -- /usr/bin/env HOME=<scratchRoot> /bin/sh -c <command>` with `GIT_OPTIONAL_LOCKS=0`.
+When `classifierMode` is `"enforce"` and the classifier returns `low` risk, `NonoCliSandbox` runs `nono run --profile <profile> --workdir <worktreeDir> --allow <scratchRoot>` with selective read-only git mounts (`~/.kreeya/git-views/<session-id>`, `objects`, `refs`, `packed-refs`, `HEAD`, and `worktrees/<name>` — hiding `<repo>/.git/config`), `/tmp` and skill directories (`.kreeya/skills`, `.agents/skills`) denied via the profile, package-registry `allowDomains` (or `--block-net` when `allowDomains: []`), and `pipefail` enabled inside the sandboxed shell.
+
+## Working with branches, commits, and host-owned `/push`
+
+- Every root session gets its own host-created branch `kreeya/<session-id>` (empty branches with zero commits are deleted on cleanup/prune).
+- Pass `--branch <name>` to base a session on another branch. If `<name>` is not the branch currently checked out in the main repo, the session starts untrusted even if the repo path is trusted; running `/trust` trusts only that session and its pinned base commit.
+- Both `/commit [message]` and the model's `git_commit` tool share one host-side implementation using your configured git `user.name` and `user.email`, excluding `node_modules` and returning the commit hash and branch.
+- Run `/push [--to <branch>]` to publish commits from the host. Kreeya previews the sanitized remote URL (credentials stripped), target branch, commits, changed files, and warnings for `.env`/key/credential or `.worktreeinclude` files, and requires interactive confirmation every time (never forced, refuses diverged remotes, never exposed as a model tool).
 
 ## Applying worktree changes and inspecting sub-agents
 
@@ -101,12 +111,12 @@ Skills discovered inside `.agents/skills/` or `.kreeya/skills/` never enter the 
    /skills refresh
    ```
 2. Inspect the listed `sha256` prefix and provenance source (`host-global`, `repo-locked`, `repo-committed`).
-3. Approve the skill by ID:
+3. Approve the skill by ID (which previews the full `SKILL.md` and lists all other files in the skill folder before prompting you to confirm):
    ```text
    /approve <skill-id>
    ```
 
-`kreeyad` re-hashes the entire canonical skill directory before storing the pin in `session.json` and appending a `skill_enabled` event to `events.jsonl`. If any file inside the skill directory changes later, `SessionSkillsService` revokes the skill on the next read.
+`kreeyad` re-hashes the entire canonical skill directory before storing the pin in `session.json` and appending a `skill_enabled` event to `events.jsonl`. Direct file-tool and shell access to `.kreeya/skills` and `.agents/skills` is blocked so `load_skill` is the only route, and only `SKILL.md` is loaded (both you and the model are told how many extra files are withheld). If any file inside the skill directory changes later, `SessionSkillsService` revokes the skill on the next read.
 
 ## Running the verification suite
 
