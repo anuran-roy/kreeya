@@ -3,7 +3,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { Context, Service } from 'cordis'
-import { runHardenedGit, runHardenedWorktreeGit } from '@kreeya/workspace'
+import { runHardenedGit, runHardenedWorktreeGit, SKILL_EXCLUDE_PATHSPECS } from '@kreeya/workspace'
 
 declare module 'cordis' {
   interface Context {
@@ -112,7 +112,7 @@ export class CheckpointManager {
     const idxEnv = { GIT_INDEX_FILE: tmpIndex }
     try {
       await this.git(['read-tree', 'HEAD'], idxEnv)
-      await this.git(['add', '-A', '--', '.'], idxEnv)
+      await this.git(['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS], idxEnv)
       await this.git(['reset', '-q', '--', 'node_modules'], idxEnv).catch(() => {})
       const { stdout: treeSha } = await this.git(['write-tree'], idxEnv)
       const { stdout: parentSha } = await this.git(['rev-parse', 'HEAD'])
@@ -144,8 +144,8 @@ export class CheckpointManager {
     if (this.refs.length === 0) return null
     const targetIdx = Math.max(0, this.refs.length - turns)
     const target = this.refs[targetIdx]
-    await this.git(['checkout', target.sha, '--', '.'])
-    await this.git(['clean', '-fd'])
+    await this.git(['checkout', target.sha, '--', '.', ...SKILL_EXCLUDE_PATHSPECS])
+    await this.git(['clean', '-fd', '--', '.', ...SKILL_EXCLUDE_PATHSPECS])
     const removed = this.refs.splice(targetIdx)
     for (const item of removed) {
       await this.git(['update-ref', '-d', item.ref]).catch(() => {})

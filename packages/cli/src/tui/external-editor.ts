@@ -89,6 +89,65 @@ export function discardBufferedStdin(stdin: NodeJS.ReadStream = process.stdin): 
   }
 }
 
+/** Signals whose default action does NOT terminate the process (stop/continue/ignore). */
+const NON_TERMINATING_SIGNALS = new Set([
+  'SIGCHLD',
+  'SIGCLD',
+  'SIGCONT',
+  'SIGSTOP',
+  'SIGTSTP',
+  'SIGTTIN',
+  'SIGTTOU',
+  'SIGURG',
+  'SIGWINCH',
+  'SIGINFO',
+])
+
+/**
+ * Maps a shell's conventional `128 + n` exit status back to the terminating signal that killed
+ * the editor (e.g. 129 SIGHUP, 130 SIGINT, 137 SIGKILL, 143 SIGTERM). The editor runs under
+ * `/bin/sh -c`, so a signal death is often reported as an exit code rather than `signal`.
+ * Returns null for ordinary exit codes and for non-terminating signals.
+ */
+export function signalFromExitCode(code: number | null): NodeJS.Signals | null {
+  if (code === null || code <= 128 || code > 128 + 64) return null
+  const num = code - 128
+  for (const [name, value] of Object.entries(os.constants.signals)) {
+    if (value === num && !NON_TERMINATING_SIGNALS.has(name)) return name as NodeJS.Signals
+  }
+  return null
+}
+
+const TERMINAL_SIGNALS = ['SIGINT', 'SIGQUIT'] as const
+type TerminalSignal = (typeof TERMINAL_SIGNALS)[number]
+
+/**
+ * Like git's `sigchain_push_common`, ignore terminal-generated SIGINT/SIGQUIT in Kreeya while a
+ * child editor owns the TTY: Ctrl+C / Ctrl+\ reach the whole foreground process group, and only
+ * the editor should react to them. Existing listeners (e.g. the CLI's "SIGINT => exit" handler)
+ * are detached and a no-op listener is installed so Node does not apply its default
+ * terminate-on-SIGINT behaviour. Returns an idempotent restore function that puts back exactly
+ * the original listeners (raw listeners, so `once` semantics survive).
+ */
+export function ignoreTerminalSignals(proc: NodeJS.Process = process): () => void {
+  const noop = () => {}
+  const saved = TERMINAL_SIGNALS.map((signal) => {
+    const listeners = proc.rawListeners(signal) as ((...args: unknown[]) => void)[]
+    proc.removeAllListeners(signal)
+    proc.on(signal, noop)
+    return { signal, listeners }
+  })
+  let restored = false
+  return () => {
+    if (restored) return
+    restored = true
+    for (const { signal, listeners } of saved) {
+      proc.removeListener(signal as TerminalSignal, noop)
+      for (const fn of listeners) proc.on(signal, fn)
+    }
+  }
+}
+
 function runEditor(editor: string, file: string, platform: NodeJS.Platform, cwd?: string) {
   return new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>((resolve) => {
     // Like git, run the editor through the shell so `$EDITOR` can carry arguments
@@ -105,26 +164,50 @@ function runEditor(editor: string, file: string, platform: NodeJS.Platform, cwd?
 /**
  * Opens a private temp file in the user's editor, waits for it to exit, and returns the
  * contents. The caller is responsible for releasing the terminal beforehand (TUI suspend).
- * A non-zero editor exit (e.g. vim `:cq`) is treated as an abort, matching git.
+ * A non-zero editor exit (e.g. vim `:cq`) is treated as an abort, matching git. SIGINT/SIGQUIT
+ * are ignored by Kreeya while the editor runs, so Ctrl+C only reaches the editor. If the editor
+ * is killed by a signal after content was written, the draft file is kept and its path reported.
  */
 export async function editInExternalEditor(opts: ExternalEditorOptions = {}): Promise<ExternalEditorResult> {
   const platform = opts.platform ?? process.platform
   const editor = resolveEditorCommand(opts.env ?? process.env, platform)
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-edit-'))
   const file = path.join(dir, 'PROMPT.md')
+  let keepDraft = false
   try {
     await fs.writeFile(file, opts.initialText ?? '', { encoding: 'utf8', mode: 0o600 })
-    const res = await runEditor(editor, file, platform, opts.cwd)
+    const restoreSignals = ignoreTerminalSignals()
+    let res: Awaited<ReturnType<typeof runEditor>>
+    try {
+      res = await runEditor(editor, file, platform, opts.cwd)
+    } finally {
+      restoreSignals()
+    }
     if (res.error) {
       return { status: 'failed', editor, message: `Could not start editor "${editor}": ${res.error.message}` }
     }
+    // Killed by a signal — directly, or reported by the wrapping shell as 128 + <signal number>
+    // (SIGHUP when the terminal closes, SIGTERM/SIGKILL from another process, SIGINT, ...).
+    const signal = res.signal ?? signalFromExitCode(res.code)
+    if (signal) {
+      // Not a deliberate `:cq`-style abort: don't throw away a draft that has content.
+      const draft = await fs.readFile(file, 'utf8').catch(() => '')
+      if (normalizeEditedPrompt(draft)) {
+        keepDraft = true
+        return {
+          status: 'failed',
+          editor,
+          message: `Editor "${editor}" was killed by signal ${signal}; draft kept at ${file}`,
+        }
+      }
+      return { status: 'failed', editor, message: `Editor "${editor}" exited with signal ${signal}; prompt discarded.` }
+    }
     if (res.code !== 0) {
-      const why = res.signal ? `signal ${res.signal}` : `exit code ${res.code}`
-      return { status: 'failed', editor, message: `Editor "${editor}" exited with ${why}; prompt discarded.` }
+      return { status: 'failed', editor, message: `Editor "${editor}" exited with exit code ${res.code}; prompt discarded.` }
     }
     const text = normalizeEditedPrompt(await fs.readFile(file, 'utf8'))
     return text ? { status: 'ok', text, editor } : { status: 'empty', editor }
   } finally {
-    await fs.rm(dir, { recursive: true, force: true }).catch(() => {})
+    if (!keepDraft) await fs.rm(dir, { recursive: true, force: true }).catch(() => {})
   }
 }

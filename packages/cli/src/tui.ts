@@ -30,6 +30,7 @@ import {
   ExternalEditorResult,
   resolveEditorCommand,
 } from './tui/external-editor'
+import { formatSkillBackupNotice } from './tui/skill-backups'
 import { HistoryEntry, PromptHistoryNavigator } from './tui/history-navigator'
 import {
   ApprovalModalData,
@@ -1746,6 +1747,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       `Revoked tampered skills on resume: ${opts.tamperedSkills.join(', ')} (re-inspect via /skills).`,
     )
   }
+  const initialSkillBackupNotice = formatSkillBackupNotice(opts.session.skillDirBackups)
+  if (initialSkillBackupNotice) appendTranscript('error', initialSkillBackupNotice)
 
   const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
   const reducedMotion = process.env.REDUCED_MOTION === '1' || process.env.NO_COLOR === '1'
@@ -2167,6 +2170,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         text: `Revoked tampered skills on resume: ${tamperedSkills.join(', ')} (re-inspect via /skills).`,
       })
     }
+    const skillBackupNotice = formatSkillBackupNotice(nextState.skillDirBackups)
+    if (skillBackupNotice) appendToTab(tab, { role: 'error', text: skillBackupNotice })
     if (isOnScreen) {
       syncLoaderToActiveTab()
       syncModalsToActiveTab()
@@ -3247,9 +3252,16 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     preventDefault?: () => void
   }
 
+  // /edit lifecycle flags (declared before the keypress handler, which consults them).
+  let externalEditorOpen = false
+  let externalEditorResuming = false
+
   renderer.keyInput.on('keypress', async (key: TuiKeyPress) => {
     // Ctrl+C copies active text selection if present; otherwise exits cleanly
     if (key.ctrl && key.name === 'c') {
+      // While /edit hands the terminal to $EDITOR, Ctrl+C belongs to the editor; never exit
+      // Kreeya (and lose the draft) because of a stray keypress that slipped through.
+      if (externalEditorOpen || externalEditorResuming) return
       if (renderer.hasSelection) {
         const copied = await copyCurrentSelection(true)
         if (copied) return
@@ -3371,8 +3383,6 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   }
 
   // /edit: hand the terminal to $VISUAL/$EDITOR for a long, multi-line prompt, then submit it.
-  let externalEditorOpen = false
-  let externalEditorResuming = false
   const openExternalEditor = async (initialText: string) => {
     if (externalEditorOpen || externalEditorResuming || shuttingDown) return
     // Guard before awaiting suspend() so another Enter cannot start a concurrent editor

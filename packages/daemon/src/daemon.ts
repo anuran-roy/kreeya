@@ -32,7 +32,7 @@ import {
 import { NonoCliSandbox } from '@kreeya/sandbox-nono'
 import { rehydrateAllSessions } from '@kreeya/session-store'
 import { ReviewCycleRunners, ReviewWorkflowService } from '@kreeya/workflow-review'
-import { applyWorktreeChanges, runHardenedGit } from '@kreeya/workspace'
+import { applyWorktreeChanges, runHardenedGit, runHardenedWorktreeGit } from '@kreeya/workspace'
 import { ManagedSession, resolveOrSynthesizeModelSpec, TurnHandler } from './session'
 import { ApprovalBrokerService } from './usability/approval-broker'
 import { AuthStoreService } from './usability/auth-store'
@@ -56,6 +56,7 @@ import {
   executeHardenedPush,
   formatPushPreview,
   preparePushPreview,
+  shortSha,
   validatePushTargetBranch,
 } from './usability/git-push'
 
@@ -1132,7 +1133,7 @@ export class KreeyaDaemon {
       const approval = await this.approvalBroker.requestApproval({
         sessionId: session.sessionId,
         tool: 'git_push',
-        command: `git push ${preview.remoteName} ${sourceBranch}:${targetBranch}`,
+        command: `git push ${preview.remoteName} ${shortSha(preview.sourceSha)}:refs/heads/${targetBranch} (${sourceBranch} @ ${shortSha(preview.sourceSha)})`,
         reason: summary,
         skipAllowlist: true,
       })
@@ -1154,13 +1155,24 @@ export class KreeyaDaemon {
         await executeHardenedPush({
           worktreePath: session.workspace.paths.worktreePath,
           worktreeGitDir: session.workspace.paths.worktreeGitDir,
-          sourceBranch,
+          sourceSha: preview.sourceSha,
           targetBranch,
           remoteName: preview.remoteName,
         })
+        let advancedNote = ''
+        const currentTip = await runHardenedWorktreeGit(
+          session.workspace.paths.worktreeGitDir,
+          session.workspace.paths.worktreePath,
+          ['rev-parse', '--verify', '--quiet', `refs/heads/${sourceBranch}^{commit}`],
+        )
+          .then((r) => r.stdout.trim())
+          .catch(() => '')
+        if (currentTip !== preview.sourceSha) {
+          advancedNote = `\nNote: ${sourceBranch} advanced after the preview; only the reviewed commit ${shortSha(preview.sourceSha)} was pushed.`
+        }
         return {
           kind: 'control',
-          output: `Pushed ${sourceBranch} -> ${preview.remoteName}/${targetBranch} (${preview.sanitizedRemoteUrl})\n${summary}`,
+          output: `Pushed ${sourceBranch} -> ${preview.remoteName}/${targetBranch} (${preview.sanitizedRemoteUrl})${advancedNote}\n${summary}`,
         }
       } catch (err) {
         return {
