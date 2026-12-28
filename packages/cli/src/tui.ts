@@ -99,11 +99,15 @@ interface TuiTabRuntime extends TuiTabData {
   activeSkills: ApprovedSkillPin[]
   pendingSkills: PendingSkillSummary[]
   workspaceFiles: string[]
+  history: HistoryEntry[]
+  historyNav: PromptHistoryNavigator
   usage: TokenUsageSummary
   busy: boolean
   queue: string[]
   approvals: ApprovalModalData[]
   questions: QuestionSpec[]
+  questionControllers: Map<string, QuestionModalController>
+  metadataReady: Promise<void> | null
   conn: { detach: () => void } | null
   /** Bumped whenever the tab's session is replaced (/new, /resume) or the tab is closed. */
   epoch: number
@@ -218,7 +222,6 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   const initialWorkspaceFiles: string[] = (
     await opts.client.listFiles(opts.session.sessionId).catch(() => ({ files: [] }))
   ).files
-  const historyNav = new PromptHistoryNavigator(initialHistory)
   const autoSuggest = new AutoSuggestEngine()
 
   let activeUiPrefs = UiPreferencesSchema.parse({})
@@ -237,25 +240,35 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   const createTabRuntime = (
     session: SessionState,
-    init?: Partial<Pick<TuiTabRuntime, 'activeSkills' | 'pendingSkills' | 'workspaceFiles'>>,
-  ): Omit<TuiTabRuntime, 'id'> => ({
-    session,
-    transcript: [],
-    draft: '',
-    activeSkills: init?.activeSkills ?? session.approvedSkills,
-    pendingSkills: init?.pendingSkills ?? [],
-    workspaceFiles: init?.workspaceFiles ?? [],
-    usage: zeroUsage(),
-    busy: false,
-    queue: [],
-    approvals: [],
-    questions: [],
-    conn: null,
-    epoch: 0,
-    turnStartedAt: 0,
-    loaderPhase: 'thinking',
-    stream: { kind: null, turn: null, entry: null, textStreamed: false },
-  })
+    init?: Partial<
+      Pick<TuiTabRuntime, 'activeSkills' | 'pendingSkills' | 'workspaceFiles' | 'history'>
+    >,
+  ): Omit<TuiTabRuntime, 'id'> => {
+    const history = [...(init?.history ?? [])]
+    const initiallyBusy = session.status === 'running'
+    return {
+      session,
+      transcript: [],
+      draft: '',
+      activeSkills: init?.activeSkills ?? session.approvedSkills,
+      pendingSkills: init?.pendingSkills ?? [],
+      workspaceFiles: init?.workspaceFiles ?? [],
+      history,
+      historyNav: new PromptHistoryNavigator(history),
+      usage: zeroUsage(),
+      busy: initiallyBusy,
+      queue: [],
+      approvals: [],
+      questions: [],
+      questionControllers: new Map(),
+      metadataReady: null,
+      conn: null,
+      epoch: 0,
+      turnStartedAt: initiallyBusy ? Date.now() : 0,
+      loaderPhase: 'thinking',
+      stream: { kind: null, turn: null, entry: null, textStreamed: false },
+    }
+  }
 
   const tabs = new TuiTabsController<TuiTabRuntime>({
     id: 'tab-1',
@@ -263,6 +276,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       activeSkills: initialSkills.active,
       pendingSkills: initialSkills.pending,
       workspaceFiles: initialWorkspaceFiles,
+      history: initialHistory,
     }),
   })
 
@@ -979,7 +993,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     autoSuggest.update(promptInput.value, {
       pendingSkills: appState.pendingSkills,
       workspaceFiles: tabs.active.workspaceFiles,
-      history: initialHistory,
+      history: tabs.active.history,
     })
     renderSuggestPopup()
   }
@@ -1115,6 +1129,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   }
 
   const hideQuestionModal = () => {
+    if (questionCtrl && questionCtrl.otherInputActive) {
+      questionCtrl.otherText = questionOtherInput.value
+    }
     questionCtrl = null
     questionOtherInput.value = ''
     questionOtherInput.blur()
@@ -1122,22 +1139,36 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     questionModalBox.visible = false
   }
 
-  const openQuestionModal = (spec: QuestionSpec) => {
-    questionCtrl = new QuestionModalController(spec)
-    questionOtherInput.value = ''
-    questionOtherBox.visible = false
+  const openQuestionModal = (tab: TuiTabRuntime, spec: QuestionSpec) => {
+    let ctrl = tab.questionControllers.get(spec.questionId)
+    if (!ctrl) {
+      ctrl = new QuestionModalController(spec)
+      tab.questionControllers.set(spec.questionId, ctrl)
+    }
+    questionCtrl = ctrl
+    questionOtherInput.value = ctrl.otherText
+    questionOtherBox.visible = ctrl.otherInputActive
     questionModalBox.visible = true
     suggestBox.visible = false
     promptInput.blur()
+    if (ctrl.otherInputActive) {
+      setImmediate(() => {
+        if (questionModalBox.visible && questionCtrl?.otherInputActive) {
+          questionOtherInput.focus()
+          renderer.requestRender()
+        }
+      })
+    }
     refreshChrome()
     renderer.requestRender()
   }
 
   /** Shows the active tab's oldest unanswered question, if any (approvals take priority). */
   const showNextQuestionForActiveTab = () => {
-    const next = tabs.active.questions[0]
+    const tab = tabs.active
+    const next = tab.questions[0]
     if (next && !currentApproval()) {
-      if (questionCtrl?.questionId !== next.questionId) openQuestionModal(next)
+      if (questionCtrl?.questionId !== next.questionId) openQuestionModal(tab, next)
     } else if (questionModalBox.visible) {
       hideQuestionModal()
       focusPromptDeferred()
@@ -1146,10 +1177,29 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   const finishQuestionModal = async (submission: QuestionSubmission) => {
     const tab = tabs.active
+    const epoch = tab.epoch
+    const removed = tab.questions.find((q) => q.questionId === submission.questionId)
     tab.questions = tab.questions.filter((q) => q.questionId !== submission.questionId)
     hideQuestionModal()
     focusPromptDeferred()
-    await opts.client.respondQuestion(submission).catch(() => {})
+    try {
+      await opts.client.respondQuestion(submission)
+    } catch (err) {
+      if (tabs.has(tab) && tab.epoch === epoch && removed) {
+        if (!tab.questions.some((q) => q.questionId === removed.questionId)) {
+          tab.questions.unshift(removed)
+        }
+        appendToTab(tab, {
+          role: 'error',
+          text: `Failed to send question reply (retry in dialog): ${(err as Error).message}`,
+        })
+        if (tab === tabs.active) syncModalsToActiveTab()
+        refreshChrome()
+        renderer.requestRender()
+      }
+      return
+    }
+    tab.questionControllers.delete(submission.questionId)
     const summary = submission.cancelled
       ? 'Question cancelled.'
       : submission.customText
@@ -1859,12 +1909,34 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     tab.conn = null
     const epoch = tab.epoch
     const sessionId = tab.session.sessionId
-    const conn = await opts.client
-      .attach(sessionId, (ev) => {
-        if (tab.epoch === epoch) handleDaemonPush(tab, ev)
-      })
-      .catch(() => null)
-    if (!conn) return
+    let conn: Awaited<ReturnType<typeof opts.client.attach>> | null = null
+    let lastErr: unknown = null
+    const backoffMs = [0, 250, 600]
+    for (let attempt = 0; attempt < backoffMs.length; attempt++) {
+      if (backoffMs[attempt] > 0) {
+        await new Promise((r) => setTimeout(r, backoffMs[attempt]))
+      }
+      if (!tabs.has(tab) || tab.epoch !== epoch || shuttingDown) return
+      try {
+        conn = await opts.client.attach(sessionId, (ev) => {
+          if (tab.epoch === epoch) handleDaemonPush(tab, ev)
+        })
+        lastErr = null
+        break
+      } catch (err) {
+        lastErr = err
+      }
+    }
+    if (!conn) {
+      if (tabs.has(tab) && tab.epoch === epoch && !shuttingDown) {
+        const msg = lastErr instanceof Error ? lastErr.message : String(lastErr ?? 'unknown error')
+        appendToTab(tab, {
+          role: 'error',
+          text: `Failed to attach to session ${sessionId}: ${msg}. Live stream, approval, and question pushes are unavailable until reconnected.`,
+        })
+      }
+      return
+    }
     if (!tabs.has(tab) || tab.epoch !== epoch || shuttingDown) {
       conn.detach()
       return
@@ -1885,47 +1957,87 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       for (const q of conn.initialSync.pendingQuestions) {
         if (!tab.questions.some((p) => p.questionId === q.questionId)) tab.questions.push(q)
       }
-      if (tab === tabs.active) syncModalsToActiveTab()
-      else refreshChrome()
+      if (tab === tabs.active) {
+        syncModalsToActiveTab()
+        if (tab.busy) startLoader()
+      } else {
+        refreshChrome()
+      }
     }
   }
 
   /**
-   * Loads skills and workspace files for `tab`'s session (results land on that tab only).
+   * Loads skills, workspace files, and per-session history for `tab`'s session
+   * (results land on that tab only).
    *
    * `scanSkills` must only be true at a human turn boundary (a session the user just opened
-   * or resumed). Skill discovery is never run on tab switches: a background tab may be
-   * mid-turn, and scanning then would surface a SKILL.md written by the agent during that
-   * turn (ARCHITECTURE.md §9 rule 1). Switching only reads the daemon's cached lists.
+   * or resumed). Skill discovery is never run on tab switches or once a turn is in progress.
    */
   const loadTabMetadata = async (tab: TuiTabRuntime, scanSkills: boolean) => {
     const session = tab.session
     const epoch = tab.epoch
-    const [skills, files] = await Promise.all([
-      opts.client.listSkills(session.sessionId, scanSkills && !tab.busy).catch(() => ({
-        active: session.approvedSkills,
-        pending: [] as PendingSkillSummary[],
-      })),
-      opts.client.listFiles(session.sessionId).catch(() => ({ files: [] as string[] })),
-    ])
-    if (!tabs.has(tab) || tab.epoch !== epoch) return
-    tab.activeSkills = skills.active
-    tab.pendingSkills = skills.pending
-    tab.workspaceFiles = files.files
-    if (tab === tabs.active) {
-      if (welcomeEntry.visible) renderWelcome()
-      refreshChrome()
+    const run = async () => {
+      const [skills, files, hist] = await Promise.all([
+        opts.client.listSkills(session.sessionId, scanSkills && !tab.busy).catch(() => null),
+        opts.client.listFiles(session.sessionId).catch(() => null),
+        opts.client
+          .listHistory({ sessionId: session.sessionId, repoRoot: session.repoRoot })
+          .catch(() => null),
+      ])
+      if (!tabs.has(tab) || tab.epoch !== epoch) return
+      // Never update skill state mid-turn if a prompt started while the scan was in flight.
+      if (skills && !(scanSkills && tab.busy)) {
+        tab.activeSkills = skills.active
+        tab.pendingSkills = skills.pending
+      }
+      if (files) {
+        tab.workspaceFiles = files.files
+      }
+      if (hist) {
+        const seen = new Set(hist.map((e) => e.id))
+        const localOnly = tab.history.filter((e) => !seen.has(e.id))
+        tab.history = [...hist, ...localOnly]
+        tab.historyNav = new PromptHistoryNavigator(tab.history)
+      }
+      if (tab === tabs.active) {
+        if (welcomeEntry.visible) renderWelcome()
+        refreshChrome()
+      }
     }
+    const promise = run()
+    if (scanSkills) {
+      tab.metadataReady = promise
+      promise.finally(() => {
+        if (tab.metadataReady === promise) tab.metadataReady = null
+      })
+    }
+    await promise
   }
 
-  /** Replaces the active tab's session (used by /new and /resume within a tab). */
+  /** Replaces `targetTab`'s session (used by /new and /resume within a tab). */
   const switchToSession = async (
     nextState: SessionState,
     transcript?: Array<{ role: 'user' | 'assistant'; text: string }>,
     tamperedSkills?: string[],
     bannerText?: string,
+    targetTab: TuiTabRuntime = tabs.active,
   ) => {
-    const tab = tabs.active
+    const tab = targetTab
+    if (!tabs.has(tab)) return
+    // If another open tab already owns this session, switch to it instead of attaching twice.
+    const existingIdx = tabs
+      .list()
+      .findIndex((t) => t !== tab && t.session.sessionId === nextState.sessionId)
+    if (existingIdx !== -1) {
+      saveActiveDraft()
+      tabs.setActiveIndex(existingIdx)
+      showActiveTab()
+      appendToTab(tabs.active, {
+        role: 'system',
+        text: `Switched to existing tab ${existingIdx + 1} · ${nextState.sessionId}.`,
+      })
+      return
+    }
     if (tab.busy) {
       throw new Error(
         'This tab is still running a turn. Interrupt it (Esc) or open a new tab (Ctrl+T).',
@@ -1935,13 +2047,21 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     tab.conn = null
     tab.epoch += 1
     tab.session = nextState
+    tab.busy = nextState.status === 'running'
+    tab.turnStartedAt = tab.busy ? Date.now() : 0
     tab.queue = []
     tab.approvals = []
     tab.questions = []
+    tab.questionControllers.clear()
+    tab.history = []
+    tab.historyNav = new PromptHistoryNavigator([])
     tab.usage = zeroUsage()
     tab.stream = { kind: null, turn: null, entry: null, textStreamed: false }
-    opts.onSessionChange?.(nextState.sessionId)
-    clearRenderedTranscript()
+    const isOnScreen = tab === tabs.active
+    if (isOnScreen) {
+      opts.onSessionChange?.(nextState.sessionId)
+      clearRenderedTranscript()
+    }
     tab.transcript = []
     if (bannerText) {
       appendToTab(tab, { role: 'system', text: bannerText })
@@ -1955,20 +2075,28 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         text: `Revoked tampered skills on resume: ${tamperedSkills.join(', ')} (re-inspect via /skills).`,
       })
     }
-    syncModalsToActiveTab()
+    if (isOnScreen) {
+      syncLoaderToActiveTab()
+      syncModalsToActiveTab()
+    }
     refreshChrome()
     // /new or /resume is a human turn boundary for the new session: scanning is allowed.
     await Promise.all([loadTabMetadata(tab, true), attachTab(tab)])
     renderer.requestRender()
   }
 
-  const startNewSession = async () => {
-    const created = await createSiblingSession(appState.session.repoRoot)
+  const startNewSession = async (targetTab: TuiTabRuntime = tabs.active) => {
+    const tab = targetTab
+    const epoch = tab.epoch
+    const repoRoot = tab.session.repoRoot
+    const created = await createSiblingSession(repoRoot)
+    if (!tabs.has(tab) || tab.epoch !== epoch || shuttingDown) return
     await switchToSession(
       created,
       undefined,
       undefined,
       `Started new session ${created.sessionId}${onBranchNote}.`,
+      tab,
     )
   }
 
@@ -2064,28 +2192,61 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     closing.conn?.detach()
     closing.conn = null
     closing.queue = []
-    if (closing.busy) {
-      // Don't leave an orphaned turn running (and spending tokens) with no visible tab.
-      void opts.client
-        .interruptTurn(closing.session.sessionId, 'tab closed')
-        .catch(() => {})
-    }
-    // Fail closed: nothing that was waiting on this tab may proceed without the user.
-    for (const approval of closing.approvals) {
-      void opts.client.respondApproval(approval.approvalId, 'deny-once').catch(() => {})
-    }
-    for (const question of closing.questions) {
-      void opts.client
-        .respondQuestion({ questionId: question.questionId, selectedOptions: [], cancelled: true })
-        .catch(() => {})
-    }
+    const wasBusy = closing.busy
+    const pendingApprovals = [...closing.approvals]
+    const pendingQuestions = [...closing.questions]
     closing.approvals = []
     closing.questions = []
+    closing.questionControllers.clear()
     showActiveTab()
     appendToTab(closed.active, {
       role: 'system',
       text: `Closed tab · ${closing.session.sessionId} (resume with /sessions).`,
     })
+
+    const retryOnce = async (fn: () => Promise<unknown>) => {
+      try {
+        await fn()
+      } catch {
+        await fn()
+      }
+    }
+    const cleanupFailures: string[] = []
+    if (wasBusy) {
+      // Don't leave an orphaned turn running (and spending tokens) with no visible tab.
+      try {
+        await retryOnce(() => opts.client.interruptTurn(closing.session.sessionId, 'tab closed'))
+      } catch (err) {
+        cleanupFailures.push(`interrupt turn: ${(err as Error).message}`)
+      }
+    }
+    // Fail closed: nothing that was waiting on this tab may proceed without the user.
+    for (const approval of pendingApprovals) {
+      try {
+        await retryOnce(() => opts.client.respondApproval(approval.approvalId, 'deny-once'))
+      } catch (err) {
+        cleanupFailures.push(`deny approval ${approval.approvalId}: ${(err as Error).message}`)
+      }
+    }
+    for (const question of pendingQuestions) {
+      try {
+        await retryOnce(() =>
+          opts.client.respondQuestion({
+            questionId: question.questionId,
+            selectedOptions: [],
+            cancelled: true,
+          }),
+        )
+      } catch (err) {
+        cleanupFailures.push(`cancel question ${question.questionId}: ${(err as Error).message}`)
+      }
+    }
+    if (cleanupFailures.length > 0 && !shuttingDown) {
+      appendToTab(tabs.active, {
+        role: 'error',
+        text: `Cleanup warning for closed session ${closing.session.sessionId} (${cleanupFailures.join('; ')}). Reopen via /sessions or \`kreeya --resume ${closing.session.sessionId}\` to interrupt/resolve.`,
+      })
+    }
   }
 
   const focusPromptDeferred = () => {
@@ -2107,10 +2268,14 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     renderer.requestRender()
   }
 
-  const openAgentsModal = async () => {
+  const openAgentsModal = async (targetTab: TuiTabRuntime = tabs.active) => {
+    const tab = targetTab
+    const epoch = tab.epoch
+    const sessionId = tab.session.sessionId
     const listed = await opts.client
-      .listSubagents(appState.session.sessionId)
+      .listSubagents(sessionId)
       .catch(() => ({ subagents: [] }))
+    if (shuttingDown || tabs.active !== tab || tab.epoch !== epoch) return
     agentsCtrl = new AgentsModalController(listed.subagents)
     agentsModalBox.visible = true
     suggestBox.visible = false
@@ -2120,8 +2285,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   }
 
   const openSubagentInspectView = async (subagentId: string) => {
+    const tab = tabs.active
+    const epoch = tab.epoch
     try {
-      const detail = await opts.client.getSubagent(appState.session.sessionId, subagentId)
+      const detail = await opts.client.getSubagent(tab.session.sessionId, subagentId)
+      if (shuttingDown || tabs.active !== tab || tab.epoch !== epoch) return
       agentsModalBox.visible = false
       agentsCtrl = null
       subagentInspectCtrl = new SubagentInspectController(detail)
@@ -2175,14 +2343,19 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     renderer.requestRender()
   }
 
-  const openSessionsModal = async () => {
+  const openSessionsModal = async (targetTab: TuiTabRuntime = tabs.active) => {
+    const tab = targetTab
+    const epoch = tab.epoch
+    const sessionId = tab.session.sessionId
+    const repoRoot = tab.session.repoRoot
     sessionsOpenedAt = Date.now()
     const listed = await opts.client
-      .listSavedSessions({ repoRoot: appState.session.repoRoot, limit: 50 })
+      .listSavedSessions({ repoRoot, limit: 50 })
       .catch(() => ({ sessionsDir: '~/.kreeya/sessions', sessions: [] }))
+    if (shuttingDown || tabs.active !== tab || tab.epoch !== epoch) return
     sessionsCtrl = new SessionsModalController({
       sessions: listed.sessions,
-      currentSessionId: appState.session.sessionId,
+      currentSessionId: sessionId,
       sessionsDir: listed.sessionsDir,
     })
     sessionsSearchInput.value = ''
@@ -2201,28 +2374,44 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   const commitSessionPickerSelection = async () => {
     if (!sessionsCtrl) return
+    const tab = tabs.active
+    const epoch = tab.epoch
     const selected = sessionsCtrl.getSelectedEntry()
     if (!selected) {
       sessionsCtrl.statusMessage = 'No matching session selected.'
       refreshChrome()
       return
     }
-    if (selected.sessionId === appState.session.sessionId) {
+    if (selected.sessionId === tab.session.sessionId) {
       closeSessionsModal()
-      appendTranscript('system', `Already in session ${selected.sessionId}.`)
+      appendToTab(tab, { role: 'system', text: `Already in session ${selected.sessionId}.` })
+      return
+    }
+    // If another open tab already owns this session, switch directly to it.
+    const existingIdx = tabs
+      .list()
+      .findIndex((t) => t !== tab && t.session.sessionId === selected.sessionId)
+    if (existingIdx !== -1) {
+      closeSessionsModal()
+      saveActiveDraft()
+      tabs.setActiveIndex(existingIdx)
+      showActiveTab()
+      appendToTab(tabs.active, {
+        role: 'system',
+        text: `Switched to existing tab ${existingIdx + 1} · ${selected.sessionId}.`,
+      })
       return
     }
     try {
-      const resumed = await opts.client.resumeSession(
-        selected.sessionId,
-        appState.session.repoRoot,
-      )
+      const resumed = await opts.client.resumeSession(selected.sessionId, tab.session.repoRoot)
+      if (!tabs.has(tab) || tab.epoch !== epoch || shuttingDown) return
       closeSessionsModal()
       await switchToSession(
         resumed.state,
         resumed.transcript,
         resumed.tamperedSkills,
         `Resumed session ${resumed.state.sessionId} (${resumed.transcript.length} prior messages).`,
+        tab,
       )
     } catch (err) {
       if (sessionsCtrl) {
@@ -2420,10 +2609,10 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           return
         }
         if (key.name === 'up') {
-          const prev = historyNav.previous(promptInput.value, 0)
+          const prev = tabs.active.historyNav.previous(promptInput.value, 0)
           if (prev !== null) promptInput.value = prev
         } else if (key.name === 'down') {
-          const next = historyNav.next(promptInput.value, promptInput.value.length)
+          const next = tabs.active.historyNav.next(promptInput.value, promptInput.value.length)
           if (next !== null) promptInput.value = next
         }
       },
@@ -2694,9 +2883,26 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           return
         }
         if (decision) {
+          const epoch = tab.epoch
           tab.approvals = tab.approvals.filter((a) => a.approvalId !== current.approvalId)
           if (tab === tabs.active) syncModalsToActiveTab()
-          await opts.client.respondApproval(current.approvalId, decision).catch(() => {})
+          try {
+            await opts.client.respondApproval(current.approvalId, decision)
+          } catch (err) {
+            if (tabs.has(tab) && tab.epoch === epoch) {
+              if (!tab.approvals.some((a) => a.approvalId === current.approvalId)) {
+                tab.approvals.unshift(current)
+              }
+              appendToTab(tab, {
+                role: 'error',
+                text: `Failed to send approval ${current.approvalId} (retry in dialog): ${(err as Error).message}`,
+              })
+              if (tab === tabs.active) syncModalsToActiveTab()
+              refreshChrome()
+              renderer.requestRender()
+            }
+            return
+          }
           appendToTab(tab, { role: 'system', text: `Approval ${current.approvalId}: ${decision}` })
           refreshChrome()
           renderer.requestRender()
@@ -2821,9 +3027,10 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           return
         }
         if (key.ctrl && key.name === 'n') {
+          const originatingTab = tabs.active
           closeSessionsModal()
-          await startNewSession().catch((err) => {
-            appendTranscript('error', (err as Error).message)
+          await startNewSession(originatingTab).catch((err) => {
+            appendToTab(originatingTab, { role: 'error', text: (err as Error).message })
           })
         }
       },
@@ -2969,6 +3176,10 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   const executePrompt = async (tab: TuiTabRuntime, text: string) => {
     if (!tabs.has(tab)) return
     const epoch = tab.epoch
+    if (tab.metadataReady) {
+      await tab.metadataReady.catch(() => {})
+      if (!tabs.has(tab) || tab.epoch !== epoch || shuttingDown) return
+    }
     const sessionId = tab.session.sessionId
     if (!isModalOrUiOnlySlash(text)) {
       appendToTab(tab, { role: 'user', text })
@@ -2998,8 +3209,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         if (onScreen) {
           if (res.openModal === 'settings') openSettingsModal()
           else if (res.openModal === 'models') openModelPickerModal(false)
-          else if (res.openModal === 'sessions') await openSessionsModal()
-          else if (res.openModal === 'agents') await openAgentsModal()
+          else if (res.openModal === 'sessions') await openSessionsModal(tab)
+          else if (res.openModal === 'agents') await openAgentsModal(tab)
         }
       } else if (res.output) {
         // Avoid duplicating assistant text if it was already rendered live via stream_delta
@@ -3025,9 +3236,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       return
     }
     if (shuttingDown || !stillOwned()) return
-    if (res?.startNewSession && tab === tabs.active) {
+    if (res?.startNewSession) {
       tab.queue = []
-      await startNewSession().catch((err) => appendTranscript('error', (err as Error).message))
+      await startNewSession(tab).catch((err) =>
+        appendToTab(tab, { role: 'error', text: (err as Error).message }),
+      )
       return
     }
     const next = tab.queue.shift()
@@ -3045,15 +3258,16 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     suggestBox.visible = false
 
     if (!text.startsWith('/login ') && !/sk-[a-zA-Z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}/.test(text)) {
+      const activeTab = tabs.active
       const entry: HistoryEntry = {
         id: `local_${Date.now()}`,
         prompt: text,
-        sessionId: appState.session.sessionId,
-        repoRoot: appState.session.repoRoot,
+        sessionId: activeTab.session.sessionId,
+        repoRoot: activeTab.session.repoRoot,
         ts: new Date().toISOString(),
       }
-      historyNav.push(entry)
-      initialHistory.push(entry)
+      activeTab.historyNav.push(entry)
+      activeTab.history.push(entry)
     }
 
     if (text === '/redraw') {
