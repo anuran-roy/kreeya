@@ -746,7 +746,6 @@ describe('Runtime reliability fixes: non-interactive approvals, retries, edit un
     }
     const noMem = buildNonoArgs(baseSpec, {
       isLinux: true,
-      supportsDenyFlag: false,
       supportsMemoryFlag: false,
     })
     expect(noMem).not.toContain('--memory')
@@ -755,7 +754,6 @@ describe('Runtime reliability fixes: non-interactive approvals, retries, edit un
 
     const withMem = buildNonoArgs(baseSpec, {
       isLinux: true,
-      supportsDenyFlag: false,
       supportsMemoryFlag: true,
     })
     expect(withMem).toContain('--memory')
