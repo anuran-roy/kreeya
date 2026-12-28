@@ -77,6 +77,7 @@ export interface TurnContext {
   rootSessionId: string
   depth?: number
   isRepoTrusted?: boolean
+  autoApproveInSandbox?: boolean
   sessionCtx: Context
   turn: number
   prompt: string
@@ -610,6 +611,7 @@ async function executeLlmToolCall(
     rootSessionId: string
     sessionCtx: Context
     isRepoTrusted: boolean
+    autoApproveInSandbox?: boolean
     spawnChild?: (spec: SubagentSpec) => Promise<SubagentResult>
     messageChild?: (subagentId: string, message: string) => Promise<SubagentResult>
     applyChildChanges?: (
@@ -745,22 +747,26 @@ async function executeLlmToolCall(
         const command = String(input.command ?? '')
         const intentSummary = String(input.intentSummary ?? `LLM tool shell: ${command}`)
         let res = await tools.shell({ command, intentSummary }, { signal })
-        if (res.decision.action === 'ask' && extraCtx?.sessionCtx.approvalBroker) {
-          const approval = await extraCtx.sessionCtx.approvalBroker.requestApproval({
-            sessionId: extraCtx.rootSessionId,
-            tool: 'run_shell',
-            command,
-            reason: res.decision.reason,
-            repoRoot: extraCtx.sessionCtx.workspace?.paths.repoRoot,
-            isRepoTrusted: extraCtx.isRepoTrusted,
-            signal,
-          })
-          if (approval.decision === 'allow-once' || approval.decision === 'allow-session') {
+        if (res.decision.action === 'ask') {
+          if (extraCtx?.autoApproveInSandbox) {
             res = await tools.shell({ command, intentSummary }, { signal, approvedByUser: true })
-          } else {
-            return {
-              output: formatApprovalDenialMessage(approval.denialReason),
-              isError: true,
+          } else if (extraCtx?.sessionCtx.approvalBroker) {
+            const approval = await extraCtx.sessionCtx.approvalBroker.requestApproval({
+              sessionId: extraCtx.rootSessionId,
+              tool: 'run_shell',
+              command,
+              reason: res.decision.reason,
+              repoRoot: extraCtx.sessionCtx.workspace?.paths.repoRoot,
+              isRepoTrusted: extraCtx.isRepoTrusted,
+              signal,
+            })
+            if (approval.decision === 'allow-once' || approval.decision === 'allow-session') {
+              res = await tools.shell({ command, intentSummary }, { signal, approvedByUser: true })
+            } else {
+              return {
+                output: formatApprovalDenialMessage(approval.denialReason),
+                isError: true,
+              }
             }
           }
         }
@@ -1175,23 +1181,30 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
       { command, intentSummary: `User shell request: ${command}` },
       { signal: turnCtx.signal },
     )
-    if (res.decision.action === 'ask' && sessionCtx.approvalBroker) {
-      const approval = await sessionCtx.approvalBroker.requestApproval({
-        sessionId: turnCtx.rootSessionId,
-        tool: 'run_shell',
-        command,
-        reason: res.decision.reason,
-        repoRoot: sessionCtx.workspace?.paths.repoRoot,
-        isRepoTrusted,
-        signal: turnCtx.signal,
-      })
-      if (approval.decision === 'allow-once' || approval.decision === 'allow-session') {
+    if (res.decision.action === 'ask') {
+      if (turnCtx.autoApproveInSandbox) {
         res = await tools.shell(
           { command, intentSummary: `User shell request: ${command}` },
           { signal: turnCtx.signal, approvedByUser: true },
         )
-      } else {
-        return formatApprovalDenialMessage(approval.denialReason)
+      } else if (sessionCtx.approvalBroker) {
+        const approval = await sessionCtx.approvalBroker.requestApproval({
+          sessionId: turnCtx.rootSessionId,
+          tool: 'run_shell',
+          command,
+          reason: res.decision.reason,
+          repoRoot: sessionCtx.workspace?.paths.repoRoot,
+          isRepoTrusted,
+          signal: turnCtx.signal,
+        })
+        if (approval.decision === 'allow-once' || approval.decision === 'allow-session') {
+          res = await tools.shell(
+            { command, intentSummary: `User shell request: ${command}` },
+            { signal: turnCtx.signal, approvedByUser: true },
+          )
+        } else {
+          return formatApprovalDenialMessage(approval.denialReason)
+        }
       }
     }
     if (!res.exec && res.decision.action !== 'allow') {
@@ -1606,6 +1619,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
             rootSessionId: turnCtx.rootSessionId,
             sessionCtx,
             isRepoTrusted,
+            autoApproveInSandbox: turnCtx.autoApproveInSandbox,
             spawnChild: turnCtx.spawnChild,
             messageChild: turnCtx.messageChild,
             applyChildChanges: turnCtx.applyChildChanges,
@@ -1780,6 +1794,8 @@ export interface ManagedSessionOptions {
   repoRoot: string
   sessionId?: string
   baseBranch?: string
+  ephemeralTrust?: boolean
+  autoApproveInSandbox?: boolean
   initialSnapshot: ConfigSnapshot
   rehydratedState?: SessionState
   turnHandler?: TurnHandler
@@ -1815,6 +1831,8 @@ export class ManagedSession {
   private readonly tailNotices: string[] = []
   private readonly turnHandler: TurnHandler
   private readonly kreeyaHome: string
+  private readonly ephemeralTrust: boolean
+  private readonly autoApproveInSandbox: boolean
   private readonly disposeSessionScope: () => boolean | Promise<void>
   private readonly onSubagentUpdate?: (subagent: SubagentSummary) => void
   private readonly onSubagentDelta?: (
@@ -1838,6 +1856,8 @@ export class ManagedSession {
     turnConfigRef: { current: Readonly<KreeyaConfig> }
     turnHandler: TurnHandler
     kreeyaHome: string
+    ephemeralTrust: boolean
+    autoApproveInSandbox: boolean
     disposeSessionScope: () => boolean | Promise<void>
     onSubagentUpdate?: (subagent: SubagentSummary) => void
     onSubagentDelta?: (subagentId: string, kind: 'text' | 'thinking', text: string) => void
@@ -1856,6 +1876,8 @@ export class ManagedSession {
     this.turnConfigRef = params.turnConfigRef
     this.turnHandler = params.turnHandler
     this.kreeyaHome = params.kreeyaHome
+    this.ephemeralTrust = params.ephemeralTrust
+    this.autoApproveInSandbox = params.autoApproveInSandbox
     this.disposeSessionScope = params.disposeSessionScope
     this.onSubagentUpdate = params.onSubagentUpdate
     this.onSubagentDelta = params.onSubagentDelta
@@ -2071,6 +2093,8 @@ export class ManagedSession {
       turnConfigRef,
       turnHandler: opts.turnHandler ?? defaultTurnHandler,
       kreeyaHome: opts.kreeyaHome,
+      ephemeralTrust: opts.ephemeralTrust === true,
+      autoApproveInSandbox: opts.autoApproveInSandbox === true,
       disposeSessionScope,
       onSubagentUpdate: opts.onSubagentUpdate,
       onSubagentDelta: opts.onSubagentDelta,
@@ -2211,6 +2235,9 @@ export class ManagedSession {
    * the user must explicitly run `/trust` for this session and base commit.
    */
   async isEffectiveTrusted(): Promise<boolean> {
+    if (this.ephemeralTrust) {
+      return true
+    }
     if (this.workspace.paths.isForeignBranch) {
       return this.state.trustedCommit === this.workspace.paths.baseSha
     }
@@ -2359,6 +2386,7 @@ export class ManagedSession {
       rootSessionId: this.state.rootSessionId,
       depth: this.state.depth,
       isRepoTrusted,
+      autoApproveInSandbox: this.autoApproveInSandbox,
       sessionCtx: this.sessionCtx,
       turn,
       prompt,
@@ -2454,6 +2482,7 @@ export class ManagedSession {
                 rootSessionId: this.state.rootSessionId,
                 depth: this.state.depth + 1,
                 isRepoTrusted,
+                autoApproveInSandbox: this.autoApproveInSandbox,
                 sessionCtx: rt.childCtx,
                 turn: 1,
                 prompt: rt.spec.task,
@@ -2559,6 +2588,7 @@ export class ManagedSession {
                 rootSessionId: this.state.rootSessionId,
                 depth: this.state.depth + 1,
                 isRepoTrusted,
+                autoApproveInSandbox: this.autoApproveInSandbox,
                 sessionCtx: rt.childCtx,
                 turn: nextTurn,
                 prompt: message,

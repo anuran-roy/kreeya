@@ -94,8 +94,20 @@ export class KreeyaIpcClient {
     }
   }
 
-  createSession(repoRoot: string, sessionId?: string, branch?: string): Promise<SessionState> {
-    return this.request<SessionState>({ op: 'create_session', repoRoot, sessionId, branch })
+  createSession(
+    repoRoot: string,
+    sessionId?: string,
+    branch?: string,
+    opts?: { ephemeralTrust?: boolean; autoApproveInSandbox?: boolean },
+  ): Promise<SessionState> {
+    return this.request<SessionState>({
+      op: 'create_session',
+      repoRoot,
+      sessionId,
+      branch,
+      ephemeralTrust: opts?.ephemeralTrust,
+      autoApproveInSandbox: opts?.autoApproveInSandbox,
+    })
   }
 
   listSessions(): Promise<SessionState[]> {

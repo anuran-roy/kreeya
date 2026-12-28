@@ -550,6 +550,7 @@ export class KreeyaDaemon {
     repoRoot: string,
     sessionId?: string,
     branch?: string,
+    opts?: { ephemeralTrust?: boolean; autoApproveInSandbox?: boolean },
   ): Promise<ManagedSession> {
     const session = await ManagedSession.create({
       rootCtx: this.rootCtx,
@@ -557,6 +558,8 @@ export class KreeyaDaemon {
       repoRoot,
       sessionId,
       baseBranch: branch,
+      ephemeralTrust: opts?.ephemeralTrust,
+      autoApproveInSandbox: opts?.autoApproveInSandbox,
       initialSnapshot: this.config.getSnapshot(),
       turnHandler: this.turnHandler,
     })
@@ -1371,7 +1374,10 @@ export class KreeyaDaemon {
           return { ok: true, data: { status: 'ok', pid: process.pid } }
 
         case 'create_session': {
-          const session = await this.createSession(req.repoRoot, req.sessionId, req.branch)
+          const session = await this.createSession(req.repoRoot, req.sessionId, req.branch, {
+            ephemeralTrust: req.ephemeralTrust,
+            autoApproveInSandbox: req.autoApproveInSandbox,
+          })
           return { ok: true, data: session.getState() }
         }
 
