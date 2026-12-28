@@ -239,12 +239,26 @@ export type DaemonPushEvent =
       reason: string
     }
   | {
+      event: 'approval_resolved'
+      approvalId: string
+      sessionId: string
+      decision: 'allow-once' | 'allow-session' | 'deny-once'
+      denialReason?: 'user-denied' | 'no-approval-channel' | 'timeout' | 'aborted' | 'session-closed'
+    }
+  | {
       event: 'question_request'
       questionId: string
       sessionId: string
       question: string
       options: string[]
       multiSelect: boolean
+    }
+  | {
+      event: 'question_resolved'
+      questionId: string
+      sessionId: string
+      cancelled: boolean
+      cancelReason?: 'no-client' | 'timeout' | 'aborted' | 'cleared' | 'user'
     }
   | {
       event: 'stream_delta'

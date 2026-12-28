@@ -7,6 +7,7 @@ declare module 'cordis' {
   }
   interface Events {
     'question/requested'(question: PendingQuestion): void
+    'question/resolved'(resolution: QuestionResolution): void
   }
 }
 
@@ -27,6 +28,22 @@ export interface QuestionAnswer {
   cancelled: boolean
   /** Why the question was cancelled (only set when `cancelled` is true). */
   cancelReason?: QuestionCancelReason
+}
+
+export interface QuestionResolution {
+  questionId: string
+  sessionId: string
+  cancelled: boolean
+  cancelReason?: QuestionCancelReason
+}
+
+export class QuestionNotFoundError extends Error {
+  readonly code = 'QUESTION_NOT_FOUND' as const
+
+  constructor(questionId: string) {
+    super(`No pending question found: ${questionId}`)
+    this.name = 'QuestionNotFoundError'
+  }
 }
 
 interface PendingEntry extends PendingQuestion {
@@ -109,18 +126,28 @@ export class QuestionBrokerService extends Service {
         if (timer) clearTimeout(timer)
         params.signal?.removeEventListener('abort', onAbort)
       }
+      // Single settlement path for timeout, abort, session clear, and user response so
+      // `question/resolved` is emitted through Cordis exactly once per pending question.
+      const settle = (answer: QuestionAnswer) => {
+        cleanup()
+        this.ctx.emit('question/resolved', {
+          questionId,
+          sessionId: params.sessionId,
+          cancelled: answer.cancelled,
+          ...(answer.cancelReason ? { cancelReason: answer.cancelReason } : {}),
+        })
+        resolve(answer)
+      }
       const onAbort = () => {
         if (this.pending.delete(questionId)) {
-          cleanup()
-          resolve({ questionId, selectedOptions: [], cancelled: true, cancelReason: 'aborted' })
+          settle({ questionId, selectedOptions: [], cancelled: true, cancelReason: 'aborted' })
         }
       }
       const timer =
         timeoutMs > 0
           ? setTimeout(() => {
               if (this.pending.delete(questionId)) {
-                cleanup()
-                resolve({ questionId, selectedOptions: [], cancelled: true, cancelReason: 'timeout' })
+                settle({ questionId, selectedOptions: [], cancelled: true, cancelReason: 'timeout' })
               }
             }, timeoutMs)
           : null
@@ -129,10 +156,7 @@ export class QuestionBrokerService extends Service {
 
       this.pending.set(questionId, {
         ...info,
-        resolve: (answer) => {
-          cleanup()
-          resolve(answer)
-        },
+        resolve: settle,
       })
 
       this.ctx.emit('question/requested', info)
@@ -146,7 +170,7 @@ export class QuestionBrokerService extends Service {
   ): PendingQuestion {
     const entry = this.pending.get(questionId)
     if (!entry) {
-      throw new Error(`No pending question found: ${questionId}`)
+      throw new QuestionNotFoundError(questionId)
     }
     this.pending.delete(questionId)
     entry.resolve({

@@ -9,6 +9,7 @@ declare module 'cordis' {
   }
   interface Events {
     'approval/requested'(approval: PendingApproval): void
+    'approval/resolved'(resolution: ApprovalResolution): void
   }
 }
 
@@ -25,6 +26,19 @@ export interface ApprovalOutcome {
   approvalId: string
   decision: ApprovalDecision
   denialReason?: ApprovalDenialReason
+}
+
+export interface ApprovalResolution extends ApprovalOutcome {
+  sessionId: string
+}
+
+export class ApprovalNotFoundError extends Error {
+  readonly code = 'APPROVAL_NOT_FOUND' as const
+
+  constructor(approvalId: string) {
+    super(`No pending approval found: ${approvalId}`)
+    this.name = 'ApprovalNotFoundError'
+  }
 }
 
 export interface PendingApproval {
@@ -235,18 +249,49 @@ export class ApprovalBrokerService extends Service {
         if (timer) clearTimeout(timer)
         params.signal?.removeEventListener('abort', onAbort)
       }
+      // Single settlement path for timeout, abort, session clear, and user response so
+      // `approval/resolved` is emitted through Cordis exactly once per pending approval.
+      const settle = (decision: ApprovalDecision, denialReason?: ApprovalDenialReason) => {
+        cleanup()
+        if (decision === 'allow-session' && !params.skipAllowlist) {
+          let list = this.sessionGrants.get(params.sessionId)
+          if (!list) {
+            list = []
+            this.sessionGrants.set(params.sessionId, list)
+          }
+          const prefix = params.command.trim()
+          if (!list.some((g) => g.tool === params.tool && g.prefix === prefix)) {
+            list.push({ tool: params.tool, prefix })
+          }
+          if (params.repoRoot && params.isRepoTrusted) {
+            try {
+              saveProjectAllowlistRule(params.repoRoot, params.tool, prefix)
+            } catch {
+              // Non-fatal if repoRoot is read-only
+            }
+          }
+        }
+        const outcome: ApprovalOutcome = {
+          approvalId,
+          decision,
+          ...(decision === 'deny-once' ? { denialReason: denialReason ?? 'user-denied' } : {}),
+        }
+        this.ctx.emit('approval/resolved', {
+          ...outcome,
+          sessionId: params.sessionId,
+        })
+        resolve(outcome)
+      }
       const onAbort = () => {
         if (this.pending.delete(approvalId)) {
-          cleanup()
-          resolve({ approvalId, decision: 'deny-once', denialReason: 'aborted' })
+          settle('deny-once', 'aborted')
         }
       }
       const timer =
         timeoutMs > 0
           ? setTimeout(() => {
               if (this.pending.delete(approvalId)) {
-                cleanup()
-                resolve({ approvalId, decision: 'deny-once', denialReason: 'timeout' })
+                settle('deny-once', 'timeout')
               }
             }, timeoutMs)
           : null
@@ -255,32 +300,7 @@ export class ApprovalBrokerService extends Service {
 
       this.pending.set(approvalId, {
         ...info,
-        resolve: (decision, denialReason) => {
-          cleanup()
-          if (decision === 'allow-session' && !params.skipAllowlist) {
-            let list = this.sessionGrants.get(params.sessionId)
-            if (!list) {
-              list = []
-              this.sessionGrants.set(params.sessionId, list)
-            }
-            const prefix = params.command.trim()
-            if (!list.some((g) => g.tool === params.tool && g.prefix === prefix)) {
-              list.push({ tool: params.tool, prefix })
-            }
-            if (params.repoRoot && params.isRepoTrusted) {
-              try {
-                saveProjectAllowlistRule(params.repoRoot, params.tool, prefix)
-              } catch {
-                // Non-fatal if repoRoot is read-only
-              }
-            }
-          }
-          resolve({
-            approvalId,
-            decision,
-            ...(decision === 'deny-once' ? { denialReason: denialReason ?? 'user-denied' } : {}),
-          })
-        },
+        resolve: settle,
         reject: (err) => {
           cleanup()
           reject(err)
@@ -295,7 +315,7 @@ export class ApprovalBrokerService extends Service {
   respond(approvalId: string, decision: ApprovalDecision): PendingApproval {
     const entry = this.pending.get(approvalId)
     if (!entry) {
-      throw new Error(`No pending approval found: ${approvalId}`)
+      throw new ApprovalNotFoundError(approvalId)
     }
     this.pending.delete(approvalId)
     entry.resolve(decision, decision === 'deny-once' ? 'user-denied' : undefined)

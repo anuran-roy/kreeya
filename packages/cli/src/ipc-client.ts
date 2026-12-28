@@ -57,7 +57,9 @@ export class KreeyaIpcClient {
         try {
           const parsed = IpcResponseSchema.parse(JSON.parse(line))
           if (!parsed.ok) {
-            done(new Error(parsed.error))
+            const err = new Error(parsed.error) as Error & { code?: string }
+            if (parsed.code) err.code = parsed.code
+            done(err)
             return
           }
           done(null, parsed.data as T)

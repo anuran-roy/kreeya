@@ -250,10 +250,22 @@ export class KreeyaDaemon {
         ...approval,
       })
     })
+    this.rootCtx.on('approval/resolved', (resolution) => {
+      this.pushToSessionClients(resolution.sessionId, {
+        event: 'approval_resolved',
+        ...resolution,
+      })
+    })
     this.rootCtx.on('question/requested', (question) => {
       this.pushToSessionClients(question.sessionId, {
         event: 'question_request',
         ...question,
+      })
+    })
+    this.rootCtx.on('question/resolved', (resolution) => {
+      this.pushToSessionClients(resolution.sessionId, {
+        event: 'question_resolved',
+        ...resolution,
       })
     })
     this.rootCtx.on('subagent/updated', ({ rootSessionId, subagent }) => {
@@ -1730,7 +1742,11 @@ export class KreeyaDaemon {
         }
       }
     } catch (err) {
-      return { ok: false, error: (err as Error).message }
+      const code =
+        err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : undefined
+      return { ok: false, error: (err as Error).message, ...(code ? { code } : {}) }
     }
   }
 

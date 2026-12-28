@@ -107,6 +107,29 @@ export class ApprovalInputGuard {
 }
 
 /**
+ * True when an `approval_respond` error indicates the approval is no longer pending on the
+ * daemon (e.g. it timed out, was aborted, or was already answered by another client).
+ * Retrying in the dialog can never succeed for these errors.
+ */
+export function isStaleApprovalError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  if ('code' in err && (err as { code?: unknown }).code === 'APPROVAL_NOT_FOUND') return true
+  const message = err instanceof Error ? err.message : String((err as { message?: unknown }).message ?? '')
+  return /no pending approval found/i.test(message)
+}
+
+/**
+ * True when a `question_respond` error indicates the question is no longer pending on the
+ * daemon (e.g. it timed out, was aborted, or was already answered).
+ */
+export function isStaleQuestionError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  if ('code' in err && (err as { code?: unknown }).code === 'QUESTION_NOT_FOUND') return true
+  const message = err instanceof Error ? err.message : String((err as { message?: unknown }).message ?? '')
+  return /no pending question found/i.test(message)
+}
+
+/**
  * Pure state machine for multiple TUI session tabs. Each tab owns a session, transcript,
  * and draft prompt so switching tabs never loses in-progress input or conversation state.
  *
