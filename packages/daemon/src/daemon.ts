@@ -52,9 +52,11 @@ import {
   SessionAutoNamingPlugin,
 } from './usability/session-lifecycle-plugins'
 import {
+  buildPushTargetChoices,
   executeHardenedPush,
   formatPushPreview,
   preparePushPreview,
+  validatePushTargetBranch,
 } from './usability/git-push'
 
 const CONTROL_ONLY_SLASH_COMMANDS = new Set([
@@ -1041,14 +1043,53 @@ export class KreeyaDaemon {
           output: 'Refused to push: session does not have a dedicated session branch.',
         }
       }
-      let targetBranch = sourceBranch
+      let requestedTarget: string | undefined
       for (let i = 0; i < argv.length; i++) {
         if (argv[i] === '--to' && argv[i + 1]) {
-          targetBranch = argv[i + 1]
+          requestedTarget = argv[i + 1]
           i++
         } else if (argv[i].startsWith('--to=')) {
-          targetBranch = argv[i].slice('--to='.length)
+          requestedTarget = argv[i].slice('--to='.length)
         }
+      }
+
+      // No --to: always ask which branch to push into. The --branch base is offered first.
+      if (requestedTarget === undefined) {
+        const choices = buildPushTargetChoices({
+          sessionBranch: sourceBranch,
+          baseBranch: session.getState().baseBranch ?? session.workspace.paths.baseBranch,
+        })
+        const answer = await this.questionBroker.askUser({
+          sessionId: session.sessionId,
+          question: `Push ${sourceBranch} into which remote branch?`,
+          options: choices.map((c) => c.label),
+          multiSelect: false,
+        })
+        if (answer.cancelled) {
+          const why =
+            answer.cancelReason === 'no-client'
+              ? '[policy:no-approval-channel] No interactive user attached to choose a target branch.'
+              : answer.cancelReason === 'timeout'
+                ? '[policy:approval-timeout] Target branch question timed out.'
+                : 'No target branch chosen.'
+          return { kind: 'control', output: `Refused to push: ${why}` }
+        }
+        const custom = answer.customText?.trim()
+        requestedTarget =
+          custom || choices.find((c) => c.label === answer.selectedOptions[0])?.branch
+        if (!requestedTarget) {
+          return { kind: 'control', output: 'Push cancelled: no target branch chosen.' }
+        }
+      }
+
+      let targetBranch: string
+      try {
+        targetBranch = await validatePushTargetBranch(
+          session.workspace.paths.repoRoot,
+          requestedTarget,
+        )
+      } catch (err) {
+        return { kind: 'control', output: `Refused to push: ${(err as Error).message}` }
       }
 
       let preview

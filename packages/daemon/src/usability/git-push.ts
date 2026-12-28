@@ -175,6 +175,46 @@ export function formatPushPreview(preview: PushPreview): string {
   return lines.join('\n')
 }
 
+export interface PushTargetChoice {
+  /** Label shown in the TUI question dialog. */
+  label: string
+  /** Branch name pushed to on the remote. */
+  branch: string
+}
+
+/**
+ * Options offered by `/push` when no `--to` is given. The `--branch` base (if the session was
+ * started with one) comes first, because that is almost always where the work belongs.
+ */
+export function buildPushTargetChoices(opts: {
+  sessionBranch: string
+  baseBranch?: string
+}): PushTargetChoice[] {
+  const choices: PushTargetChoice[] = []
+  const base = opts.baseBranch?.trim()
+  if (base && base !== opts.sessionBranch) {
+    choices.push({ label: `${base} (from --branch)`, branch: base })
+  }
+  choices.push({ label: `${opts.sessionBranch} (session branch)`, branch: opts.sessionBranch })
+  return choices
+}
+
+/**
+ * Validates a push target before it is placed into a refspec. Rejects option-looking names and
+ * anything git itself would not accept as a branch name (spaces, `:`, `..`, `~`, `^`, etc.).
+ */
+export async function validatePushTargetBranch(repoRoot: string, rawName: string): Promise<string> {
+  const name = rawName.trim().replace(/^refs\/heads\//, '')
+  if (!name) throw new Error('Branch name is empty.')
+  if (name.startsWith('-')) throw new Error(`Invalid branch name "${name}".`)
+  try {
+    await runHardenedGit(repoRoot, ['check-ref-format', '--branch', name])
+  } catch {
+    throw new Error(`Invalid branch name "${name}".`)
+  }
+  return name
+}
+
 export async function executeHardenedPush(opts: {
   worktreePath: string
   worktreeGitDir: string
