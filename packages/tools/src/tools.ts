@@ -292,19 +292,52 @@ export class SessionToolsService extends Service {
     return sha
   }
 
-  async gitCommit(message: string, cwd = this.ctx.workspace.paths.worktreePath): Promise<string> {
+  async gitCommit(
+    message: string,
+    cwd = this.ctx.workspace.paths.worktreePath,
+  ): Promise<{ sha: string; branch: string }> {
     if (this.opts.readOnly) {
       throw new Error('Mutating git tools are stripped in readonly mode')
     }
     await this.runWtGit(cwd, ['add', '-A', '--', '.'])
     await this.runWtGit(cwd, ['reset', '-q', '--', 'node_modules']).catch(() => {})
+    // Also unstage any symlinked workspace package node_modules
+    try {
+      const { stdout: staged } = await this.runWtGit(cwd, ['diff', '--cached', '--name-only'])
+      const nmPaths = staged
+        .split('\n')
+        .map((s) => s.trim())
+        .filter((p) => p === 'node_modules' || p.endsWith('/node_modules'))
+      if (nmPaths.length > 0) {
+        await this.runWtGit(cwd, ['reset', '-q', '--', ...nmPaths]).catch(() => {})
+      }
+    } catch {
+      // Ignore
+    }
+
+    // Use the user's configured git name and email from the host repo/global config
+    const repoRoot = this.ctx.workspace.paths.repoRoot
+    const userName = await runHardenedGit(repoRoot, ['config', '--get', 'user.name'])
+      .then((r) => r.stdout.trim())
+      .catch(() => '')
+    const userEmail = await runHardenedGit(repoRoot, ['config', '--get', 'user.email'])
+      .then((r) => r.stdout.trim())
+      .catch(() => '')
+
+    const authorName = userName || 'kreeya'
+    const authorEmail = userEmail || 'kreeya@local'
+
     await this.runWtGit(cwd, ['commit', '-m', message], {
-      GIT_AUTHOR_NAME: 'kreeya',
-      GIT_AUTHOR_EMAIL: 'kreeya@local',
-      GIT_COMMITTER_NAME: 'kreeya',
-      GIT_COMMITTER_EMAIL: 'kreeya@local',
+      GIT_AUTHOR_NAME: authorName,
+      GIT_AUTHOR_EMAIL: authorEmail,
+      GIT_COMMITTER_NAME: authorName,
+      GIT_COMMITTER_EMAIL: authorEmail,
     })
-    return this.gitHeadSha(cwd)
+    const sha = await this.gitHeadSha(cwd)
+    const branch = await this.runWtGit(cwd, ['symbolic-ref', '--short', '-q', 'HEAD'])
+      .then((r) => r.stdout.trim())
+      .catch(() => this.ctx.workspace.paths.sessionBranch ?? 'HEAD')
+    return { sha, branch }
   }
 
   async shell(
@@ -343,11 +376,8 @@ export class SessionToolsService extends Service {
     })
 
     if (exec.code !== 0 && /\bgit\s+push\b/.test(req.command)) {
-      const domainsSummary =
-        cfg.security.allowDomains.length === 0
-          ? 'none (--block-net)'
-          : cfg.security.allowDomains.join(', ')
-      const hint = `\n[sandbox:network] git push failed inside the nono network sandbox (security.allowDomains: ${domainsSummary}). To permit pushing, add your git remote host (e.g. "github.com") to security.allowDomains in ~/.kreeya/config.json.`
+      const hint =
+        '\n[sandbox:git] git push is not permitted inside the sandbox (.git is read-only). Ask the user to run /push from Kreeya instead.'
       return {
         decision,
         exec: {

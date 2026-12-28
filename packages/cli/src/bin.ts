@@ -11,6 +11,7 @@ export interface CliArgs {
   command?: 'prune'
   dryRun: boolean
   repoRoot: string
+  branch?: string
   socketPath?: string
   sessionId?: string
   resumeSessionId?: string
@@ -30,6 +31,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   let command: 'prune' | undefined
   let dryRun = false
   let repoRoot = process.cwd()
+  let branch: string | undefined
   let socketPath: string | undefined
   let sessionId: string | undefined
   let resumeSessionId: string | undefined
@@ -54,6 +56,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
       noColor = true
     } else if (arg === '--repo' && argv[i + 1]) {
       repoRoot = path.resolve(argv[++i])
+    } else if (arg === '--branch' && argv[i + 1]) {
+      branch = argv[++i]
     } else if (arg === '--socket' && argv[i + 1]) {
       socketPath = argv[++i]
     } else if ((arg === '-r' || arg === '--resume') && argv[i + 1]) {
@@ -73,6 +77,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     command,
     dryRun,
     repoRoot,
+    branch,
     socketPath,
     sessionId,
     resumeSessionId,
@@ -97,6 +102,8 @@ export function isFailedPromptOutput(output: string): boolean {
     trimmed.startsWith('[policy:denied-by-user]') ||
     trimmed.startsWith('[policy:approval-timeout]') ||
     trimmed.startsWith('[policy:untrusted-repo]') ||
+    trimmed.startsWith('Refused to push') ||
+    trimmed.startsWith('Commit failed:') ||
     trimmed.startsWith('Error:')
   )
 }
@@ -129,6 +136,7 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
         '  -r, --resume <id>     Resume a previous session by ID (restores transcript & state)',
         '  -p, --prompt <text>   Run a single prompt or slash command non-interactively',
         '  --repo <path>         Target git repository (default: current directory)',
+        '  --branch <name>       Base the session worktree on this branch',
         '  --session <id>        Attach to an active session ID',
         '  --theme <name>        Override TUI theme for this window',
         '  --socket <path>       Override kreeyad Unix socket path',
@@ -238,7 +246,7 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
     } else if (args.sessionId) {
       session = await client.getSession(args.sessionId)
     } else {
-      session = await client.createSession(args.repoRoot)
+      session = await client.createSession(args.repoRoot, undefined, args.branch)
     }
 
     activeSessionId = session.sessionId

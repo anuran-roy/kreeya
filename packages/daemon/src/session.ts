@@ -730,8 +730,8 @@ async function executeLlmToolCall(
         }
         const message = String(input.message ?? '').trim()
         if (!message) return { output: 'git_commit requires a non-empty message.', isError: true }
-        const sha = await tools.gitCommit(message)
-        return { output: `Committed ${sha}`, isError: false }
+        const { sha, branch } = await tools.gitCommit(message)
+        return { output: `Committed ${sha.slice(0, 8)} on branch ${branch}`, isError: false }
       }
       case 'run_shell': {
         if (extraCtx && !extraCtx.isRepoTrusted) {
@@ -1174,6 +1174,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
   const systemParts = [
     'You are kreeya, a local-first coding assistant running inside a confined harness.',
     `Session worktree root: ${worktreePath}`,
+    'Git: .git is read-only in run_shell. Do not run checkout, add, commit, stash or push there. Use git_commit to commit. To publish, ask the user to run /push. If the task needs another branch, ask the user to restart with --branch.',
     isRepoTrusted
       ? 'When the user asks you to create, edit, or inspect files, you MUST call the provided tools (write_file, edit_file, read_file, glob_files, grep_files, run_shell) and keep working across tool calls until the entire task is complete—do not stop after only reading files or describing a plan. Note that write_file and edit_file are strictly confined to the session worktree root; if a requested path is outside the worktree (such as ~/Desktop), report that clearly or write inside the worktree and state the exact file path.'
       : 'WORKSPACE UNTRUSTED: File edits, commits, and shell commands are disabled until the user explicitly runs /trust. You may only inspect files using read-only tools and inform the user to run /trust if they want changes applied.',
@@ -1680,6 +1681,7 @@ export interface ManagedSessionOptions {
   kreeyaHome: string
   repoRoot: string
   sessionId?: string
+  baseBranch?: string
   initialSnapshot: ConfigSnapshot
   rehydratedState?: SessionState
   turnHandler?: TurnHandler
@@ -1784,6 +1786,7 @@ export class ManagedSession {
       sessionId,
       repoRoot: opts.repoRoot,
       mode: 'root',
+      baseRef: opts.baseBranch ?? opts.rehydratedState?.baseBranch,
       existingWorktreePath: opts.rehydratedState?.worktreePath,
     })
 
@@ -1795,6 +1798,8 @@ export class ManagedSession {
           ...opts.rehydratedState,
           worktreePath: workspace.paths.worktreePath,
           scratchPath: workspace.paths.scratchRoot,
+          branch: opts.rehydratedState.branch ?? workspace.paths.sessionBranch,
+          baseBranch: opts.rehydratedState.baseBranch ?? workspace.paths.baseBranch,
           status: 'idle',
           updatedAt: new Date().toISOString(),
         }
@@ -1807,6 +1812,8 @@ export class ManagedSession {
           repoRoot: opts.repoRoot,
           worktreePath: workspace.paths.worktreePath,
           scratchPath: workspace.paths.scratchRoot,
+          branch: workspace.paths.sessionBranch,
+          baseBranch: workspace.paths.baseBranch,
           configGeneration: opts.initialSnapshot.generation,
           configHash: opts.initialSnapshot.hash,
           turnCount: 0,
@@ -2093,6 +2100,31 @@ export class ManagedSession {
     this.latestSnapshot = snapshot
   }
 
+  /**
+   * Checks whether this session is trusted. If the session was started on a foreign `--branch`
+   * (different from the branch checked out in the main repo), repo-path trust does NOT carry over;
+   * the user must explicitly run `/trust` for this session and base commit.
+   */
+  async isEffectiveTrusted(): Promise<boolean> {
+    if (this.workspace.paths.isForeignBranch) {
+      return this.state.trustedCommit === this.workspace.paths.baseSha
+    }
+    return this.sessionCtx.config
+      ? this.sessionCtx.config.isTrustedRepo(this.workspace.paths.repoRoot)
+      : false
+  }
+
+  /**
+   * Trust this session for its pinned base commit only (does not trust the whole repo path).
+   */
+  async trustForSession(): Promise<string> {
+    const sha = this.workspace.paths.baseSha
+    this.state.trustedCommit = sha
+    this.state.updatedAt = new Date().toISOString()
+    await this.store.writeStateAtomic(this.getState())
+    return sha
+  }
+
   private async handleControlSignal(signal: ControlSignal) {
     if (signal.level === 'info') {
       this.state.configGeneration = signal.generation
@@ -2175,9 +2207,7 @@ export class ManagedSession {
     const tokenBudget = Math.floor((resolvedSpec?.contextWindow ?? 128_000) * 0.75)
     const history = reconstructHistoryFromEvents(priorEvents, activeModelId, tokenBudget)
 
-    const isRepoTrusted = this.sessionCtx.config
-      ? await this.sessionCtx.config.isTrustedRepo(this.workspace.paths.repoRoot)
-      : false
+    const isRepoTrusted = await this.isEffectiveTrusted()
 
     this.state.turnCount += 1
     this.state.configGeneration = snapshot.generation

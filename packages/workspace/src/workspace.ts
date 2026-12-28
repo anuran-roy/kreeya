@@ -338,6 +338,9 @@ export interface SessionWorkspacePaths {
   worktreeGitDir: string
   gitViewDir: string
   baseSha: string
+  sessionBranch?: string
+  baseBranch?: string
+  isForeignBranch: boolean
   extraReadPaths: string[]
   scratchRoot: string
   worktreePath: string
@@ -646,6 +649,33 @@ export class WorkspaceService extends Service {
     let worktreePath: string
     const readOnly = opts.mode === 'readonly'
     let extraReadPaths: string[] = []
+    let sessionBranch: string | undefined
+    const baseBranch = opts.baseRef?.trim() || undefined
+
+    // Determine main repo's currently checked-out branch so we know if --branch targets a foreign branch
+    const currentMainBranch = await runHardenedGit(opts.repoRoot, [
+      'symbolic-ref',
+      '--short',
+      '-q',
+      'HEAD',
+    ])
+      .then((r) => r.stdout.trim())
+      .catch(() => '')
+    const isForeignBranch = Boolean(baseBranch && baseBranch !== currentMainBranch)
+
+    // Verify requested --branch exists before creating any worktree
+    if (baseBranch) {
+      try {
+        await runHardenedGit(opts.repoRoot, [
+          'rev-parse',
+          '--verify',
+          '--quiet',
+          `${baseBranch}^{commit}`,
+        ])
+      } catch {
+        throw new Error(`Branch "${baseBranch}" does not exist in "${opts.repoRoot}".`)
+      }
+    }
 
     if (readOnly) {
       worktreePath = opts.existingWorktreePath ?? opts.repoRoot
@@ -654,10 +684,43 @@ export class WorkspaceService extends Service {
     } else if (opts.existingWorktreePath) {
       worktreePath = opts.existingWorktreePath
       extraReadPaths = await hydrateWorktreeExtras(opts.repoRoot, worktreePath)
+      const existingBr = await runHardenedGit(worktreePath, [
+        'symbolic-ref',
+        '--short',
+        '-q',
+        'HEAD',
+      ])
+        .then((r) => r.stdout.trim())
+        .catch(() => '')
+      if (existingBr) sessionBranch = existingBr
     } else {
       worktreePath = path.join(scratchRoot, 'worktree')
-      const ref = opts.baseRef ?? (await resolveBaseRef(opts.repoRoot))
-      await runHardenedGit(opts.repoRoot, ['worktree', 'add', '--detach', worktreePath, ref])
+      const ref = baseBranch ?? (await resolveBaseRef(opts.repoRoot))
+      if (opts.mode === 'root') {
+        sessionBranch = `kreeya/${opts.sessionId}`
+        const branchExists = await runHardenedGit(opts.repoRoot, [
+          'rev-parse',
+          '--verify',
+          '--quiet',
+          `refs/heads/${sessionBranch}`,
+        ])
+          .then(() => true)
+          .catch(() => false)
+        if (branchExists) {
+          await runHardenedGit(opts.repoRoot, ['worktree', 'add', worktreePath, sessionBranch])
+        } else {
+          await runHardenedGit(opts.repoRoot, [
+            'worktree',
+            'add',
+            '-b',
+            sessionBranch,
+            worktreePath,
+            ref,
+          ])
+        }
+      } else {
+        await runHardenedGit(opts.repoRoot, ['worktree', 'add', '--detach', worktreePath, ref])
+      }
       extraReadPaths = await hydrateWorktreeExtras(opts.repoRoot, worktreePath)
     }
 
@@ -678,6 +741,9 @@ export class WorkspaceService extends Service {
       worktreeGitDir,
       gitViewDir,
       baseSha,
+      sessionBranch,
+      baseBranch,
+      isForeignBranch,
       extraReadPaths,
       scratchRoot,
       worktreePath,
@@ -735,6 +801,25 @@ export class WorkspaceService extends Service {
         '--force',
         this.paths.worktreePath,
       ]).catch(() => {})
+    }
+    // Delete session branch kreeya/<session-id> ONLY if it has zero commits of its own
+    if (this.paths.sessionBranch) {
+      try {
+        const { stdout } = await runHardenedGit(this.paths.repoRoot, [
+          'rev-list',
+          '--count',
+          `${this.paths.baseSha}..${this.paths.sessionBranch}`,
+        ])
+        if (Number.parseInt(stdout.trim(), 10) === 0) {
+          await runHardenedGit(this.paths.repoRoot, [
+            'branch',
+            '-D',
+            this.paths.sessionBranch,
+          ]).catch(() => {})
+        }
+      } catch {
+        // Branch already removed or unreachable
+      }
     }
     await fs.rm(this.paths.gitViewDir, { recursive: true, force: true }).catch(() => {})
     await fs.rm(this.paths.scratchRoot, { recursive: true, force: true }).catch(() => {})

@@ -51,6 +51,11 @@ import {
   EmptySessionAutoPrunePlugin,
   SessionAutoNamingPlugin,
 } from './usability/session-lifecycle-plugins'
+import {
+  executeHardenedPush,
+  formatPushPreview,
+  preparePushPreview,
+} from './usability/git-push'
 
 const CONTROL_ONLY_SLASH_COMMANDS = new Set([
   '/settings',
@@ -134,6 +139,9 @@ export async function pruneEmptySessionsOnDisk(opts: {
           '--force',
           state.worktreePath,
         ]).catch(() => {})
+        if (state.branch && state.branch.startsWith('kreeya/')) {
+          await runHardenedGit(state.repoRoot, ['branch', '-D', state.branch]).catch(() => {})
+        }
       }
       await fs
         .rm(path.join(kreeyaHome, 'scratch', state.sessionId), { recursive: true, force: true })
@@ -538,12 +546,17 @@ export class KreeyaDaemon {
     return res
   }
 
-  async createSession(repoRoot: string, sessionId?: string): Promise<ManagedSession> {
+  async createSession(
+    repoRoot: string,
+    sessionId?: string,
+    branch?: string,
+  ): Promise<ManagedSession> {
     const session = await ManagedSession.create({
       rootCtx: this.rootCtx,
       kreeyaHome: this.kreeyaHome,
       repoRoot,
       sessionId,
+      baseBranch: branch,
       initialSnapshot: this.config.getSnapshot(),
       turnHandler: this.turnHandler,
     })
@@ -989,9 +1002,116 @@ export class KreeyaDaemon {
     })
 
     reg('trust', async (_args, session) => {
+      if (session.workspace.paths.isForeignBranch) {
+        const sha = await session.trustForSession()
+        return {
+          kind: 'control',
+          output: `Trusted session ${session.sessionId} for branch "${session.workspace.paths.baseBranch ?? 'detached'}" at commit ${sha.slice(0, 8)} (session-scoped only; repo path trust unchanged).`,
+        }
+      }
       const hash = await this.config.trustRepo(session.workspace.paths.repoRoot)
       await this.reloadConfig(session.workspace.paths.repoRoot)
       return { kind: 'control', output: `Trusted repo ${session.workspace.paths.repoRoot} (${hash.slice(0, 12)}).` }
+    })
+
+    reg('commit', async (args, session) => {
+      const message = args.trim() || `kreeya checkpoint (${session.sessionId})`
+      try {
+        const { sha, branch } = await session.tools.gitCommit(message)
+        return {
+          kind: 'control',
+          output: `Committed ${sha.slice(0, 8)} on branch ${branch}`,
+        }
+      } catch (err) {
+        return {
+          kind: 'control',
+          output: `Commit failed: ${(err as Error).message}`,
+        }
+      }
+    })
+
+    reg('push', async (_args, session, argv) => {
+      const sourceBranch = session.workspace.paths.sessionBranch
+      if (!sourceBranch) {
+        return {
+          kind: 'control',
+          output: 'Refused to push: session does not have a dedicated session branch.',
+        }
+      }
+      let targetBranch = sourceBranch
+      for (let i = 0; i < argv.length; i++) {
+        if (argv[i] === '--to' && argv[i + 1]) {
+          targetBranch = argv[i + 1]
+          i++
+        } else if (argv[i].startsWith('--to=')) {
+          targetBranch = argv[i].slice('--to='.length)
+        }
+      }
+
+      let preview
+      try {
+        preview = await preparePushPreview({
+          repoRoot: session.workspace.paths.repoRoot,
+          worktreePath: session.workspace.paths.worktreePath,
+          worktreeGitDir: session.workspace.paths.worktreeGitDir,
+          baseSha: session.workspace.paths.baseSha,
+          sourceBranch,
+          targetBranch,
+        })
+      } catch (err) {
+        return {
+          kind: 'control',
+          output: `Refused to push: ${(err as Error).message}`,
+        }
+      }
+
+      if (preview.diverged) {
+        return {
+          kind: 'control',
+          output: preview.divergedMessage ?? 'Refused to push: remote branch has diverged.',
+        }
+      }
+
+      const summary = formatPushPreview(preview)
+      const approval = await this.approvalBroker.requestApproval({
+        sessionId: session.sessionId,
+        tool: 'git_push',
+        command: `git push ${preview.remoteName} ${sourceBranch}:${targetBranch}`,
+        reason: summary,
+        skipAllowlist: true,
+      })
+
+      if (approval.decision !== 'allow-once' && approval.decision !== 'allow-session') {
+        const why =
+          approval.denialReason === 'no-approval-channel'
+            ? '[policy:no-approval-channel] No interactive user attached to approve /push.'
+            : approval.denialReason === 'timeout'
+              ? '[policy:approval-timeout] Push approval timed out.'
+              : 'User denied push.'
+        return {
+          kind: 'control',
+          output: `Refused to push: ${why}\n\n${summary}`,
+        }
+      }
+
+      try {
+        await executeHardenedPush({
+          worktreePath: session.workspace.paths.worktreePath,
+          worktreeGitDir: session.workspace.paths.worktreeGitDir,
+          sourceBranch,
+          targetBranch,
+          remoteName: preview.remoteName,
+        })
+        return {
+          kind: 'control',
+          output: `Pushed ${sourceBranch} -> ${preview.remoteName}/${targetBranch} (${preview.sanitizedRemoteUrl})\n${summary}`,
+        }
+      } catch (err) {
+        return {
+          kind: 'control',
+          output: `Refused to push: ${(err as Error).message}`,
+        }
+      }
     })
 
     reg('cost', async (_args, session) => {
@@ -1177,7 +1297,7 @@ export class KreeyaDaemon {
           return { ok: true, data: { status: 'ok', pid: process.pid } }
 
         case 'create_session': {
-          const session = await this.createSession(req.repoRoot, req.sessionId)
+          const session = await this.createSession(req.repoRoot, req.sessionId, req.branch)
           return { ok: true, data: session.getState() }
         }
 

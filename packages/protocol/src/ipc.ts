@@ -46,6 +46,7 @@ export const IpcRequestSchema = z.discriminatedUnion('op', [
     op: z.literal('create_session'),
     repoRoot: z.string(),
     sessionId: z.string().optional(),
+    branch: z.string().optional(),
   }),
   z.object({ op: z.literal('list_sessions') }),
   z.object({

@@ -94,8 +94,8 @@ export class KreeyaIpcClient {
     }
   }
 
-  createSession(repoRoot: string, sessionId?: string): Promise<SessionState> {
-    return this.request<SessionState>({ op: 'create_session', repoRoot, sessionId })
+  createSession(repoRoot: string, sessionId?: string, branch?: string): Promise<SessionState> {
+    return this.request<SessionState>({ op: 'create_session', repoRoot, sessionId, branch })
   }
 
   listSessions(): Promise<SessionState[]> {
