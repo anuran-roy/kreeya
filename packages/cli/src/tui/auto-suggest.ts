@@ -19,6 +19,7 @@ export interface AutoSuggestContext {
 }
 
 const SLASH_COMMANDS: Array<{ cmd: string; description: string }> = [
+  { cmd: '/edit', description: 'Compose a long multi-line prompt in $VISUAL/$EDITOR' },
   { cmd: '/settings', description: 'Open interactive settings dialog (Ctrl+,)' },
   { cmd: '/theme', description: 'Switch TUI theme live (/theme <name>)' },
   { cmd: '/tokens', description: 'Toggle below-prompt token counter (/tokens on|off|toggle)' },

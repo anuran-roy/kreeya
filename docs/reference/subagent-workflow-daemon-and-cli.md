@@ -125,6 +125,7 @@ Exports `KreeyaIpcClient`, `dispatchCliInput`, `launchKreeyaTui`, `AgentsModalCo
 | Command | Purpose |
 |---|---|
 | `<prompt>` / `!<command>` | Send a turn / run a shell command through ExecPolicy and the `nono` sandbox |
+| `/edit [text]` | Compose a long, multi-line prompt in `$VISUAL`/`$EDITOR` (falls back to `vi`, or `notepad` on Windows); optional text pre-fills the buffer, and saving and quitting sends it. An empty buffer or a non-zero editor exit (e.g. vim `:cq`) discards it. TUI only |
 | `/trust` | Trust the current repo (enables edits, commits, shell, and repo config) |
 | `/classifier [off\|shadow\|enforce]` | View or switch the shell classifier mode |
 | `/login <provider> <api-key>` / `/logout <provider>` | Store or remove a provider API key in `~/.kreeya/auth.json` (plain JSON, mode `0600`) |

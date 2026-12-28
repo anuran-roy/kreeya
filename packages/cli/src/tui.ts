@@ -23,6 +23,7 @@ import { ApiKeyModalController } from './tui/api-key-modal'
 import { AgentsModalController, SubagentInspectController } from './tui/agents-modal'
 import { AutoSuggestEngine } from './tui/auto-suggest'
 import { copyToClipboard } from './tui/clipboard'
+import { editInExternalEditor, ExternalEditorResult, resolveEditorCommand } from './tui/external-editor'
 import { HistoryEntry, PromptHistoryNavigator } from './tui/history-navigator'
 import {
   ApprovalModalData,
@@ -3247,6 +3248,49 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     if (next !== undefined) void executePrompt(tab, next)
   }
 
+  // /edit: hand the terminal to $VISUAL/$EDITOR for a long, multi-line prompt, then submit it.
+  let externalEditorOpen = false
+  const openExternalEditor = async (initialText: string) => {
+    if (externalEditorOpen || shuttingDown) return
+    let result: ExternalEditorResult
+    renderer.clearSelection()
+    try {
+      await renderer.suspend()
+    } catch (err) {
+      appendTranscript('error', `Could not release the terminal for the editor: ${(err as Error).message}`)
+      return
+    }
+    externalEditorOpen = true
+    try {
+      result = await editInExternalEditor({ initialText })
+    } catch (err) {
+      result = { status: 'failed', editor: resolveEditorCommand(), message: (err as Error).message }
+    } finally {
+      externalEditorOpen = false
+      if (!shuttingDown) {
+        await renderer.resume()
+        applyTerminalTitle()
+        termWidth = process.stdout.columns ?? renderer.terminalWidth ?? 100
+        termHeight = process.stdout.rows ?? renderer.terminalHeight ?? 30
+        renderer.resize(termWidth, termHeight)
+        applyTheme(activeTheme)
+        promptInput.focus()
+        refreshChrome()
+        renderer.requestRender()
+      }
+    }
+    if (shuttingDown) return
+    if (result.status === 'failed') {
+      appendTranscript('error', `${result.message}\nSet $VISUAL or $EDITOR (e.g. export EDITOR="code --wait").`)
+      return
+    }
+    if (result.status === 'empty') {
+      appendTranscript('system', 'Editor closed with an empty prompt; nothing sent.')
+      return
+    }
+    await submitPrompt(result.text)
+  }
+
   promptInput.on(InputRenderableEvents.ENTER, async (submitted: string) => {
     const front = resolveFrontmostLayer(getUiLayers())
     if (front && front.id !== 'mainWorkspace' && front.id !== 'suggest') return
@@ -3257,6 +3301,16 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     autoSuggest.reset()
     suggestBox.visible = false
 
+    const editMatch = /^\/edit(?:\s+([\s\S]*))?$/.exec(text)
+    if (editMatch) {
+      await openExternalEditor(editMatch[1] ?? '')
+      return
+    }
+
+    await submitPrompt(text)
+  })
+
+  async function submitPrompt(text: string) {
     if (!text.startsWith('/login ') && !/sk-[a-zA-Z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}/.test(text)) {
       const activeTab = tabs.active
       const entry: HistoryEntry = {
@@ -3300,7 +3354,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     }
 
     await executePrompt(tab, text)
-  })
+  }
 
   promptInput.focus()
   refreshChrome()
