@@ -203,6 +203,13 @@ describe('/push preview: exact commit range and history-wide secret scan', () =>
       }),
     ).rejects.toThrow(/Cannot build a complete push preview \(.+\): .*refusing to push/s)
 
+    // An unreadable .worktreeinclude (here: a directory in its place) is not treated as empty.
+    await fs.mkdir(path.join(fx.repo, '.worktreeinclude'))
+    await expect(
+      preparePushPreview({ repoRoot: fx.repo, ...s, targetBranch: 'main' }),
+    ).rejects.toThrow(/Cannot build a complete push preview \(read \.worktreeinclude\): .*refusing to push/s)
+    await fs.rm(path.join(fx.repo, '.worktreeinclude'), { recursive: true })
+
     // An unreachable remote is no longer silently tolerated either.
     git(fx.repo, ['remote', 'set-url', 'origin', path.join(fx.base, 'missing-remote.git')])
     await expect(

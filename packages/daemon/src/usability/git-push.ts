@@ -63,8 +63,19 @@ export interface PushPreview {
   divergedMessage?: string
 }
 
+/**
+ * Reads `.worktreeinclude`. Only "file does not exist" means "no entries"; any other error
+ * (permissions, a directory in its place, I/O) propagates so the push preview fails closed
+ * instead of silently dropping the warnings for files listed there.
+ */
 async function readWorktreeIncludeEntries(repoRoot: string): Promise<Set<string>> {
-  const raw = await fs.readFile(path.join(repoRoot, '.worktreeinclude'), 'utf8').catch(() => '')
+  let raw: string
+  try {
+    raw = await fs.readFile(path.join(repoRoot, '.worktreeinclude'), 'utf8')
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+    raw = ''
+  }
   const set = new Set<string>()
   for (const line of raw.split('\n')) {
     const trimmed = line.trim()
@@ -300,7 +311,9 @@ export async function preparePushPreview(opts: {
     ),
   )
 
-  const worktreeIncludes = await readWorktreeIncludeEntries(opts.repoRoot)
+  const worktreeIncludes = await step('read .worktreeinclude', () =>
+    readWorktreeIncludeEntries(opts.repoRoot),
+  )
   const warnings: string[] = []
   for (const [file, touch] of touched) {
     const norm = file.replace(/\\/g, '/')

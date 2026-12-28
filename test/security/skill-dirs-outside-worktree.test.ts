@@ -241,6 +241,29 @@ describe('Skill dirs are kept out of sandbox-writable worktrees (works without L
     expect(await fs.readFile(path.join(bak, 'notes.md'), 'utf8')).toBe('untracked\n')
   })
 
+  it('a parent symlink to another in-worktree dir is left alone and the sandbox still refuses (finding 7)', async () => {
+    const repo = await repoWithSkills()
+    const backups = await fs.mkdtemp(path.join(SCRATCH_BASE, 'kreeya-skilldirs-bak-'))
+    dirs.push(repo, backups)
+
+    // Tracked, unrelated in-worktree dir that happens to have a `skills` subtree.
+    const docsSkills = path.join(repo, 'docs', 'skills')
+    await fs.mkdir(docsSkills, { recursive: true })
+    await fs.writeFile(path.join(docsSkills, 'guide.md'), 'unrelated tracked file\n')
+    await runHardenedGit(repo, ['add', 'docs'])
+    await runHardenedGit(repo, ['commit', '-m', 'docs'], GIT_ENV)
+    // `.kreeya -> docs` (relative, stays inside the worktree).
+    await fs.rm(path.join(repo, '.kreeya'), { recursive: true, force: true })
+    await fs.symlink('docs', path.join(repo, '.kreeya'))
+
+    const res = await hideSkillDirsInWorktree(path.join(repo, '.git'), repo, backups)
+    expect(await fs.readFile(path.join(docsSkills, 'guide.md'), 'utf8')).toBe('unrelated tracked file\n')
+    expect((await fs.lstat(path.join(repo, '.kreeya'))).isSymbolicLink()).toBe(true)
+    expect(res.backedUp).toEqual([])
+    // Not deleted, but still reachable through the link, so the sandbox must refuse to run.
+    expect(reachableSkillDirs(repo)).toContain('.kreeya/skills')
+  })
+
   it('removes unmodified skill dirs without a backup', async () => {
     const repo = await repoWithSkills()
     const backups = await fs.mkdtemp(path.join(SCRATCH_BASE, 'kreeya-skilldirs-bak-'))
