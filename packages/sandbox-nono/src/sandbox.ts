@@ -21,6 +21,12 @@ export interface NonoShellSpec {
   worktreeGitDir?: string // <repo>/.git/worktrees/<name> (mounted READ-ONLY)
   gitViewDir?: string // Host-owned read-only git common-dir view outside scratchRoot
   extraReadPaths?: string[] // Additional host paths mounted READ-ONLY (e.g. repo node_modules)
+  /**
+   * True only when the host removed repo skill dirs from `worktreeDir` (Kreeya scratch worktree).
+   * Otherwise the sandbox refuses to run while `.kreeya/skills` or `.agents/skills` is reachable
+   * there, because Linux Landlock cannot deny a sub-path of an allowed directory.
+   */
+  skillDirsHidden?: boolean
   allowDomains: string[]
   memoryLimitMb: number
   timeoutMs: number
@@ -157,6 +163,27 @@ export function buildNonoArgs(
   const wrappedCommand = `set -o pipefail 2>/dev/null || true\n${spec.command}`
   args.push('--', '/usr/bin/env', `HOME=${spec.scratchRoot}`, shellBin, '-c', wrappedCommand)
   return args
+}
+
+/** Repo-relative skill dirs that must never be readable from a sandboxed shell. */
+export const SANDBOX_SKILL_DIR_RELPATHS = ['.kreeya/skills', '.agents/skills'] as const
+
+/**
+ * Skill dirs reachable from `worktreeDir` (following symlinks, i.e. as the sandboxed shell
+ * would see them). Any stat error other than "does not exist" counts as reachable (fail closed).
+ */
+export function reachableSkillDirs(worktreeDir: string): string[] {
+  const found: string[] = []
+  for (const rel of SANDBOX_SKILL_DIR_RELPATHS) {
+    try {
+      fs.statSync(path.join(worktreeDir, rel))
+      found.push(rel)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') found.push(rel)
+    }
+  }
+  return found
 }
 
 export interface NonoProbeResult {
@@ -296,6 +323,19 @@ export class NonoCliSandbox extends Service {
   async run(spec: NonoShellSpec): Promise<ExecResult> {
     if (spec.signal?.aborted) {
       return { code: null, stdout: '', stderr: '', timedOut: false, aborted: true }
+    }
+
+    if (!spec.skillDirsHidden) {
+      const exposed = reachableSkillDirs(spec.worktreeDir)
+      if (exposed.length > 0) {
+        return {
+          code: 126,
+          stdout: '',
+          stderr: `[sandbox:skills] Refused to run: ${exposed.join(', ')} is reachable in ${spec.worktreeDir}, and the sandbox cannot hide it on every OS. Repository skills are only readable via load_skill. Run this session on a Kreeya-managed worktree (the default) instead of the repository checkout.\n`,
+          timedOut: false,
+          aborted: false,
+        }
+      }
     }
 
     const tmpDir = path.join(spec.scratchRoot, 'tmp')

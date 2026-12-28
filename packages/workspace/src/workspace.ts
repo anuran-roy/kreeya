@@ -24,10 +24,21 @@ export const HARDENED_GIT_FLAGS = [
   'protocol.ext.allow=never',
 ] as const
 
+export interface HardenedGitOptions {
+  /**
+   * Max bytes of stdout/stderr (default 10 MB). Exceeding it rejects the call (the
+   * child is killed); output is never silently truncated.
+   */
+  maxBuffer?: number
+}
+
+const DEFAULT_GIT_MAX_BUFFER = 10 * 1024 * 1024
+
 export async function runHardenedGit(
   cwd: string,
   args: string[],
   env?: NodeJS.ProcessEnv,
+  opts?: HardenedGitOptions,
 ): Promise<{ stdout: string; stderr: string }> {
   const { stdout, stderr } = await execFileAsync('git', [...HARDENED_GIT_FLAGS, ...args], {
     cwd,
@@ -36,7 +47,7 @@ export async function runHardenedGit(
       GIT_CONFIG_NOSYSTEM: '1',
       ...env,
     },
-    maxBuffer: 10 * 1024 * 1024,
+    maxBuffer: opts?.maxBuffer ?? DEFAULT_GIT_MAX_BUFFER,
   })
   return { stdout, stderr }
 }
@@ -50,11 +61,13 @@ export async function runHardenedWorktreeGit(
   worktreePath: string,
   args: string[],
   env?: NodeJS.ProcessEnv,
+  opts?: HardenedGitOptions,
 ): Promise<{ stdout: string; stderr: string }> {
   return runHardenedGit(
     worktreePath,
     ['--git-dir', worktreeGitDir, '--work-tree', worktreePath, ...args],
     env,
+    opts,
   )
 }
 
@@ -110,38 +123,202 @@ function isInsideOrEqualPath(target: string, root: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
 }
 
+type NoFollowStat =
+  | { kind: 'missing' }
+  /** A parent component is a symlink or not a directory: the path is NOT a real skill dir. */
+  | { kind: 'parent-not-dir' }
+  | { kind: 'present'; stat: import('node:fs').Stats }
+
+/**
+ * `lstat` of `root/rel` that never follows a symlink in any parent component. `fs.lstat` only
+ * refuses to follow the LAST component, so `.kreeya -> elsewhere` would otherwise make
+ * `.kreeya/skills` resolve (and be deleted) somewhere else entirely.
+ */
+async function lstatNoFollow(root: string, rel: string): Promise<NoFollowStat> {
+  const parts = rel.split('/').filter(Boolean)
+  let cur = root
+  for (let i = 0; i < parts.length; i++) {
+    cur = path.join(cur, parts[i]!)
+    let st: import('node:fs').Stats
+    try {
+      st = await fs.lstat(cur)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ENOTDIR') return { kind: 'missing' }
+      throw err
+    }
+    if (i === parts.length - 1) return { kind: 'present', stat: st }
+    if (st.isSymbolicLink() || !st.isDirectory()) return { kind: 'parent-not-dir' }
+  }
+  return { kind: 'missing' }
+}
+
+/**
+ * Absolute paths of skill directories that are really present (no symlinked parents) inside
+ * `worktreePath`. Used both when hiding them and as the sandbox's fail-closed guard.
+ */
+export async function presentSkillDirs(worktreePath: string): Promise<string[]> {
+  const present: string[] = []
+  for (const rel of SKILL_DIR_RELPATHS) {
+    if ((await lstatNoFollow(worktreePath, rel)).kind === 'present') {
+      present.push(path.join(worktreePath, rel))
+    }
+  }
+  return present
+}
+
+async function gitBlobHash(algo: string, content: Buffer): Promise<string> {
+  return crypto
+    .createHash(algo)
+    .update(`blob ${content.length}\0`)
+    .update(content)
+    .digest('hex')
+}
+
+/**
+ * True only if everything on disk under `relRoot` is byte-identical to the tracked index entry
+ * (same path, same type, same blob hash). Untracked, modified, or special files => false.
+ * Never follows symlinks. Tracked files missing on disk are fine (nothing to lose).
+ */
+async function skillDirMatchesIndex(
+  worktreePath: string,
+  relRoot: string,
+  index: Map<string, { mode: string; sha: string }>,
+  objectAlgo: string | null,
+): Promise<boolean> {
+  if (!objectAlgo) return false
+  const walk = async (rel: string): Promise<boolean> => {
+    const abs = path.join(worktreePath, rel)
+    const st = await fs.lstat(abs)
+    if (st.isDirectory()) {
+      for (const name of await fs.readdir(abs)) {
+        if (!(await walk(`${rel}/${name}`))) return false
+      }
+      return true
+    }
+    const tracked = index.get(rel)
+    if (!tracked) return false
+    if (st.isSymbolicLink()) {
+      if (tracked.mode !== '120000') return false
+      const target = Buffer.from(await fs.readlink(abs), 'utf8')
+      return (await gitBlobHash(objectAlgo, target)) === tracked.sha
+    }
+    if (!st.isFile() || (tracked.mode !== '100644' && tracked.mode !== '100755')) return false
+    return (await gitBlobHash(objectAlgo, await fs.readFile(abs))) === tracked.sha
+  }
+  return walk(relRoot)
+}
+
+async function moveAside(src: string, dst: string): Promise<void> {
+  await fs.mkdir(path.dirname(dst), { recursive: true, mode: 0o700 })
+  try {
+    await fs.rename(src, dst)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err
+    await fs.cp(src, dst, { recursive: true, verbatimSymlinks: true, errorOnExist: true })
+    await fs.rm(src, { recursive: true, force: true })
+  }
+}
+
+export interface HideSkillDirsResult {
+  /** Skill dirs whose contents differed from git and were moved to `backupRoot` (absolute). */
+  backedUp: Array<{ from: string; to: string }>
+}
+
 /**
  * Marks every tracked file under the skill directories skip-worktree (so git status/add/commit
- * treat them as unchanged and they stay in history and pushes) and deletes the directories from
+ * treat them as unchanged and they stay in history and pushes) and removes the directories from
  * the worktree, so no sandboxed process can read them. Idempotent; safe on resume.
+ *
+ * - Never follows a symlink in a parent component (`.kreeya -> x` leaves `x/skills` alone).
+ * - Never silently deletes edits: if anything on disk differs from the tracked content
+ *   (modified or untracked files), the directory is MOVED to `backupRoot` and reported.
+ * - Fails closed: git errors propagate instead of being treated as "nothing tracked".
  */
 export async function hideSkillDirsInWorktree(
   worktreeGitDir: string,
   worktreePath: string,
-): Promise<void> {
+  backupRoot: string,
+): Promise<HideSkillDirsResult> {
   const git = (args: string[]) => runHardenedWorktreeGit(worktreeGitDir, worktreePath, args)
-  const { stdout } = await git(['ls-files', '-z', '--', ...SKILL_DIR_RELPATHS]).catch(() => ({
-    stdout: '',
-  }))
-  const tracked = stdout.split('\0').filter(Boolean)
+  const { stdout } = await git(['ls-files', '-s', '-z', '--', ...SKILL_DIR_RELPATHS])
+  const index = new Map<string, { mode: string; sha: string }>()
+  for (const record of stdout.split('\0').filter(Boolean)) {
+    const tab = record.indexOf('\t')
+    if (tab === -1) throw new Error(`Unexpected ls-files output: ${JSON.stringify(record)}`)
+    const [mode, sha] = record.slice(0, tab).split(' ')
+    if (!mode || !sha) throw new Error(`Unexpected ls-files output: ${JSON.stringify(record)}`)
+    index.set(record.slice(tab + 1), { mode, sha })
+  }
+  const tracked = [...index.keys()]
   for (let i = 0; i < tracked.length; i += 200) {
     await git(['update-index', '--skip-worktree', '--', ...tracked.slice(i, i + 200)])
   }
 
-  const realWorktree = await fs.realpath(worktreePath).catch(() => path.resolve(worktreePath))
+  // Unknown object format => cannot prove contents are unchanged => back up instead of delete.
+  const objectAlgo = await git(['rev-parse', '--show-object-format'])
+    .then((r) => (r.stdout.trim() === 'sha256' ? 'sha256' : r.stdout.trim() === 'sha1' ? 'sha1' : null))
+    .catch(() => null)
+
+  const result: HideSkillDirsResult = { backedUp: [] }
   for (const rel of SKILL_DIR_RELPATHS) {
+    const st = await lstatNoFollow(worktreePath, rel)
+    // Missing, or reached through a symlinked/non-dir parent: not a skill dir of this worktree.
+    if (st.kind !== 'present') continue
     const abs = path.join(worktreePath, rel)
-    const lst = await fs.lstat(abs).catch(() => null)
-    if (!lst) continue
-    if (lst.isSymbolicLink()) {
-      // Remove the link itself, never what it points at
-      await fs.rm(abs, { force: true })
-      continue
+    if (await skillDirMatchesIndex(worktreePath, rel, index, objectAlgo)) {
+      // rm of the final component never follows it (a top-level link is removed as a link).
+      await fs.rm(abs, { recursive: true, force: true })
+    } else {
+      const to = path.join(backupRoot, rel)
+      await moveAside(abs, to)
+      result.backedUp.push({ from: abs, to })
     }
-    // Refuse to follow an escaping parent symlink (e.g. `.kreeya -> /somewhere`)
-    const realParent = await fs.realpath(path.dirname(abs)).catch(() => null)
-    if (!realParent || !isInsideOrEqualPath(realParent, realWorktree)) continue
-    await fs.rm(abs, { recursive: true, force: true })
+  }
+  return result
+}
+
+const skillViewLocks = new Map<string, Promise<unknown>>()
+
+/**
+ * Serializes work on one skill view: in-process (promise chain) and across processes
+ * (exclusive `<viewRoot>.lock` file, stale after 60 s).
+ */
+async function withSkillViewLock<T>(viewRoot: string, fn: () => Promise<T>): Promise<T> {
+  const key = path.resolve(viewRoot)
+  const prev = skillViewLocks.get(key) ?? Promise.resolve()
+  const run = prev.catch(() => {}).then(async () => {
+    const lockPath = `${key}.lock`
+    await fs.mkdir(path.dirname(key), { recursive: true, mode: 0o700 })
+    const deadline = Date.now() + 30_000
+    for (;;) {
+      try {
+        const fh = await fs.open(lockPath, 'wx', 0o600)
+        await fh.writeFile(String(process.pid))
+        await fh.close()
+        break
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
+        const st = await fs.stat(lockPath).catch(() => null)
+        if (st && Date.now() - st.mtimeMs > 60_000) {
+          await fs.rm(lockPath, { force: true })
+          continue
+        }
+        if (Date.now() > deadline) throw new Error(`Timed out waiting for skill view lock ${lockPath}`)
+        await new Promise((r) => setTimeout(r, 50))
+      }
+    }
+    try {
+      return await fn()
+    } finally {
+      await fs.rm(lockPath, { force: true }).catch(() => {})
+    }
+  })
+  skillViewLocks.set(key, run)
+  try {
+    return await run
+  } finally {
+    if (skillViewLocks.get(key) === run) skillViewLocks.delete(key)
   }
 }
 
@@ -149,6 +326,12 @@ export async function hideSkillDirsInWorktree(
  * Writes the skill directories of `ref` (from git objects, never the worktree) into a
  * host-owned directory outside every sandbox grant, preserving the repo-relative layout so
  * relative symlinks such as `.kreeya/skills/x -> ../../.agents/skills/x` keep resolving.
+ *
+ * - Fails closed: any git or filesystem error propagates (callers must not hide the skill dirs
+ *   from the worktree unless this succeeded).
+ * - Safe under concurrent provisioning of the same session: serialized by a lock; if the view
+ *   already matches `ref` it is left untouched (readers never see it disappear); otherwise a
+ *   complete new view is built in a temp dir and swapped in.
  */
 export async function materializeSkillView(
   worktreeGitDir: string,
@@ -156,40 +339,84 @@ export async function materializeSkillView(
   viewRoot: string,
   ref = 'HEAD',
 ): Promise<void> {
-  await fs.rm(viewRoot, { recursive: true, force: true }).catch(() => {})
-  await fs.mkdir(viewRoot, { recursive: true, mode: 0o700 })
-  const { stdout } = await runHardenedWorktreeGit(worktreeGitDir, worktreePath, [
-    'ls-tree',
-    '-r',
-    '-z',
-    '--full-tree',
-    ref,
-    '--',
-    ...SKILL_DIR_RELPATHS,
-  ]).catch(() => ({ stdout: '' }))
+  const { stdout } = await runHardenedWorktreeGit(
+    worktreeGitDir,
+    worktreePath,
+    ['ls-tree', '-r', '-z', '--full-tree', ref, '--', ...SKILL_DIR_RELPATHS],
+    undefined,
+    { maxBuffer: 64 * 1024 * 1024 },
+  )
+  const records = stdout.split('\0').filter(Boolean)
+  const manifest = records.join('\n')
+  const manifestPath = `${viewRoot}.manifest`
 
-  const realView = await fs.realpath(viewRoot)
-  for (const record of stdout.split('\0').filter(Boolean)) {
-    const tab = record.indexOf('\t')
-    if (tab === -1) continue
-    const [mode, type, sha] = record.slice(0, tab).split(' ')
-    const rel = record.slice(tab + 1)
-    if (type !== 'blob' || !sha || !isSkillDirPath(rel)) continue
-    if (rel.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) continue
-    const dst = path.join(realView, rel)
-    if (!isInsideOrEqualPath(dst, realView)) continue
-    await fs.mkdir(path.dirname(dst), { recursive: true, mode: 0o700 })
-    const realDir = await fs.realpath(path.dirname(dst)).catch(() => null)
-    if (!realDir || !isInsideOrEqualPath(realDir, realView)) continue
-    const { stdout: blob } = await runHardenedWorktreeGitBuffer(worktreeGitDir, worktreePath, [
-      'cat-file',
-      'blob',
-      sha,
-    ])
-    if (mode === '120000') {
-      await fs.symlink(blob.toString('utf8'), dst).catch(() => {})
-    } else {
-      await fs.writeFile(dst, blob, { mode: mode === '100755' ? 0o700 : 0o600 })
+  await withSkillViewLock(viewRoot, async () => {
+    const currentManifest = await fs.readFile(manifestPath, 'utf8').catch(() => null)
+    const viewExists = await fs
+      .lstat(viewRoot)
+      .then((st) => st.isDirectory())
+      .catch(() => false)
+    if (viewExists && currentManifest === manifest) return
+
+    const suffix = crypto.randomUUID().slice(0, 8)
+    const tmpRoot = `${viewRoot}.tmp-${suffix}`
+    await fs.mkdir(tmpRoot, { recursive: true, mode: 0o700 })
+    try {
+      const realTmp = await fs.realpath(tmpRoot)
+      for (const record of records) {
+        const tab = record.indexOf('\t')
+        if (tab === -1) throw new Error(`Unexpected ls-tree output: ${JSON.stringify(record)}`)
+        const [mode, type, sha] = record.slice(0, tab).split(' ')
+        const rel = record.slice(tab + 1)
+        if (type === 'commit') continue // submodule gitlink: no content to materialize
+        if (type !== 'blob' || !sha || !isSkillDirPath(rel)) {
+          throw new Error(`Unexpected ls-tree entry: ${JSON.stringify(record)}`)
+        }
+        if (rel.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) {
+          throw new Error(`Refusing unsafe skill path ${JSON.stringify(rel)}`)
+        }
+        const dst = path.join(realTmp, rel)
+        await fs.mkdir(path.dirname(dst), { recursive: true, mode: 0o700 })
+        const realDir = await fs.realpath(path.dirname(dst))
+        if (!isInsideOrEqualPath(realDir, realTmp)) {
+          throw new Error(`Skill path escapes the view: ${JSON.stringify(rel)}`)
+        }
+        const { stdout: blob } = await runHardenedWorktreeGitBuffer(worktreeGitDir, worktreePath, [
+          'cat-file',
+          'blob',
+          sha,
+        ])
+        if (mode === '120000') {
+          await fs.symlink(blob.toString('utf8'), dst)
+        } else {
+          await fs.writeFile(dst, blob, { mode: mode === '100755' ? 0o700 : 0o600, flag: 'wx' })
+        }
+      }
+
+      // Invalidate the manifest first so a crash mid-swap forces a rebuild next time.
+      await fs.rm(manifestPath, { force: true })
+      const oldRoot = `${viewRoot}.old-${suffix}`
+      if (viewExists) await fs.rename(viewRoot, oldRoot)
+      await fs.rename(tmpRoot, viewRoot)
+      if (viewExists) await fs.rm(oldRoot, { recursive: true, force: true }).catch(() => {})
+      const manifestTmp = `${manifestPath}.tmp-${suffix}`
+      await fs.writeFile(manifestTmp, manifest, { mode: 0o600 })
+      await fs.rename(manifestTmp, manifestPath)
+    } catch (err) {
+      await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {})
+      throw err
+    }
+  })
+}
+
+/** Removes a skill view and its sibling manifest/lock/temp entries. */
+export async function removeSkillView(viewRoot: string): Promise<void> {
+  const dir = path.dirname(viewRoot)
+  const base = path.basename(viewRoot)
+  const entries = await fs.readdir(dir).catch(() => [] as string[])
+  for (const name of entries) {
+    if (name === base || name.startsWith(`${base}.`)) {
+      await fs.rm(path.join(dir, name), { recursive: true, force: true }).catch(() => {})
     }
   }
 }
@@ -449,6 +676,14 @@ export interface SessionWorkspacePaths {
   gitViewDir: string
   /** Host-owned, sandbox-invisible copy of the repo's skill dirs (repo-relative layout). */
   skillViewDir: string
+  /**
+   * True when skill dirs were removed from this (Kreeya-owned) worktree, so sandboxed shells
+   * cannot read repo skills. When false (read-only sessions on a user checkout, or worktrees
+   * outside ~/.kreeya/scratch), the sandbox refuses to run if skill dirs are present.
+   */
+  skillDirsHidden: boolean
+  /** Skill dirs whose on-disk contents differed from git and were moved here instead of deleted. */
+  skillDirBackups: Array<{ from: string; to: string }>
   baseSha: string
   sessionBranch?: string
   baseBranch?: string
@@ -859,11 +1094,28 @@ export class WorkspaceService extends Service {
 
     // Build the host-owned skill view from git objects, then keep skill dirs out of
     // any writable Kreeya worktree so sandboxed shells cannot read them on any OS.
+    // Fails closed: if the view can't be built, provisioning fails and nothing is hidden.
     const skillViewDir = path.join(opts.kreeyaHome, 'skill-views', opts.sessionId)
-    await materializeSkillView(worktreeGitDir, worktreePath, skillViewDir, baseSha)
-    if (!readOnly && (await isKreeyaScratchWorktree(opts.kreeyaHome, worktreePath))) {
-      await hideSkillDirsInWorktree(worktreeGitDir, worktreePath)
+    try {
+      await materializeSkillView(worktreeGitDir, worktreePath, skillViewDir, baseSha)
+    } catch (err) {
+      throw new Error(
+        `Could not load repository skills from ${baseSha.slice(0, 12)}: ${(err as Error).message}`,
+      )
     }
+    const isScratch = await isKreeyaScratchWorktree(opts.kreeyaHome, worktreePath)
+    let skillDirBackups: Array<{ from: string; to: string }> = []
+    if (!readOnly && isScratch) {
+      const hidden = await hideSkillDirsInWorktree(
+        worktreeGitDir,
+        worktreePath,
+        path.join(opts.kreeyaHome, 'skill-backups', opts.sessionId, String(Date.now())),
+      )
+      skillDirBackups = hidden.backedUp
+    }
+    // Read-only sessions on a Kreeya scratch worktree inherit the owner's hiding. Anything else
+    // (user checkout, foreign path) is NOT vouched for: the sandbox guard checks it per command.
+    const skillDirsHidden = isScratch
 
     const svc = new WorkspaceService(ctx, {
       sessionId: opts.sessionId,
@@ -872,6 +1124,8 @@ export class WorkspaceService extends Service {
       worktreeGitDir,
       gitViewDir,
       skillViewDir,
+      skillDirsHidden,
+      skillDirBackups,
       baseSha,
       sessionBranch,
       baseBranch,
@@ -904,7 +1158,11 @@ export class WorkspaceService extends Service {
     const worktreeGitDir = path.resolve(worktreePath, wtGitDirRaw.trim())
     const gitViewDir = path.join(kreeyaHome, 'git-views', childId)
     await buildReadOnlyGitView(this.paths.parentGitDir, gitViewDir)
-    await hideSkillDirsInWorktree(worktreeGitDir, worktreePath)
+    await hideSkillDirsInWorktree(
+      worktreeGitDir,
+      worktreePath,
+      path.join(kreeyaHome, 'skill-backups', childId, String(Date.now())),
+    )
 
     return {
       childId,
@@ -955,7 +1213,7 @@ export class WorkspaceService extends Service {
       }
     }
     await fs.rm(this.paths.gitViewDir, { recursive: true, force: true }).catch(() => {})
-    await fs.rm(this.paths.skillViewDir, { recursive: true, force: true }).catch(() => {})
+    await removeSkillView(this.paths.skillViewDir)
     await fs.rm(this.paths.scratchRoot, { recursive: true, force: true }).catch(() => {})
   }
 }

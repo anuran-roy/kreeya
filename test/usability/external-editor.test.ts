@@ -14,6 +14,7 @@ import {
   KreeyaIpcClient,
   normalizeEditedPrompt,
   resolveEditorCommand,
+  signalFromExitCode,
 } from '@kreeya/cli'
 
 const cleanup: string[] = []
@@ -145,6 +146,47 @@ describe.skipIf(process.platform === 'win32')('/edit external editor', () => {
       cleanup.push(path.dirname(file))
       expect(await fs.readFile(file, 'utf8')).toBe('precious draft')
     })
+  })
+
+  it('maps conventional 128+signal exit codes to terminating signals only', () => {
+    expect(signalFromExitCode(129)).toBe('SIGHUP')
+    expect(signalFromExitCode(130)).toBe('SIGINT')
+    expect(signalFromExitCode(131)).toBe('SIGQUIT')
+    expect(signalFromExitCode(137)).toBe('SIGKILL')
+    expect(signalFromExitCode(143)).toBe('SIGTERM')
+    // Ordinary failures and non-terminating signals are not treated as signal deaths
+    for (const code of [null, 0, 1, 3, 127, 128]) expect(signalFromExitCode(code)).toBeNull()
+    expect(signalFromExitCode(128 + os.constants.signals.SIGTSTP)).toBeNull()
+    expect(signalFromExitCode(128 + os.constants.signals.SIGCONT)).toBeNull()
+    expect(signalFromExitCode(128 + os.constants.signals.SIGWINCH)).toBeNull()
+    expect(signalFromExitCode(300)).toBeNull()
+  })
+
+  it.each([
+    ['SIGHUP (terminal closed)', 129],
+    ['SIGTERM', 143],
+    ['SIGKILL', 137],
+  ])('keeps the draft when the editor reports %s as exit %i', async (_name, code) => {
+    const res = await editInExternalEditor({
+      env: { EDITOR: await fakeEditor(`printf 'draft for ${code}' > "$1"; exit ${code}`) },
+    })
+    expect(res.status).toBe('failed')
+    if (res.status !== 'failed') return
+    const m = /draft kept at (.+)$/.exec(res.message)
+    expect(m, res.message).not.toBeNull()
+    const file = m![1]!
+    cleanup.push(path.dirname(file))
+    expect(await fs.readFile(file, 'utf8')).toBe(`draft for ${code}`)
+  })
+
+  it('keeps the draft when the editor process is killed by SIGTERM directly', async () => {
+    const res = await editInExternalEditor({
+      env: { EDITOR: await fakeEditor(`printf 'term draft' > "$1"; kill -TERM $$`) },
+    })
+    expect(res.status).toBe('failed')
+    if (res.status !== 'failed') return
+    expect(res.message).toMatch(/signal SIGTERM; draft kept at /)
+    cleanup.push(path.dirname(/draft kept at (.+)$/.exec(res.message)![1]!))
   })
 
   it('is listed in help and autosuggest, and is refused outside the TUI', async () => {

@@ -2,7 +2,15 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { Context } from 'cordis'
 import { afterEach, describe, expect, it } from 'vitest'
-import { applyWorktreeChanges, runHardenedGit, runHardenedWorktreeGit, WorkspaceService } from '@kreeya/workspace'
+import {
+  applyWorktreeChanges,
+  hideSkillDirsInWorktree,
+  materializeSkillView,
+  runHardenedGit,
+  runHardenedWorktreeGit,
+  WorkspaceService,
+} from '@kreeya/workspace'
+import { NonoCliSandbox, reachableSkillDirs } from '@kreeya/sandbox-nono'
 import { CheckpointManager } from '@kreeya/daemon'
 
 const SCRATCH_BASE = path.join(import.meta.dirname, '..', '..', '.scratch')
@@ -92,5 +100,114 @@ describe('Skill dirs are kept out of sandbox-writable worktrees (works without L
       await ws.cleanup()
     }
     expect(await fs.lstat(skillViewDir).catch(() => null)).toBeNull()
+  })
+
+  it('read-only session on the user checkout leaves skills in place and is not vouched for', async () => {
+    const repo = await repoWithSkills()
+    const home = await fs.mkdtemp(path.join(SCRATCH_BASE, 'kreeya-skilldirs-home-'))
+    dirs.push(repo, home)
+    const ws = await WorkspaceService.provision(new Context(), {
+      kreeyaHome: home,
+      sessionId: 'ro',
+      repoRoot: repo,
+      mode: 'readonly',
+    })
+    try {
+      // Never deletes from the user's checkout...
+      expect(await fs.readFile(path.join(repo, '.agents', 'skills', 'audit', 'SKILL.md'), 'utf8')).toContain('Audit')
+      // ...so the sandbox must not treat it as hidden.
+      expect(ws.paths.skillDirsHidden).toBe(false)
+      expect(reachableSkillDirs(ws.paths.worktreePath).sort()).toEqual(['.agents/skills', '.kreeya/skills'])
+    } finally {
+      await ws.cleanup()
+    }
+  })
+
+  it('sandbox refuses to run commands where skill dirs are reachable and not hidden', async () => {
+    const repo = await repoWithSkills()
+    const scratch = await fs.mkdtemp(path.join(SCRATCH_BASE, 'kreeya-skilldirs-sbx-'))
+    dirs.push(repo, scratch)
+    const sandbox = new NonoCliSandbox(new Context())
+    const res = await sandbox.run({
+      sessionId: 'guard',
+      command: 'cat .agents/skills/audit/SKILL.md',
+      scratchRoot: scratch,
+      worktreeDir: repo,
+      readOnlyWorktree: true,
+      parentGitDir: path.join(repo, '.git'),
+      allowDomains: [],
+      memoryLimitMb: 512,
+      timeoutMs: 10_000,
+      maxOutputBytes: 65_536,
+      skillDirsHidden: false,
+    })
+    expect(res.code).toBe(126)
+    expect(res.stdout).toBe('')
+    expect(res.stderr).toMatch(/\[sandbox:skills\] Refused to run/)
+    // A skill dir reached through a symlinked parent counts too (it is what the shell sees).
+    await fs.rm(path.join(repo, '.agents'), { recursive: true, force: true })
+    await fs.rm(path.join(repo, '.kreeya'), { recursive: true, force: true })
+    const elsewhere = path.join(scratch, 'elsewhere')
+    await fs.mkdir(path.join(elsewhere, 'skills'), { recursive: true })
+    await fs.symlink(elsewhere, path.join(repo, '.agents'))
+    expect(reachableSkillDirs(repo)).toEqual(['.agents/skills'])
+  })
+
+  it('never follows a symlinked parent component when hiding (H2) and backs up local edits', async () => {
+    const repo = await repoWithSkills()
+    const outside = await fs.mkdtemp(path.join(SCRATCH_BASE, 'kreeya-skilldirs-outside-'))
+    const backups = await fs.mkdtemp(path.join(SCRATCH_BASE, 'kreeya-skilldirs-bak-'))
+    dirs.push(repo, outside, backups)
+    const gitDir = path.join(repo, '.git')
+
+    // `.kreeya -> outside`: hiding must leave outside/skills (and the link) untouched.
+    await fs.mkdir(path.join(outside, 'skills', 'victim'), { recursive: true })
+    await fs.writeFile(path.join(outside, 'skills', 'victim', 'keep.txt'), 'precious\n')
+    await fs.rm(path.join(repo, '.kreeya'), { recursive: true, force: true })
+    await fs.symlink(outside, path.join(repo, '.kreeya'))
+    // Locally modified + untracked content under a real skill dir is moved, not deleted.
+    await fs.appendFile(path.join(repo, '.agents', 'skills', 'audit', 'SKILL.md'), 'local edit\n')
+    await fs.writeFile(path.join(repo, '.agents', 'skills', 'audit', 'notes.md'), 'untracked\n')
+
+    const res = await hideSkillDirsInWorktree(gitDir, repo, backups)
+    expect(await fs.readFile(path.join(outside, 'skills', 'victim', 'keep.txt'), 'utf8')).toBe('precious\n')
+    expect((await fs.lstat(path.join(repo, '.kreeya'))).isSymbolicLink()).toBe(true)
+    expect(await fs.lstat(path.join(repo, '.agents', 'skills')).catch(() => null)).toBeNull()
+    expect(res.backedUp).toHaveLength(1)
+    const bak = path.join(res.backedUp[0]!.to, 'audit')
+    expect(await fs.readFile(path.join(bak, 'SKILL.md'), 'utf8')).toContain('local edit')
+    expect(await fs.readFile(path.join(bak, 'notes.md'), 'utf8')).toBe('untracked\n')
+  })
+
+  it('removes unmodified skill dirs without a backup', async () => {
+    const repo = await repoWithSkills()
+    const backups = await fs.mkdtemp(path.join(SCRATCH_BASE, 'kreeya-skilldirs-bak-'))
+    dirs.push(repo, backups)
+    const res = await hideSkillDirsInWorktree(path.join(repo, '.git'), repo, backups)
+    expect(res.backedUp).toEqual([])
+    expect(await fs.lstat(path.join(repo, '.agents', 'skills')).catch(() => null)).toBeNull()
+    expect(await fs.lstat(path.join(repo, '.kreeya', 'skills')).catch(() => null)).toBeNull()
+    expect(await fs.readdir(backups)).toEqual([])
+  })
+
+  it('skill view fails closed on git errors and is stable under concurrent provisioning', async () => {
+    const repo = await repoWithSkills()
+    const home = await fs.mkdtemp(path.join(SCRATCH_BASE, 'kreeya-skilldirs-view-'))
+    dirs.push(repo, home)
+    const gitDir = path.join(repo, '.git')
+    const view = path.join(home, 'skill-views', 's1')
+
+    await expect(materializeSkillView(gitDir, repo, view, 'no-such-ref')).rejects.toThrow()
+    expect(await fs.lstat(view).catch(() => null)).toBeNull()
+
+    await Promise.all(Array.from({ length: 6 }, () => materializeSkillView(gitDir, repo, view, 'HEAD')))
+    const file = path.join(view, '.kreeya', 'skills', 'audit', 'SKILL.md')
+    expect(await fs.readFile(file, 'utf8')).toContain('# Audit Skill')
+    const ino = (await fs.stat(file)).ino
+    // Re-materializing the same ref leaves the existing view in place (no window where it is gone).
+    await materializeSkillView(gitDir, repo, view, 'HEAD')
+    expect((await fs.stat(file)).ino).toBe(ino)
+    const leftovers = (await fs.readdir(path.dirname(view))).filter((n) => /\.(tmp|old)-|\.lock$/.test(n))
+    expect(leftovers).toEqual([])
   })
 })

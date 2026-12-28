@@ -2,7 +2,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { afterEach, describe, expect, it } from 'vitest'
-import { formatPushPreview, preparePushPreview } from '@kreeya/daemon'
+import { executeHardenedPush, formatPushPreview, preparePushPreview } from '@kreeya/daemon'
 
 const SCRATCH_BASE = path.join(import.meta.dirname, '..', '..', '.scratch')
 
@@ -156,5 +156,87 @@ describe('/push preview: exact commit range and history-wide secret scan', () =>
     expect(pemWarning).not.toContain('deleted later')
 
     expect(formatPushPreview(preview)).toContain('still in pushed history')
+  })
+
+  it('pushes only the reviewed commit even if the branch advances after the preview', async () => {
+    const fx = await makeFixture({ pushMain: true })
+    cleanups.push(fx.base)
+
+    const s = addSessionWorktree(fx, 'race', 'main')
+    await commitFile(s.worktreePath, 'reviewed.ts', 'r\n', 'reviewed commit')
+    const reviewedSha = git(s.worktreePath, ['rev-parse', 'HEAD'])
+
+    const preview = await preparePushPreview({ repoRoot: fx.repo, ...s, targetBranch: 'review/race' })
+    expect(preview.sourceSha).toBe(reviewedSha)
+    expect(formatPushPreview(preview).split('\n')[0]).toContain(reviewedSha.slice(0, 12))
+
+    // A new, unreviewed commit lands on the session branch between preview and approval.
+    await commitFile(s.worktreePath, 'unreviewed.ts', 'u\n', 'unreviewed commit')
+    const newerSha = git(s.worktreePath, ['rev-parse', 'HEAD'])
+    expect(newerSha).not.toBe(reviewedSha)
+
+    await executeHardenedPush({
+      worktreePath: s.worktreePath,
+      worktreeGitDir: s.worktreeGitDir,
+      sourceSha: preview.sourceSha,
+      targetBranch: 'review/race',
+    })
+    expect(git(fx.remote, ['rev-parse', 'refs/heads/review/race'])).toBe(reviewedSha)
+  })
+
+  it('fails closed when a git step of the preview fails', async () => {
+    const fx = await makeFixture({ pushMain: true })
+    cleanups.push(fx.base)
+
+    const s = addSessionWorktree(fx, 'broken', 'main')
+    await commitFile(s.worktreePath, 'x.ts', 'x\n', 'session x')
+
+    // The remote URL lookup (repoRoot) still works, but every worktree-pinned git step fails.
+    const bogusGitDir = path.join(fx.base, 'not-a-git-dir')
+    await fs.mkdir(bogusGitDir, { recursive: true })
+    await expect(
+      preparePushPreview({
+        repoRoot: fx.repo,
+        ...s,
+        worktreeGitDir: bogusGitDir,
+        targetBranch: 'main',
+      }),
+    ).rejects.toThrow(/Cannot build a complete push preview \(.+\): .*refusing to push/s)
+
+    // An unreachable remote is no longer silently tolerated either.
+    git(fx.repo, ['remote', 'set-url', 'origin', path.join(fx.base, 'missing-remote.git')])
+    await expect(
+      preparePushPreview({ repoRoot: fx.repo, ...s, targetBranch: 'main' }),
+    ).rejects.toThrow(/Cannot build a complete push preview \(ls-remote\): .*refusing to push/s)
+  })
+
+  it('lists commits hidden only by a stale local remote-tracking ref and warns about their secrets', async () => {
+    const fx = await makeFixture({ pushMain: true })
+    cleanups.push(fx.base)
+
+    // Publish `feature` with a .env commit, fetch so refs/remotes/origin/feature exists locally.
+    git(fx.repo, ['checkout', '-q', '-b', 'feature'])
+    const envCommit = await commitFile(fx.repo, '.env', 'SECRET=hunter2\n', 'add env on feature')
+    git(fx.repo, ['push', '-q', 'origin', 'feature'])
+    git(fx.repo, ['checkout', '-q', 'main'])
+    git(fx.repo, ['fetch', '-q', 'origin'])
+    expect(git(fx.repo, ['rev-parse', '--verify', 'refs/remotes/origin/feature'])).toBeTruthy()
+
+    // The branch is deleted on the remote; the local tracking ref is NOT pruned.
+    git(fx.remote, ['update-ref', '-d', 'refs/heads/feature'])
+    expect(git(fx.repo, ['rev-parse', '--verify', 'refs/remotes/origin/feature'])).toBeTruthy()
+
+    const s = addSessionWorktree(fx, 'stale', 'feature')
+    const sessionCommit = await commitFile(s.worktreePath, 'session.ts', 's\n', 'session commit')
+
+    const preview = await preparePushPreview({ repoRoot: fx.repo, ...s, targetBranch: 'review/stale' })
+    expect(preview.diverged).toBe(false)
+    expect(preview.commitCount).toBe(2)
+    expect(preview.commits.map((c) => c.split(' ')[0])).toEqual([sessionCommit, envCommit])
+    expect(preview.commits.join('\n')).not.toContain('initial commit')
+    expect([...preview.changedFiles].sort()).toEqual(['.env', 'session.ts'])
+    const envWarning = preview.warnings.find((w) => w.includes('.env'))
+    expect(envWarning).toBeDefined()
+    expect(envWarning).toContain(`introduced in ${envCommit} add env on feature`)
   })
 })

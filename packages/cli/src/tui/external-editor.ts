@@ -89,6 +89,35 @@ export function discardBufferedStdin(stdin: NodeJS.ReadStream = process.stdin): 
   }
 }
 
+/** Signals whose default action does NOT terminate the process (stop/continue/ignore). */
+const NON_TERMINATING_SIGNALS = new Set([
+  'SIGCHLD',
+  'SIGCLD',
+  'SIGCONT',
+  'SIGSTOP',
+  'SIGTSTP',
+  'SIGTTIN',
+  'SIGTTOU',
+  'SIGURG',
+  'SIGWINCH',
+  'SIGINFO',
+])
+
+/**
+ * Maps a shell's conventional `128 + n` exit status back to the terminating signal that killed
+ * the editor (e.g. 129 SIGHUP, 130 SIGINT, 137 SIGKILL, 143 SIGTERM). The editor runs under
+ * `/bin/sh -c`, so a signal death is often reported as an exit code rather than `signal`.
+ * Returns null for ordinary exit codes and for non-terminating signals.
+ */
+export function signalFromExitCode(code: number | null): NodeJS.Signals | null {
+  if (code === null || code <= 128 || code > 128 + 64) return null
+  const num = code - 128
+  for (const [name, value] of Object.entries(os.constants.signals)) {
+    if (value === num && !NON_TERMINATING_SIGNALS.has(name)) return name as NodeJS.Signals
+  }
+  return null
+}
+
 const TERMINAL_SIGNALS = ['SIGINT', 'SIGQUIT'] as const
 type TerminalSignal = (typeof TERMINAL_SIGNALS)[number]
 
@@ -157,8 +186,9 @@ export async function editInExternalEditor(opts: ExternalEditorOptions = {}): Pr
     if (res.error) {
       return { status: 'failed', editor, message: `Could not start editor "${editor}": ${res.error.message}` }
     }
-    // Killed by a signal — directly, or reported by the wrapping shell as 128+SIGINT/SIGQUIT.
-    const signal = res.signal ?? (res.code === 130 ? 'SIGINT' : res.code === 131 ? 'SIGQUIT' : null)
+    // Killed by a signal — directly, or reported by the wrapping shell as 128 + <signal number>
+    // (SIGHUP when the terminal closes, SIGTERM/SIGKILL from another process, SIGINT, ...).
+    const signal = res.signal ?? signalFromExitCode(res.code)
     if (signal) {
       // Not a deliberate `:cq`-style abort: don't throw away a draft that has content.
       const draft = await fs.readFile(file, 'utf8').catch(() => '')
