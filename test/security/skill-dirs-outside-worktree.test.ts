@@ -11,6 +11,7 @@ import {
   WorkspaceService,
 } from '@kreeya/workspace'
 import { NonoCliSandbox, reachableSkillDirs } from '@kreeya/sandbox-nono'
+import { formatSkillBackupNotice } from '@kreeya/cli'
 import { CheckpointManager } from '@kreeya/daemon'
 
 const SCRATCH_BASE = path.join(import.meta.dirname, '..', '..', '.scratch')
@@ -262,6 +263,48 @@ describe('Skill dirs are kept out of sandbox-writable worktrees (works without L
     expect(res.backedUp).toEqual([])
     // Not deleted, but still reachable through the link, so the sandbox must refuse to run.
     expect(reachableSkillDirs(repo)).toContain('.kreeya/skills')
+  })
+
+  it('records skill backups on the workspace when a scratch worktree had local skill edits (finding 6)', async () => {
+    const repo = await repoWithSkills()
+    const home = await fs.mkdtemp(path.join(SCRATCH_BASE, 'kreeya-skilldirs-home-'))
+    dirs.push(repo, home)
+    const first = await WorkspaceService.provision(new Context(), {
+      kreeyaHome: home,
+      sessionId: 'edits',
+      repoRoot: repo,
+      mode: 'root',
+    })
+    expect(first.paths.skillDirBackups).toEqual([])
+    // A skill edit reappears in the worktree before the session is resumed.
+    const edited = path.join(first.paths.worktreePath, '.agents', 'skills', 'audit')
+    await fs.mkdir(edited, { recursive: true })
+    await fs.writeFile(path.join(edited, 'SKILL.md'), '# Audit Skill\nmy local edit\n')
+
+    // Each WorkspaceService registers itself on its own Context.
+    const resumed = await WorkspaceService.provision(new Context(), {
+      kreeyaHome: home,
+      sessionId: 'edits',
+      repoRoot: repo,
+      mode: 'root',
+      existingWorktreePath: first.paths.worktreePath,
+    })
+    try {
+      expect(resumed.paths.skillDirBackups).toHaveLength(1)
+      const { to } = resumed.paths.skillDirBackups[0]!
+      expect(await fs.readFile(path.join(to, 'audit', 'SKILL.md'), 'utf8')).toContain('my local edit')
+      expect(path.relative(resumed.paths.scratchRoot, to).startsWith('..')).toBe(true)
+      expect(await fs.lstat(path.join(resumed.paths.worktreePath, '.agents', 'skills')).catch(() => null)).toBeNull()
+
+      const notice = formatSkillBackupNotice(resumed.paths.skillDirBackups)
+      expect(notice).toContain('Moved 1 skill folder')
+      expect(notice).toContain(to)
+      expect(notice).toContain('Nothing was deleted')
+      expect(formatSkillBackupNotice([])).toBeNull()
+      expect(formatSkillBackupNotice(undefined)).toBeNull()
+    } finally {
+      await resumed.cleanup()
+    }
   })
 
   it('removes unmodified skill dirs without a backup', async () => {

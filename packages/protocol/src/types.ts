@@ -151,6 +151,12 @@ export const SessionStateSchema = z.object({
     sessionBlocks: z.number().int().min(0),
   }),
   approvedSkills: z.array(ApprovedSkillPinSchema),
+  /**
+   * Skill dirs whose on-disk contents differed from git when this session's worktree was last
+   * provisioned. They were moved here (not deleted) so they stay out of sandboxed shells.
+   * Reset on every provisioning, so it only ever describes the latest start/resume.
+   */
+  skillDirBackups: z.array(z.object({ from: z.string(), to: z.string() })).optional(),
   status: z.enum(['idle', 'running', 'draining', 'interrupted', 'closed']),
   updatedAt: z.string(),
 })

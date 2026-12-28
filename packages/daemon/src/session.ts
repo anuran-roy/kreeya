@@ -1920,6 +1920,7 @@ export class ManagedSession {
           scratchPath: workspace.paths.scratchRoot,
           branch: opts.rehydratedState.branch ?? workspace.paths.sessionBranch,
           baseBranch: opts.rehydratedState.baseBranch ?? workspace.paths.baseBranch,
+          skillDirBackups: workspace.paths.skillDirBackups,
           status: 'idle',
           updatedAt: new Date().toISOString(),
         }
@@ -1939,6 +1940,7 @@ export class ManagedSession {
           turnCount: 0,
           breaker: { consecutiveBlocks: 0, sessionBlocks: 0 },
           approvedSkills: [],
+          skillDirBackups: workspace.paths.skillDirBackups,
           status: 'idle',
           updatedAt: new Date().toISOString(),
         }

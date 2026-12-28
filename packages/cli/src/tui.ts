@@ -30,6 +30,7 @@ import {
   ExternalEditorResult,
   resolveEditorCommand,
 } from './tui/external-editor'
+import { formatSkillBackupNotice } from './tui/skill-backups'
 import { HistoryEntry, PromptHistoryNavigator } from './tui/history-navigator'
 import {
   ApprovalModalData,
@@ -1745,6 +1746,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       `Revoked tampered skills on resume: ${opts.tamperedSkills.join(', ')} (re-inspect via /skills).`,
     )
   }
+  const initialSkillBackupNotice = formatSkillBackupNotice(opts.session.skillDirBackups)
+  if (initialSkillBackupNotice) appendTranscript('error', initialSkillBackupNotice)
 
   const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
   const reducedMotion = process.env.REDUCED_MOTION === '1' || process.env.NO_COLOR === '1'
@@ -2166,6 +2169,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         text: `Revoked tampered skills on resume: ${tamperedSkills.join(', ')} (re-inspect via /skills).`,
       })
     }
+    const skillBackupNotice = formatSkillBackupNotice(nextState.skillDirBackups)
+    if (skillBackupNotice) appendToTab(tab, { role: 'error', text: skillBackupNotice })
     if (isOnScreen) {
       syncLoaderToActiveTab()
       syncModalsToActiveTab()
