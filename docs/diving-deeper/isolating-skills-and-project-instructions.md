@@ -10,7 +10,14 @@ Repository skills (`SKILL.md`) and instruction files (`AGENTS.md`, `CLAUDE.md`) 
 
 `SessionSkillsService.scanAtUserTurn()` runs only at human turn boundaries or on explicit `/skills refresh`, never between autonomous tool calls. Any skill written into the worktree mid-turn remains invisible to the model until the next human turn, where it appears in the host UI's `pending` list.
 
-Approving a skill happens strictly over `kreeyad.sock` via `enableByUser(skillId, expectedSha256, currentTurn)`. Requiring `expectedSha256` closes TOCTOU races between inspection and approval. On every `load_skill(skillId)` call, `readApprovedSkill` recomputes the full-directory SHA-256 digest (`hashResolvedSkillDir`) and revokes the skill immediately if any file or bundled asset changed.
+Approving a skill happens strictly over `kreeyad.sock`. Running `/approve <skill-id>` inspects the pending skill (`inspectPendingSkill`), previews the full `SKILL.md` contents and every other file in the skill folder (noting how many extra files are withheld from the model), and requires explicit interactive confirmation before calling `enableByUser(skillId, expectedSha256, currentTurn)`. Requiring `expectedSha256` closes TOCTOU races between inspection and approval. On every `load_skill(skillId)` call, `readApprovedSkill` recomputes the full-directory SHA-256 digest (`hashResolvedSkillDir`), revokes the skill immediately if any file or bundled asset changed, and appends a notice if extra files were withheld.
+
+### Enforcing skill adherence without breaking KV caching
+
+- **YAML description parsing:** `parseSkillFrontmatterDescription` parses single-line, quoted, literal (`|`, `|-`, `|+`), folded (`>`, `>-`, `>+`), and indented multi-line YAML descriptions up to 1024 characters.
+- **Prompt placement & sub-agent inheritance:** Skills approved at session start (`approvedAtTurn === 0`) are listed with their `id`, `description`, withheld extra-file count, and adherence rule (check for a match before acting, call `load_skill` first, follow steps in order, and state which step was skipped and why) in the initial `systemPrefix`. Skills approved mid-session are announced at the tail (`tailContext`) without mutating `systemPrefix`. Sub-agents inherit the same approved skill list. Unapproved skills are never exposed.
+- **Untrimmed & compaction-safe `load_skill`:** `load_skill` outputs are never truncated or trimmed by `trimHistoryToTokenBudget`, and previously loaded skills are restored verbatim after both `/compact` and in-turn overflow compaction.
+- **Single route (`load_skill` only):** Both `SessionToolsService` (`read`, `edit`, `writeFile`, `glob`, `grep`) and `NonoCliSandbox` (`filesystem.deny` on `$WORKDIR/.kreeya/skills` and `$WORKDIR/.agents/skills`) block direct access to skill directories.
 
 ### Supporting `npx skills` with boundary-confined symlinks
 
@@ -27,8 +34,9 @@ Host-side `@path` import expansion is disabled so untrusted repo files cannot co
 ### Scanning and approving skills (`SessionSkillsService`)
 
 - `scanAtUserTurn()` — Re-verifies approved pins (revoking tampered ones) and stages unapproved skills in `pending`.
-- `enableByUser(skillId, expectedSha256, currentTurn)` — Verifies live SHA-256 matches `expectedSha256`, persists the pin to `session.json`, and queues a tail notice.
-- `readApprovedSkill(skillId)` — Re-verifies SHA-256 and returns `SKILL.md` text for the host `load_skill` tool.
+- `inspectPendingSkill(skillId)` — Verifies live SHA-256 and returns `SKILL.md` plus the sorted list of other files in the skill directory.
+- `enableByUser(skillId, expectedSha256, currentTurn)` — Verifies live SHA-256 matches `expectedSha256`, persists the pin to `session.json`, and queues a tail notice for mid-session approvals.
+- `readApprovedSkill(skillId)` — Re-verifies SHA-256 and returns `SKILL.md` text (plus withheld extra-file count notice if applicable) for the host `load_skill` tool.
 
 ### Scanning ambient and nested instructions (`SessionInstructionsService`)
 

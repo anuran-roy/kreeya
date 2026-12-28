@@ -7,6 +7,8 @@ export const PendingSkillSummarySchema = z.object({
   sha256: z.string(),
   source: SkillSourceSchema,
   description: z.string(),
+  extraFiles: z.array(z.string()).optional(),
+  extraFileCount: z.number().int().min(0).optional(),
 })
 
 export type PendingSkillSummary = z.infer<typeof PendingSkillSummarySchema>
@@ -46,6 +48,9 @@ export const IpcRequestSchema = z.discriminatedUnion('op', [
     op: z.literal('create_session'),
     repoRoot: z.string(),
     sessionId: z.string().optional(),
+    branch: z.string().optional(),
+    ephemeralTrust: z.boolean().optional(),
+    autoApproveInSandbox: z.boolean().optional(),
   }),
   z.object({ op: z.literal('list_sessions') }),
   z.object({

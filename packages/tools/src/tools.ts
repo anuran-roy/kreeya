@@ -32,6 +32,16 @@ function isInsideOrEqual(target: string, root: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
 }
 
+function isBlockedSkillPath(relFromWorktree: string): boolean {
+  const norm = relFromWorktree.replace(/\\/g, '/').replace(/^\.\//, '')
+  return (
+    norm === '.kreeya/skills' ||
+    norm.startsWith('.kreeya/skills/') ||
+    norm === '.agents/skills' ||
+    norm.startsWith('.agents/skills/')
+  )
+}
+
 export class SessionToolsService extends Service {
   static readonly inject = ['execPolicy', 'sandbox', 'workspace'] as const
 
@@ -79,9 +89,18 @@ export class SessionToolsService extends Service {
       throw new Error(`Path escapes worktree boundary: ${relOrAbs}`)
     }
 
+    // Block all file-tool access (read & write) to .kreeya/skills and .agents/skills so
+    // load_skill is the only route to approved skills (and only SKILL.md is ever exposed).
+    const relFromWorktree = path.relative(worktreeRoot, resolved)
+    const candidateRelFromWorktree = path.relative(worktreeRoot, candidate)
+    if (isBlockedSkillPath(relFromWorktree) || isBlockedSkillPath(candidateRelFromWorktree)) {
+      throw new Error(
+        `Access to skill directory "${relOrAbs}" is blocked; use load_skill("<skillId>") to read approved skills (only SKILL.md is accessible).`,
+      )
+    }
+
     if (forWrite) {
       // Block writes to git control files (.git, .git/*, .gitattributes, .gitmodules)
-      const relFromWorktree = path.relative(worktreeRoot, resolved)
       const segments = relFromWorktree.split(path.sep).filter(Boolean)
       const leaf = segments[segments.length - 1]
       if (
@@ -190,6 +209,7 @@ export class SessionToolsService extends Service {
         if (entry.name === '.git' || entry.name === 'node_modules') continue
         const full = path.join(dir, entry.name)
         const rel = path.relative(worktreeRoot, full)
+        if (isBlockedSkillPath(rel)) continue
         if (entry.isDirectory()) {
           await walk(full)
         } else if (entry.isFile() && regex.test(rel)) {
@@ -227,7 +247,9 @@ export class SessionToolsService extends Service {
       const entries = await fs.readdir(real, { withFileTypes: true }).catch(() => [])
       for (const entry of entries) {
         if (entry.name === '.git' || entry.name === 'node_modules') continue
-        await walk(path.join(real, entry.name))
+        const nextPath = path.join(real, entry.name)
+        if (isBlockedSkillPath(path.relative(worktreeRoot, nextPath))) continue
+        await walk(nextPath)
       }
     }
 
@@ -292,19 +314,52 @@ export class SessionToolsService extends Service {
     return sha
   }
 
-  async gitCommit(message: string, cwd = this.ctx.workspace.paths.worktreePath): Promise<string> {
+  async gitCommit(
+    message: string,
+    cwd = this.ctx.workspace.paths.worktreePath,
+  ): Promise<{ sha: string; branch: string }> {
     if (this.opts.readOnly) {
       throw new Error('Mutating git tools are stripped in readonly mode')
     }
     await this.runWtGit(cwd, ['add', '-A', '--', '.'])
     await this.runWtGit(cwd, ['reset', '-q', '--', 'node_modules']).catch(() => {})
+    // Also unstage any symlinked workspace package node_modules
+    try {
+      const { stdout: staged } = await this.runWtGit(cwd, ['diff', '--cached', '--name-only'])
+      const nmPaths = staged
+        .split('\n')
+        .map((s) => s.trim())
+        .filter((p) => p === 'node_modules' || p.endsWith('/node_modules'))
+      if (nmPaths.length > 0) {
+        await this.runWtGit(cwd, ['reset', '-q', '--', ...nmPaths]).catch(() => {})
+      }
+    } catch {
+      // Ignore
+    }
+
+    // Use the user's configured git name and email from the host repo/global config
+    const repoRoot = this.ctx.workspace.paths.repoRoot
+    const userName = await runHardenedGit(repoRoot, ['config', '--get', 'user.name'])
+      .then((r) => r.stdout.trim())
+      .catch(() => '')
+    const userEmail = await runHardenedGit(repoRoot, ['config', '--get', 'user.email'])
+      .then((r) => r.stdout.trim())
+      .catch(() => '')
+
+    const authorName = userName || 'kreeya'
+    const authorEmail = userEmail || 'kreeya@local'
+
     await this.runWtGit(cwd, ['commit', '-m', message], {
-      GIT_AUTHOR_NAME: 'kreeya',
-      GIT_AUTHOR_EMAIL: 'kreeya@local',
-      GIT_COMMITTER_NAME: 'kreeya',
-      GIT_COMMITTER_EMAIL: 'kreeya@local',
+      GIT_AUTHOR_NAME: authorName,
+      GIT_AUTHOR_EMAIL: authorEmail,
+      GIT_COMMITTER_NAME: authorName,
+      GIT_COMMITTER_EMAIL: authorEmail,
     })
-    return this.gitHeadSha(cwd)
+    const sha = await this.gitHeadSha(cwd)
+    const branch = await this.runWtGit(cwd, ['symbolic-ref', '--short', '-q', 'HEAD'])
+      .then((r) => r.stdout.trim())
+      .catch(() => this.ctx.workspace.paths.sessionBranch ?? 'HEAD')
+    return { sha, branch }
   }
 
   async shell(
@@ -332,6 +387,8 @@ export class SessionToolsService extends Service {
       worktreeDir: this.ctx.workspace.paths.worktreePath,
       readOnlyWorktree: this.opts.readOnly,
       parentGitDir: this.ctx.workspace.paths.parentGitDir,
+      worktreeGitDir: this.ctx.workspace.paths.worktreeGitDir,
+      gitViewDir: this.ctx.workspace.paths.gitViewDir,
       extraReadPaths: this.ctx.workspace.paths.extraReadPaths,
       allowDomains: cfg.security.allowDomains,
       memoryLimitMb: cfg.security.memoryLimitMb,
@@ -341,11 +398,8 @@ export class SessionToolsService extends Service {
     })
 
     if (exec.code !== 0 && /\bgit\s+push\b/.test(req.command)) {
-      const domainsSummary =
-        cfg.security.allowDomains.length === 0
-          ? 'none (--block-net)'
-          : cfg.security.allowDomains.join(', ')
-      const hint = `\n[sandbox:network] git push failed inside the nono network sandbox (security.allowDomains: ${domainsSummary}). To permit pushing, add your git remote host (e.g. "github.com") to security.allowDomains in ~/.kreeya/config.json.`
+      const hint =
+        '\n[sandbox:git] git push is not permitted inside the sandbox (.git is read-only). Ask the user to run /push from Kreeya instead.'
       return {
         decision,
         exec: {

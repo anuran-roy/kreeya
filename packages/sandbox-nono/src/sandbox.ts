@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import { ChildProcess, execFileSync, spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -12,11 +13,13 @@ declare module 'cordis' {
 
 export interface NonoShellSpec {
   sessionId: string
-  command: string // Executed via /bin/sh -c INSIDE nono (never on host shell)
+  command: string // Executed via shell -c INSIDE nono (never on host shell)
   scratchRoot: string // ~/.kreeya/scratch/<session-id> (RW)
   worktreeDir: string // Working directory (RW for root/isolated-write; RO for readonly sub-agent)
   readOnlyWorktree?: boolean
-  parentGitDir: string // <repo>/.git (mounted READ-ONLY)
+  parentGitDir: string // <repo>/.git (NEVER mounted wholesale; only objects/refs/packed-refs/HEAD)
+  worktreeGitDir?: string // <repo>/.git/worktrees/<name> (mounted READ-ONLY)
+  gitViewDir?: string // Host-owned read-only git common-dir view outside scratchRoot
   extraReadPaths?: string[] // Additional host paths mounted READ-ONLY (e.g. repo node_modules)
   allowDomains: string[]
   memoryLimitMb: number
@@ -35,28 +38,95 @@ export interface ExecResult {
 
 export interface NonoCliSandboxOptions {
   nonoBin?: string
-  supportsDenyFlag?: boolean
   supportsMemoryFlag?: boolean
+}
+
+function createNoTmpNonoProfile(isLinux: boolean): string {
+  const profilePath = path.join(
+    os.tmpdir(),
+    `kreeya-nono-profile-${process.pid}-${crypto.randomUUID().slice(0, 8)}.json`,
+  )
+  const writeFiles = isLinux
+    ? ['/dev/null', '/dev/zero', '/dev/full', '/dev/tty', '/dev/stdout', '/dev/stderr']
+    : [
+        '/dev/null',
+        '/dev/zero',
+        '/dev/full',
+        '/dev/tty',
+        '/dev/stdout',
+        '/dev/stderr',
+        '/dev/random',
+        '/dev/urandom',
+        '/dev/dtracehelper',
+      ]
+  const writeDirs = isLinux ? ['/dev/fd', '/dev/pts', '/proc/self/fd'] : ['/dev/fd']
+  const profile = {
+    meta: { name: 'kreeya-sandbox', version: '1.0.0' },
+    extends: 'default',
+    groups: {
+      exclude: ['system_write_macos', 'system_write_linux'],
+    },
+    filesystem: {
+      write_file: writeFiles.filter((p) => fs.existsSync(p)),
+      write: writeDirs.filter((p) => fs.existsSync(p)),
+      deny: ['$WORKDIR/.kreeya/skills', '$WORKDIR/.agents/skills'],
+    },
+  }
+  fs.writeFileSync(profilePath, `${JSON.stringify(profile, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  })
+  return profilePath
 }
 
 export function buildNonoArgs(
   spec: NonoShellSpec,
-  opts: { isLinux: boolean; supportsDenyFlag: boolean; supportsMemoryFlag?: boolean },
+  opts: {
+    isLinux: boolean
+    supportsMemoryFlag?: boolean
+    profilePath?: string
+  },
 ): string[] {
-  const args: string[] = [
-    'run',
-    '--silent',
-    '--no-diagnostics',
-    '--allow',
-    spec.scratchRoot,
-    '--read',
-    spec.parentGitDir,
-  ]
+  const args: string[] = ['run', '--silent', '--no-diagnostics']
 
-  const seenRo = new Set<string>([spec.parentGitDir])
+  if (opts.profilePath) {
+    args.push('--profile', opts.profilePath, '--workdir', spec.worktreeDir)
+  }
+
+  args.push('--allow', spec.scratchRoot)
+
+  const seenRoDir = new Set<string>()
+  const seenRoFile = new Set<string>()
+  const addRoDir = (p?: string) => {
+    if (!p || seenRoDir.has(p) || !fs.existsSync(p)) return
+    seenRoDir.add(p)
+    args.push('--read', p)
+  }
+  const addRoFile = (p?: string) => {
+    if (!p || seenRoFile.has(p) || !fs.existsSync(p)) return
+    seenRoFile.add(p)
+    args.push('--read-file', p)
+  }
+
+  // Never grant the entire parent .git directory (protects .git/config tokens/remotes).
+  // Grant read access ONLY to the host-owned gitViewDir, objects, refs, packed-refs, HEAD,
+  // and this session's specific worktrees/<name> directory.
+  if (spec.gitViewDir) {
+    addRoDir(spec.gitViewDir)
+  }
+  addRoDir(path.join(spec.parentGitDir, 'objects'))
+  addRoDir(path.join(spec.parentGitDir, 'refs'))
+  addRoFile(path.join(spec.parentGitDir, 'packed-refs'))
+  addRoFile(path.join(spec.parentGitDir, 'HEAD'))
+  if (spec.worktreeGitDir && spec.worktreeGitDir !== spec.parentGitDir) {
+    addRoDir(spec.worktreeGitDir)
+  } else {
+    addRoFile(path.join(spec.parentGitDir, 'index'))
+  }
+
   for (const roPath of spec.extraReadPaths ?? []) {
-    if (!roPath || seenRo.has(roPath)) continue
-    seenRo.add(roPath)
+    if (!roPath || seenRoDir.has(roPath)) continue
+    seenRoDir.add(roPath)
     args.push('--read', roPath)
   }
 
@@ -64,10 +134,6 @@ export function buildNonoArgs(
     args.push('--read', spec.worktreeDir)
   } else {
     args.push('--allow-cwd')
-  }
-
-  if (opts.supportsDenyFlag) {
-    args.push('--deny', path.join(spec.parentGitDir, 'config'))
   }
 
   if (spec.allowDomains.length > 0) {
@@ -83,9 +149,10 @@ export function buildNonoArgs(
   }
 
   // Wrap shell execution via argv inside nono so host never parses the command string.
-  // Set HOME inside the sandboxed child so nono's own $HOME/.local/state/nono does not
-  // overlap --allow <scratchRoot>.
-  args.push('--', '/usr/bin/env', `HOME=${spec.scratchRoot}`, '/bin/sh', '-c', spec.command)
+  // Enable pipefail when supported so failed pipeline stages are never hidden.
+  const shellBin = fs.existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh'
+  const wrappedCommand = `set -o pipefail 2>/dev/null || true\n${spec.command}`
+  args.push('--', '/usr/bin/env', `HOME=${spec.scratchRoot}`, shellBin, '-c', wrappedCommand)
   return args
 }
 
@@ -171,9 +238,9 @@ export class NonoCliSandbox extends Service {
   private readonly isLinux = process.platform === 'linux'
   private readonly activeBySession = new Map<string, Set<number>>()
   private readonly nonoBin: string
-  private readonly supportsDenyFlag: boolean
   private readonly supportsMemoryFlag: boolean
   private readonly toolchainReadPaths: string[]
+  private readonly profilePath: string | undefined
   readonly probe: NonoProbeResult
 
   constructor(ctx: Context, opts: NonoCliSandboxOptions = {}) {
@@ -183,13 +250,20 @@ export class NonoCliSandbox extends Service {
     }
     this.nonoBin = opts.nonoBin ?? 'nono'
     this.probe = probeNonoBinary(this.nonoBin)
-    this.supportsDenyFlag = opts.supportsDenyFlag ?? false
     this.supportsMemoryFlag =
       opts.supportsMemoryFlag ??
       (this.isLinux && this.probe.installed ? probeNonoSupportsMemoryFlag(this.nonoBin) : false)
     this.toolchainReadPaths = detectToolchainReadPaths()
+    this.profilePath = this.probe.installed ? createNoTmpNonoProfile(this.isLinux) : undefined
     this.ctx.effect(() => () => {
       this.killAllActive()
+      if (this.profilePath) {
+        try {
+          fs.rmSync(this.profilePath, { force: true })
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
     })
   }
 
@@ -231,10 +305,15 @@ export class NonoCliSandbox extends Service {
       },
       {
         isLinux: this.isLinux,
-        supportsDenyFlag: this.supportsDenyFlag,
         supportsMemoryFlag: this.supportsMemoryFlag,
+        profilePath: this.profilePath,
       },
     )
+
+    const effectiveGitDir =
+      spec.worktreeGitDir && spec.worktreeGitDir !== spec.parentGitDir
+        ? spec.worktreeGitDir
+        : spec.gitViewDir
 
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH,
@@ -245,6 +324,11 @@ export class NonoCliSandbox extends Service {
       PIP_CACHE_DIR: path.join(cacheDir, 'pip'),
       CARGO_TARGET_DIR: path.join(cacheDir, 'cargo-target'),
       GIT_OPTIONAL_LOCKS: '0',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_WORK_TREE: spec.worktreeDir,
+      ...(effectiveGitDir ? { GIT_DIR: effectiveGitDir } : {}),
+      ...(spec.gitViewDir ? { GIT_COMMON_DIR: spec.gitViewDir } : {}),
     }
 
     return new Promise((resolve, reject) => {

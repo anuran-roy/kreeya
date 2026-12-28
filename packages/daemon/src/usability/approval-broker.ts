@@ -189,6 +189,7 @@ export class ApprovalBrokerService extends Service {
     reason: string
     repoRoot?: string
     isRepoTrusted?: boolean
+    skipAllowlist?: boolean
     signal?: AbortSignal
     timeoutMs?: number
   }): Promise<ApprovalOutcome> {
@@ -200,6 +201,7 @@ export class ApprovalBrokerService extends Service {
       })
     }
     if (
+      !params.skipAllowlist &&
       this.hasSessionGrant(params.sessionId, params.tool, params.command, {
         repoRoot: params.repoRoot,
         isRepoTrusted: params.isRepoTrusted,
@@ -255,7 +257,7 @@ export class ApprovalBrokerService extends Service {
         ...info,
         resolve: (decision, denialReason) => {
           cleanup()
-          if (decision === 'allow-session') {
+          if (decision === 'allow-session' && !params.skipAllowlist) {
             let list = this.sessionGrants.get(params.sessionId)
             if (!list) {
               list = []

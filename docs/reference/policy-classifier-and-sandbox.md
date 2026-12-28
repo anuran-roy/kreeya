@@ -58,13 +58,13 @@ Starts a mode `0600` UDS server with `MAX_LINE_BYTES = 32 KiB`, bounded concurre
 
 Exports `NonoCliSandbox` and `buildNonoArgs` (`packages/sandbox-nono/src/sandbox.ts`).
 
-### `buildNonoArgs(spec: NonoShellSpec, opts: { isLinux: boolean; supportsDenyFlag: boolean }): string[]`
+### `buildNonoArgs(spec: NonoShellSpec, opts: { isLinux: boolean; supportsMemoryFlag?: boolean; profilePath?: string }): string[]`
 
-Constructs `nono run` flags (`--silent`, `--no-diagnostics`, `--allow <scratchRoot>`, `--read <parentGitDir>`, `--read <worktreeDir>` when `readOnlyWorktree` else `--allow-cwd`, `--block-net` or `--allow-domain`, `--memory` on Linux, and `-- /usr/bin/env HOME=<scratchRoot> /bin/sh -c <command>`).
+Constructs `nono run` flags (`--silent`, `--no-diagnostics`, `--profile <profilePath> --workdir <worktreeDir>` denying `/tmp`, `$WORKDIR/.kreeya/skills`, and `$WORKDIR/.agents/skills`, `--allow <scratchRoot>`, selective read-only git mounts for `gitViewDir`, `objects`, `refs`, `packed-refs`, `HEAD`, and `worktrees/<name>`, `--read <worktreeDir>` when `readOnlyWorktree` else `--allow-cwd`, `--allow-domain` or `--block-net`, `--memory` on Linux when supported, and `-- /usr/bin/env HOME=<scratchRoot> /bin/bash -c "set -o pipefail ..."`).
 
 ### `NonoCliSandbox` (Cordis Service `'sandbox'`)
 
-- `new NonoCliSandbox(ctx, { nonoBin?, supportsDenyFlag? })` — Throws on unsupported platforms (non-Linux, non-macOS).
+- `new NonoCliSandbox(ctx, { nonoBin?, supportsMemoryFlag? })` — Throws on unsupported platforms (non-Linux, non-macOS). Generates and registers cleanup (`ctx.effect()`) for the host-owned `nono` profile.
 - `run(spec: NonoShellSpec): Promise<ExecResult>` — Spawns detached process group, enforces `maxOutputBytes`, `timeoutMs`, and `AbortSignal`, and tracks PIDs per `sessionId`.
 - `activePidsForSession(sessionId: string): number[]`
 - `killBySession(sessionId: string): void` — Sends `SIGKILL` to `-pid` for every active process group in `sessionId`.

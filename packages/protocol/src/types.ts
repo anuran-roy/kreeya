@@ -105,6 +105,8 @@ export const ApprovedSkillPinSchema = z.object({
   sha256: z.string(),
   source: SkillSourceSchema,
   approvedAtTurn: z.number().int().min(0),
+  description: z.string().optional(),
+  extraFileCount: z.number().int().min(0).optional(),
 })
 
 export type ApprovedSkillPin = z.infer<typeof ApprovedSkillPinSchema>
@@ -130,6 +132,9 @@ export type ReviewVerdict = z.infer<typeof ReviewVerdictSchema>
 export const SessionStateSchema = z.object({
   sessionId: z.string(),
   name: z.string().optional(),
+  branch: z.string().optional(),
+  baseBranch: z.string().optional(),
+  trustedCommit: z.string().optional(),
   parentSessionId: z.string().nullable(),
   rootSessionId: z.string(),
   depth: z.number().int().min(0),

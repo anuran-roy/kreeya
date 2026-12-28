@@ -45,7 +45,7 @@ I have had enough of AI agents or swarms, or whatever you call it, messing up co
 
 ## What makes Kreeya different
 
-- **Sandbox as the default and ONLY choice** - Every shell command runs inside a kernel-enforced `nono` sandbox. Outbound network access is restricted via `security.allowDomains` (defaulting to package registries such as `registry.npmjs.org`, `pypi.org`, and `crates.io`; set `security.allowDomains: []` in `~/.kreeya/config.json` for strict `--block-net`, or add git hosts like `"github.com"` to allow `git push`). **No arbitrary access to external folders outside your current Kreeya workspace.**
+- **Sandbox as the default and ONLY choice** - Every shell command runs inside a kernel-enforced `nono` sandbox. Outbound network access is restricted via `security.allowDomains` (defaulting to package registries such as `registry.npmjs.org`, `pypi.org`, and `crates.io`; set `security.allowDomains: []` in `~/.kreeya/config.json` for strict `--block-net`). Publishing code goes through the host-owned `/push` command with explicit per-push approval. **No arbitrary access to external folders outside your current Kreeya workspace.**
 - **Code lives in worktrees** - Every session runs in an isolated git worktree + scratch root, with file tools strictly confined to the worktree boundary.
 - **Deterministic Rollback** - Built on Cordis (`ctx.isolate()`) with per-turn git checkpoints (`/undo`) and atomic session persistence (yes, I am looking at you, Antigravity 🙄).
 - **Safety classifier model** - A stateless `kreeya-classifier` sits between shell commands and execution (fail-closed in `enforce` mode) that ships by default, and you can bring your own local classifier model (unlike some mis-anthropists 😎).
@@ -70,13 +70,13 @@ Kreeya works with Nono - an agent sandbox, and as such, has relatively limited c
 
 ## Limitations
 
-- **Worktree isolation vs. local dev workflows:** Kreeya requires a git repository and snapshots your current `HEAD` (or uncommitted working state) into a separate detached worktree under `~/.kreeya/scratch/<session-id>/worktree`. It does **not** edit your main checkout in place and does **not** auto-push to remotes. Your IDE, file watchers, and local dev servers running in the main checkout will not see Kreeya's edits until you explicitly run `/apply`. If you edit the same lines in your main repo while a session is active, `/apply` refuses atomically rather than overwriting your work, requiring manual reconciliation.
+- **Worktree isolation vs. local dev workflows:** Kreeya requires a git repository and provisions each root session on its own host-created branch (`kreeya/<session-id>`) in an isolated worktree under `~/.kreeya/scratch/<session-id>/worktree` (optionally based on `--branch <name>`). Empty session branches with no commits are deleted on cleanup/prune. Kreeya does **not** edit your main checkout in place and does **not** auto-push to remotes. Your IDE, file watchers, and local dev servers running in the main checkout will not see Kreeya's edits until you explicitly run `/apply` (or pass `--apply` with `--prompt`). If you edit the same lines in your main repo while a session is active, `/apply` refuses atomically rather than overwriting your work, requiring manual reconciliation.
 
 - **Gitignored files & dependencies in worktrees:** Because worktrees only contain tracked files, local ignored files (such as `.env` or `.npmrc`) are not present unless listed in a `.worktreeinclude` file at the repo root. Root and monorepo workspace `node_modules` are symlinked and mounted read-only into the sandbox; installing new packages inside a session writes only to the session's isolated worktree/cache.
 
-- **Restricted outbound network (`nono`):** By default, `security.allowDomains` permits only package registries (`registry.npmjs.org`, `registry.yarnpkg.com`, `pypi.org`, `crates.io`, etc.). Operations such as `git push`, `gh`, or arbitrary HTTP requests fail inside the sandbox unless you explicitly add those domains to `security.allowDomains` in `~/.kreeya/config.json`.
+- **Restricted outbound network (`nono`):** By default, `security.allowDomains` permits only package registries (`registry.npmjs.org`, `registry.yarnpkg.com`, `pypi.org`, `crates.io`, etc.). Note that `nono --allow-domain` uses CONNECT tunneling without L7 HTTP method filtering (download-only restriction would require a TLS-intercepting MITM CA). Arbitrary HTTP requests fail inside the sandbox unless those domains are explicitly allowlisted in `~/.kreeya/config.json` (set `allowDomains: []` for full `--block-net`). To publish commits to a git remote, use Kreeya's host-owned `/push` command (interactive approval required every time; never a model tool) instead of running `git push` inside the sandbox.
 
-- **Headless (`--prompt`) approval gating:** In non-interactive `--prompt` runs with no attached TUI, any shell command that triggers an interactive `ask` policy decision fails closed (`[policy:no-approval-channel]`) unless its command prefix is pre-approved in a trusted repo's `.kreeya/allowlist.json` or classified low-risk in `enforce` mode.
+- **Headless (`--prompt`) & unattended mode:** In non-interactive `--prompt` runs with no attached TUI, any shell command that triggers an interactive `ask` policy decision fails closed (`[policy:no-approval-channel]`) unless its command prefix is pre-approved in a trusted repo's `.kreeya/allowlist.json`, classified low-risk in `enforce` mode, or run with `--yes-in-sandbox` (which skips approval prompts while keeping `nono` confinement and `hardDeny` rules active). Use `--trust` with `--prompt` to trust a repo for that single run only (saving nothing), and `--apply` to apply worktree changes when the turn succeeds. `/push` and `/approve` remain unavailable in headless/unattended mode.
 
 - **OS & sandbox parity:** Linux (kernel 5.13+, Landlock + seccomp + cgroup v2) and macOS (Seatbelt) only; **Windows is not supported**. On macOS, `nono` does not support cgroup memory caps (`--memory`), so Kreeya relies on wall-clock timeouts, output byte caps, and `-pid` process-group reaping instead. Bare `nono` is intended for local workstations, not multi-tenant cloud isolation.
 
@@ -100,16 +100,19 @@ which kreeya
 # Launch the TUI in any git repository (auto-starts an embedded daemon if needed)
 kreeya
 
+# Base a session on a specific branch (starts untrusted if not the checked-out branch)
+kreeya --branch feature/my-branch
+
 # Resume a previous session (printed automatically on exit)
 kreeya --resume <SESSION_ID>
 
-# Non-interactive one-shot mode
-kreeya --prompt "/status"
+# Non-interactive / unattended one-shot mode (keeps nono sandbox & hardDeny; /push unavailable)
+kreeya --prompt "Fix failing tests" --trust --yes-in-sandbox --apply
 ```
 
 Inside the TUI:
 - Press **`Ctrl+M`** (or `/models`) to pick a provider/model - if an API key is missing, a prompt opens to store it host-only in `~/.kreeya/auth.json` (mode `0600`).
-- Press **`Ctrl+,`** for Settings, **`Ctrl+O`** to toggle thinking & full diffs, **`@`** to reference workspace files, and **`/`** for commands (`/sessions`, `/new`, `/diff`, `/undo`, `/export`, `/help`).
+- Press **`Ctrl+,`** for Settings, **`Ctrl+O`** to toggle thinking & full diffs, **`@`** to reference workspace files, and **`/`** for commands (`/sessions`, `/new`, `/diff`, `/undo`, `/commit`, `/push`, `/apply`, `/approve`, `/export`, `/help`).
 
 To uninstall runtime files and symlinks while keeping `~/.kreeya/sessions/` and your source checkout:
 

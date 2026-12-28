@@ -336,13 +336,84 @@ export interface SessionWorkspacePaths {
   repoRoot: string
   parentGitDir: string
   worktreeGitDir: string
+  gitViewDir: string
   baseSha: string
+  sessionBranch?: string
+  baseBranch?: string
+  isForeignBranch: boolean
   extraReadPaths: string[]
   scratchRoot: string
   worktreePath: string
   tmpDir: string
   cacheDir: string
   readOnly: boolean
+}
+
+/**
+ * Builds a host-owned, read-only git common-dir view outside scratchRoot so sandboxed
+ * commands can run git status/log/diff without ever having read access to `<repo>/.git/config`
+ * (which may contain remote URLs or embedded credentials).
+ */
+export async function buildReadOnlyGitView(
+  parentGitDir: string,
+  gitViewDir: string,
+): Promise<void> {
+  await fs.rm(gitViewDir, { recursive: true, force: true }).catch(() => {})
+  await fs.mkdir(gitViewDir, { recursive: true, mode: 0o700 })
+
+  for (const name of ['objects', 'refs', 'packed-refs', 'HEAD']) {
+    const src = path.join(parentGitDir, name)
+    const exists = await fs.lstat(src).then(() => true).catch(() => false)
+    if (!exists) continue
+    await fs.symlink(src, path.join(gitViewDir, name))
+  }
+
+  // Extract ONLY core.repositoryformatversion and extensions.* from parent .git/config
+  let formatVersion = '0'
+  const extensions: Array<[string, string]> = []
+  const parentConfigPath = path.join(parentGitDir, 'config')
+  try {
+    const { stdout } = await runHardenedGit(parentGitDir, [
+      'config',
+      '--file',
+      parentConfigPath,
+      '--get-regexp',
+      '^(core\\.repositoryformatversion|extensions\\.)',
+    ])
+    for (const rawLine of stdout.split('\n')) {
+      const line = rawLine.trim()
+      if (!line) continue
+      const sp = line.indexOf(' ')
+      if (sp === -1) continue
+      const key = line.slice(0, sp).toLowerCase()
+      const val = line.slice(sp + 1).trim()
+      if (key === 'core.repositoryformatversion' && val) {
+        formatVersion = val
+      } else if (key.startsWith('extensions.')) {
+        const extKey = key.slice('extensions.'.length)
+        if (extKey && val) extensions.push([extKey, val])
+      }
+    }
+  } catch {
+    // Missing config or no matching keys -> use safe defaults
+  }
+
+  const configLines = [
+    '[core]',
+    `\trepositoryformatversion = ${formatVersion}`,
+    '\tfilemode = true',
+    '\tbare = false',
+  ]
+  if (extensions.length > 0) {
+    configLines.push('[extensions]')
+    for (const [k, v] of extensions) {
+      configLines.push(`\t${k} = ${v}`)
+    }
+  }
+  await fs.writeFile(path.join(gitViewDir, 'config'), `${configLines.join('\n')}\n`, {
+    encoding: 'utf8',
+    mode: 0o444,
+  })
 }
 
 /**
@@ -529,6 +600,8 @@ export interface ChildWorktreeHandle {
   path: string
   scratchRoot: string
   parentGitDir: string
+  worktreeGitDir: string
+  gitViewDir: string
   cleanup: () => Promise<void>
 }
 
@@ -576,6 +649,33 @@ export class WorkspaceService extends Service {
     let worktreePath: string
     const readOnly = opts.mode === 'readonly'
     let extraReadPaths: string[] = []
+    let sessionBranch: string | undefined
+    const baseBranch = opts.baseRef?.trim() || undefined
+
+    // Determine main repo's currently checked-out branch so we know if --branch targets a foreign branch
+    const currentMainBranch = await runHardenedGit(opts.repoRoot, [
+      'symbolic-ref',
+      '--short',
+      '-q',
+      'HEAD',
+    ])
+      .then((r) => r.stdout.trim())
+      .catch(() => '')
+    const isForeignBranch = Boolean(baseBranch && baseBranch !== currentMainBranch)
+
+    // Verify requested --branch exists before creating any worktree
+    if (baseBranch) {
+      try {
+        await runHardenedGit(opts.repoRoot, [
+          'rev-parse',
+          '--verify',
+          '--quiet',
+          `${baseBranch}^{commit}`,
+        ])
+      } catch {
+        throw new Error(`Branch "${baseBranch}" does not exist in "${opts.repoRoot}".`)
+      }
+    }
 
     if (readOnly) {
       worktreePath = opts.existingWorktreePath ?? opts.repoRoot
@@ -584,15 +684,50 @@ export class WorkspaceService extends Service {
     } else if (opts.existingWorktreePath) {
       worktreePath = opts.existingWorktreePath
       extraReadPaths = await hydrateWorktreeExtras(opts.repoRoot, worktreePath)
+      const existingBr = await runHardenedGit(worktreePath, [
+        'symbolic-ref',
+        '--short',
+        '-q',
+        'HEAD',
+      ])
+        .then((r) => r.stdout.trim())
+        .catch(() => '')
+      if (existingBr) sessionBranch = existingBr
     } else {
       worktreePath = path.join(scratchRoot, 'worktree')
-      const ref = opts.baseRef ?? (await resolveBaseRef(opts.repoRoot))
-      await runHardenedGit(opts.repoRoot, ['worktree', 'add', '--detach', worktreePath, ref])
+      const ref = baseBranch ?? (await resolveBaseRef(opts.repoRoot))
+      if (opts.mode === 'root') {
+        sessionBranch = `kreeya/${opts.sessionId}`
+        const branchExists = await runHardenedGit(opts.repoRoot, [
+          'rev-parse',
+          '--verify',
+          '--quiet',
+          `refs/heads/${sessionBranch}`,
+        ])
+          .then(() => true)
+          .catch(() => false)
+        if (branchExists) {
+          await runHardenedGit(opts.repoRoot, ['worktree', 'add', worktreePath, sessionBranch])
+        } else {
+          await runHardenedGit(opts.repoRoot, [
+            'worktree',
+            'add',
+            '-b',
+            sessionBranch,
+            worktreePath,
+            ref,
+          ])
+        }
+      } else {
+        await runHardenedGit(opts.repoRoot, ['worktree', 'add', '--detach', worktreePath, ref])
+      }
       extraReadPaths = await hydrateWorktreeExtras(opts.repoRoot, worktreePath)
     }
 
     const { stdout: wtGitDirRaw } = await runHardenedGit(worktreePath, ['rev-parse', '--git-dir'])
     const worktreeGitDir = path.resolve(worktreePath, wtGitDirRaw.trim())
+    const gitViewDir = path.join(opts.kreeyaHome, 'git-views', opts.sessionId)
+    await buildReadOnlyGitView(parentGitDir, gitViewDir)
     const { stdout: baseShaRaw } = await runHardenedWorktreeGit(worktreeGitDir, worktreePath, [
       'rev-parse',
       'HEAD',
@@ -604,7 +739,11 @@ export class WorkspaceService extends Service {
       repoRoot: opts.repoRoot,
       parentGitDir,
       worktreeGitDir,
+      gitViewDir,
       baseSha,
+      sessionBranch,
+      baseBranch,
+      isForeignBranch,
       extraReadPaths,
       scratchRoot,
       worktreePath,
@@ -618,6 +757,7 @@ export class WorkspaceService extends Service {
 
   async createChildWorktree(baseRef?: string): Promise<ChildWorktreeHandle> {
     const childId = `wt_${crypto.randomUUID().slice(0, 8)}`
+    const kreeyaHome = path.dirname(path.dirname(this.paths.scratchRoot))
     const scratchRoot = path.join(path.dirname(this.paths.scratchRoot), childId)
     const tmpDir = path.join(scratchRoot, 'tmp')
     const cacheDir = path.join(scratchRoot, 'cache')
@@ -628,12 +768,18 @@ export class WorkspaceService extends Service {
 
     const ref = baseRef ?? (await resolveBaseRef(this.paths.worktreePath))
     await runHardenedGit(this.paths.repoRoot, ['worktree', 'add', '--detach', worktreePath, ref])
+    const { stdout: wtGitDirRaw } = await runHardenedGit(worktreePath, ['rev-parse', '--git-dir'])
+    const worktreeGitDir = path.resolve(worktreePath, wtGitDirRaw.trim())
+    const gitViewDir = path.join(kreeyaHome, 'git-views', childId)
+    await buildReadOnlyGitView(this.paths.parentGitDir, gitViewDir)
 
     return {
       childId,
       path: worktreePath,
       scratchRoot,
       parentGitDir: this.paths.parentGitDir,
+      worktreeGitDir,
+      gitViewDir,
       cleanup: async () => {
         await runHardenedGit(this.paths.repoRoot, [
           'worktree',
@@ -641,6 +787,7 @@ export class WorkspaceService extends Service {
           '--force',
           worktreePath,
         ]).catch(() => {})
+        await fs.rm(gitViewDir, { recursive: true, force: true }).catch(() => {})
         await fs.rm(scratchRoot, { recursive: true, force: true }).catch(() => {})
       },
     }
@@ -655,6 +802,26 @@ export class WorkspaceService extends Service {
         this.paths.worktreePath,
       ]).catch(() => {})
     }
+    // Delete session branch kreeya/<session-id> ONLY if it has zero commits of its own
+    if (this.paths.sessionBranch) {
+      try {
+        const { stdout } = await runHardenedGit(this.paths.repoRoot, [
+          'rev-list',
+          '--count',
+          `${this.paths.baseSha}..${this.paths.sessionBranch}`,
+        ])
+        if (Number.parseInt(stdout.trim(), 10) === 0) {
+          await runHardenedGit(this.paths.repoRoot, [
+            'branch',
+            '-D',
+            this.paths.sessionBranch,
+          ]).catch(() => {})
+        }
+      } catch {
+        // Branch already removed or unreachable
+      }
+    }
+    await fs.rm(this.paths.gitViewDir, { recursive: true, force: true }).catch(() => {})
     await fs.rm(this.paths.scratchRoot, { recursive: true, force: true }).catch(() => {})
   }
 }
