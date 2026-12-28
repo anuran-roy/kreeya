@@ -1920,6 +1920,7 @@ export class ManagedSession {
           scratchPath: workspace.paths.scratchRoot,
           branch: opts.rehydratedState.branch ?? workspace.paths.sessionBranch,
           baseBranch: opts.rehydratedState.baseBranch ?? workspace.paths.baseBranch,
+          skillDirBackups: workspace.paths.skillDirBackups,
           status: 'idle',
           updatedAt: new Date().toISOString(),
         }
@@ -1939,6 +1940,7 @@ export class ManagedSession {
           turnCount: 0,
           breaker: { consecutiveBlocks: 0, sessionBlocks: 0 },
           approvedSkills: [],
+          skillDirBackups: workspace.paths.skillDirBackups,
           status: 'idle',
           updatedAt: new Date().toISOString(),
         }
@@ -1985,14 +1987,16 @@ export class ManagedSession {
         allowedTargetRoots: [hostGlobalSkills, hostAgentsSkills],
       },
       {
-        dir: path.join(workspace.paths.worktreePath, '.kreeya', 'skills'),
+        // Repo skills come from the host-owned view (built from git objects), never the
+        // sandbox-writable worktree, which keeps them out of reach of shell commands.
+        dir: path.join(workspace.paths.skillViewDir, '.kreeya', 'skills'),
         source: 'repo-committed',
-        allowedTargetRoots: [workspace.paths.worktreePath],
+        allowedTargetRoots: [workspace.paths.skillViewDir],
       },
       {
-        dir: path.join(workspace.paths.worktreePath, '.agents', 'skills'),
+        dir: path.join(workspace.paths.skillViewDir, '.agents', 'skills'),
         source: 'repo-locked',
-        allowedTargetRoots: [workspace.paths.worktreePath],
+        allowedTargetRoots: [workspace.paths.skillViewDir],
       },
     ]
 

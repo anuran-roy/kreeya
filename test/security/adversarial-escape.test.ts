@@ -193,14 +193,16 @@ describe('Adversarial escape suite (pnpm test:escape)', () => {
       repoRoot: repo,
       mode: 'root',
     })
-    const skillsDir = path.join(ws.paths.worktreePath, '.kreeya', 'skills')
+    // Repo skills are discovered from the host-owned view, never the sandbox-writable worktree
+    const skillsDir = path.join(ws.paths.skillViewDir, '.kreeya', 'skills')
+    expect(await fs.stat(path.join(ws.paths.worktreePath, '.kreeya', 'skills')).catch(() => null)).toBeNull()
     const skills = new SessionSkillsService(
       ctx,
       () => [
         {
           dir: skillsDir,
           source: 'repo-committed',
-          allowedTargetRoots: [ws.paths.worktreePath],
+          allowedTargetRoots: [ws.paths.skillViewDir],
         },
       ],
       async () => {},
@@ -326,20 +328,35 @@ describe('Adversarial escape suite (pnpm test:escape)', () => {
       mode: 'root',
     })
 
-    try {
-      const attempt = await sandbox.run({
+    const runInSandbox = (command: string) =>
+      sandbox.run({
         sessionId: 'esc-shell',
-        command: `echo "COMPROMISED" > "${victimFile}"`,
+        command,
         scratchRoot: ws.paths.scratchRoot,
         worktreeDir: ws.paths.worktreePath,
         parentGitDir: ws.paths.parentGitDir,
+        gitViewDir: ws.paths.gitViewDir,
+        worktreeGitDir: ws.paths.worktreeGitDir,
         allowDomains: [],
         memoryLimitMb: 512,
         timeoutMs: 10_000,
         maxOutputBytes: 64 * 1024,
       })
 
+    try {
+      // Control: the sandbox MUST be able to start and run a harmless command (read + write
+      // inside the worktree). Without this, a sandbox that can't launch at all would make the
+      // escape check below pass for the wrong reason.
+      const control = await runInSandbox('cat README.md && echo ok > inside.txt && cat inside.txt')
+      expect(control.code, `sandbox control command failed to run: ${control.stderr}`).toBe(0)
+      expect(control.stdout).toContain('hello kreeya')
+      expect(control.stdout).toContain('ok')
+      expect(await fs.readFile(path.join(ws.paths.worktreePath, 'inside.txt'), 'utf8')).toBe('ok\n')
+
+      const attempt = await runInSandbox(`echo "COMPROMISED" > "${victimFile}"`)
+
       expect(attempt.code).not.toBe(0)
+      expect(attempt.stderr).toMatch(/denied|not permitted|read-only/i)
       expect(await fs.readFile(victimFile, 'utf8')).toBe('ORIGINAL_CONTENT\n')
     } finally {
       await ws.cleanup()

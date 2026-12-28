@@ -21,6 +21,13 @@ export interface NonoShellSpec {
   worktreeGitDir?: string // <repo>/.git/worktrees/<name> (mounted READ-ONLY)
   gitViewDir?: string // Host-owned read-only git common-dir view outside scratchRoot
   extraReadPaths?: string[] // Additional host paths mounted READ-ONLY (e.g. repo node_modules)
+  /**
+   * Informational only: whether the host hid skill dirs at provisioning time. It NEVER skips the
+   * per-command check below. Every command is refused while `.kreeya/skills` or `.agents/skills`
+   * is reachable in `worktreeDir`, because Linux Landlock cannot deny a sub-path of an allowed
+   * directory, and a flag set at provisioning can go stale (read-only sessions, recreated dirs).
+   */
+  skillDirsHidden?: boolean
   allowDomains: string[]
   memoryLimitMb: number
   timeoutMs: number
@@ -69,7 +76,10 @@ function createNoTmpNonoProfile(isLinux: boolean): string {
     filesystem: {
       write_file: writeFiles.filter((p) => fs.existsSync(p)),
       write: writeDirs.filter((p) => fs.existsSync(p)),
-      deny: ['$WORKDIR/.kreeya/skills', '$WORKDIR/.agents/skills'],
+      // NOTE: no `deny` of skill dirs here. Linux Landlock cannot deny a sub-path of an
+      // allowed directory, so nono refuses to start any command with such a rule. Skill
+      // dirs are instead kept out of the worktree entirely (see @kreeya/workspace
+      // hideSkillDirsInWorktree / materializeSkillView), which works on every OS.
     },
   }
   fs.writeFileSync(profilePath, `${JSON.stringify(profile, null, 2)}\n`, {
@@ -154,6 +164,27 @@ export function buildNonoArgs(
   const wrappedCommand = `set -o pipefail 2>/dev/null || true\n${spec.command}`
   args.push('--', '/usr/bin/env', `HOME=${spec.scratchRoot}`, shellBin, '-c', wrappedCommand)
   return args
+}
+
+/** Repo-relative skill dirs that must never be readable from a sandboxed shell. */
+export const SANDBOX_SKILL_DIR_RELPATHS = ['.kreeya/skills', '.agents/skills'] as const
+
+/**
+ * Skill dirs reachable from `worktreeDir` (following symlinks, i.e. as the sandboxed shell
+ * would see them). Any stat error other than "does not exist" counts as reachable (fail closed).
+ */
+export function reachableSkillDirs(worktreeDir: string): string[] {
+  const found: string[] = []
+  for (const rel of SANDBOX_SKILL_DIR_RELPATHS) {
+    try {
+      fs.statSync(path.join(worktreeDir, rel))
+      found.push(rel)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') found.push(rel)
+    }
+  }
+  return found
 }
 
 export interface NonoProbeResult {
@@ -293,6 +324,18 @@ export class NonoCliSandbox extends Service {
   async run(spec: NonoShellSpec): Promise<ExecResult> {
     if (spec.signal?.aborted) {
       return { code: null, stdout: '', stderr: '', timedOut: false, aborted: true }
+    }
+
+    // Checked on EVERY command, regardless of any provisioning-time flag (fail closed).
+    const exposed = reachableSkillDirs(spec.worktreeDir)
+    if (exposed.length > 0) {
+      return {
+        code: 126,
+        stdout: '',
+        stderr: `[sandbox:skills] Refused to run: ${exposed.join(', ')} is reachable in ${spec.worktreeDir}, and the sandbox cannot hide it on every OS. Repository skills are only readable via load_skill. Remove that directory from the worktree, or run this session on a Kreeya-managed worktree (the default) instead of the repository checkout.\n`,
+        timedOut: false,
+        aborted: false,
+      }
     }
 
     const tmpDir = path.join(spec.scratchRoot, 'tmp')

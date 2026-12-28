@@ -30,6 +30,7 @@ import {
   ExternalEditorResult,
   resolveEditorCommand,
 } from './tui/external-editor'
+import { formatSkillBackupNotice } from './tui/skill-backups'
 import { HistoryEntry, PromptHistoryNavigator } from './tui/history-navigator'
 import {
   ApprovalModalData,
@@ -866,6 +867,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let apiKeyCtrl: ApiKeyModalController | null = null
   let questionCtrl: QuestionModalController | null = null
   let modalStatusMsg = ''
+  const skillApprovalsInFlight = new Set<string>()
 
   const getModalViewData = (): SettingsModalViewData => ({
     session: appState.session,
@@ -1745,6 +1747,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       `Revoked tampered skills on resume: ${opts.tamperedSkills.join(', ')} (re-inspect via /skills).`,
     )
   }
+  const initialSkillBackupNotice = formatSkillBackupNotice(opts.session.skillDirBackups)
+  if (initialSkillBackupNotice) appendTranscript('error', initialSkillBackupNotice)
 
   const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
   const reducedMotion = process.env.REDUCED_MOTION === '1' || process.env.NO_COLOR === '1'
@@ -2166,6 +2170,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         text: `Revoked tampered skills on resume: ${tamperedSkills.join(', ')} (re-inspect via /skills).`,
       })
     }
+    const skillBackupNotice = formatSkillBackupNotice(nextState.skillDirBackups)
+    if (skillBackupNotice) appendToTab(tab, { role: 'error', text: skillBackupNotice })
     if (isOnScreen) {
       syncLoaderToActiveTab()
       syncModalsToActiveTab()
@@ -2923,13 +2929,19 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
             modalStatusMsg = `Classifier mode set to "${next}"`
           } else if (selectedRow.id.startsWith('approve:')) {
             const skillId = selectedRow.id.slice('approve:'.length)
+            // Ignore repeat Enter presses while this skill's approval round-trip is in flight.
+            if (skillApprovalsInFlight.has(skillId)) return
             // Bind to the tab the approval was made in. `appState` follows whichever tab is on
             // screen, so reading it after the awaits below could target a different session.
             const tab = tabs.active
             const sessionId = tab.session.sessionId
             const epoch = tab.epoch
             const stillOwned = () => tabs.has(tab) && tab.epoch === epoch
-            await closeSettingsModal(true)
+            // Keep the Settings dialog open: the approval dialog (higher zIndex) stacks on top of
+            // it, and once answered the user lands back on the Skills tab to approve the next one.
+            skillApprovalsInFlight.add(skillId)
+            modalStatusMsg = `Requesting approval for "${skillId}"…`
+            refreshChrome()
             void opts.client
               .slash(sessionId, `/approve ${skillId}`)
               .then(async (res) => {
@@ -2943,7 +2955,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
                 tab.session = nextState
                 tab.activeSkills = nextState.approvedSkills
                 tab.pendingSkills = nextSkills.pending
-                refreshChrome()
+                if (settingsCtrl && settingsModalBox.visible) {
+                  const approved = nextState.approvedSkills.some((s) => s.id === skillId)
+                  modalStatusMsg = approved
+                    ? `Approved skill "${skillId}"`
+                    : `Skill "${skillId}" was not approved`
+                }
               })
               .catch((err) => {
                 if (!stillOwned()) return
@@ -2951,6 +2968,14 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
                   role: 'error',
                   text: `Approve error: ${(err as Error).message}`,
                 })
+                if (settingsCtrl && settingsModalBox.visible) {
+                  modalStatusMsg = `Approve error: ${(err as Error).message}`
+                }
+              })
+              .finally(() => {
+                skillApprovalsInFlight.delete(skillId)
+                refreshChrome()
+                renderer.requestRender()
               })
             return
           }
@@ -3227,9 +3252,16 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     preventDefault?: () => void
   }
 
+  // /edit lifecycle flags (declared before the keypress handler, which consults them).
+  let externalEditorOpen = false
+  let externalEditorResuming = false
+
   renderer.keyInput.on('keypress', async (key: TuiKeyPress) => {
     // Ctrl+C copies active text selection if present; otherwise exits cleanly
     if (key.ctrl && key.name === 'c') {
+      // While /edit hands the terminal to $EDITOR, Ctrl+C belongs to the editor; never exit
+      // Kreeya (and lose the draft) because of a stray keypress that slipped through.
+      if (externalEditorOpen || externalEditorResuming) return
       if (renderer.hasSelection) {
         const copied = await copyCurrentSelection(true)
         if (copied) return
@@ -3351,8 +3383,6 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   }
 
   // /edit: hand the terminal to $VISUAL/$EDITOR for a long, multi-line prompt, then submit it.
-  let externalEditorOpen = false
-  let externalEditorResuming = false
   const openExternalEditor = async (initialText: string) => {
     if (externalEditorOpen || externalEditorResuming || shuttingDown) return
     // Guard before awaiting suspend() so another Enter cannot start a concurrent editor
