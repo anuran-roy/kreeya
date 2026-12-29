@@ -63,6 +63,7 @@ export class ConfigService extends Service {
   private activeHash: string
   private watcher: fs.FSWatcher | null = null
   private debounceTimer: NodeJS.Timeout | null = null
+  private patchChain: Promise<unknown> = Promise.resolve()
 
   constructor(
     ctx: Context,
@@ -71,6 +72,16 @@ export class ConfigService extends Service {
     super(ctx, 'config')
     this.active = KreeyaConfigSchema.parse({})
     this.activeHash = hashConfig(this.active)
+  }
+
+  /** Serializes config read-modify-write operations so concurrent patches never clobber each other. */
+  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.patchChain.then(fn, fn)
+    this.patchChain = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
   }
 
   getSnapshot(): ConfigSnapshot {
@@ -181,13 +192,38 @@ export class ConfigService extends Service {
   /**
    * Validates and atomically writes a config patch for nearest, global, or repo scope.
    * Rejects non-monotonic security escalations before writing to disk.
+   * Serialized so concurrent patches never read stale on-disk state and overwrite each other.
    */
-  async applyConfigPatch(
+  applyConfigPatch(
     scope: 'nearest' | 'global' | 'repo',
     patch: Record<string, unknown>,
     repoRoot = this.opts.repoRoot,
   ): Promise<ConfigReloadResult> {
-    const resolvedTarget =
+    return this.runSerialized(() => this.applyConfigPatchUnlocked(scope, patch, repoRoot))
+  }
+
+  /**
+   * Atomically computes and applies a config patch from the latest snapshot inside the
+   * serialized config queue (used by toggle commands so concurrent flips are never lost).
+   */
+  applyConfigUpdate(
+    scope: 'nearest' | 'global' | 'repo',
+    buildPatch: (snapshot: ConfigSnapshot) => Record<string, unknown> | null,
+    repoRoot = this.opts.repoRoot,
+  ): Promise<ConfigReloadResult | null> {
+    return this.runSerialized(async () => {
+      const patch = buildPatch(this.getSnapshot())
+      if (!patch) return null
+      return this.applyConfigPatchUnlocked(scope, patch, repoRoot)
+    })
+  }
+
+  private async applyConfigPatchUnlocked(
+    scope: 'nearest' | 'global' | 'repo',
+    patch: Record<string, unknown>,
+    repoRoot = this.opts.repoRoot,
+  ): Promise<ConfigReloadResult> {
+    let resolvedTarget =
       scope === 'nearest'
         ? this.resolveNearestConfigTarget(repoRoot)
         : scope === 'global'
@@ -197,6 +233,18 @@ export class ConfigService extends Service {
               path: repoRoot ? path.join(repoRoot, '.kreeya', 'config.json') : '',
               repoDir: repoRoot,
             }
+
+    // For `nearest`, only write to a repo config when the repo is trusted (untrusted repo
+    // configs strip UI/privileged keys, so writing there would not take effect).
+    if (scope === 'nearest' && resolvedTarget.scope === 'repo') {
+      const candidateRepoDir = resolvedTarget.repoDir ?? repoRoot
+      if (!candidateRepoDir || !(await this.isTrustedRepo(candidateRepoDir))) {
+        resolvedTarget = {
+          scope: 'global',
+          path: path.join(this.opts.kreeyaHome, 'config.json'),
+        }
+      }
+    }
 
     const globalPath = path.join(this.opts.kreeyaHome, 'config.json')
     const globalRaw = (await this.readJsonFile(globalPath)) ?? {}

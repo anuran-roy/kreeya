@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { KreeyaDaemon, pruneEmptySessionsOnDisk } from '@kreeya/daemon'
+import { TranscriptEntry } from '@kreeya/protocol'
 import { dispatchCliInput } from './commands'
 import { KreeyaIpcClient } from './ipc-client'
 import { launchKreeyaTui } from './tui'
@@ -261,7 +262,7 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
 
   try {
     let session
-    let initialTranscript: Array<{ role: 'user' | 'assistant'; text: string }> | undefined
+    let initialTranscript: TranscriptEntry[] | undefined
     let tamperedSkills: string[] | undefined
 
     if (args.resumeSessionId) {

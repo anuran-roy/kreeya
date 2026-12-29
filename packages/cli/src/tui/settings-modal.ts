@@ -5,6 +5,7 @@ import {
   KreeyaConfigSchema,
   PendingSkillSummary,
   SessionState,
+  UI_TOGGLES,
   UiPreferences,
 } from '@kreeya/protocol'
 import { padEndToWidth, truncateToWidth } from './layout'
@@ -177,24 +178,14 @@ export class SettingsModalController {
             value: this.previewTheme,
             hint: '←/→ preview · Enter save',
           },
-          {
-            id: 'showTokenCounter',
-            label: 'Token Counter (below prompt)',
-            value: data.ui.showTokenCounter ? 'ON' : 'OFF',
-            hint: 'Space/Enter toggle',
-          },
-          {
-            id: 'compactMode',
-            label: 'Compact Mode',
-            value: data.ui.compactMode ? 'ON' : 'OFF',
-            hint: 'Space/Enter toggle',
-          },
-          {
-            id: 'showThinking',
-            label: 'Show Thinking Blocks',
-            value: data.ui.showThinking ? 'ON' : 'OFF',
-            hint: 'Space/Enter toggle',
-          },
+          // One row per UI toggle, derived from UI_TOGGLES. Every toggle behaves the same:
+          // Space/Enter flips it, ←/→ sets OFF/ON.
+          ...UI_TOGGLES.map((t) => ({
+            id: t.key,
+            label: t.label,
+            value: data.ui[t.key] ? 'ON' : 'OFF',
+            hint: 'Space/Enter toggle · ←/→ off/on',
+          })),
         ]
       case 'models':
         return [

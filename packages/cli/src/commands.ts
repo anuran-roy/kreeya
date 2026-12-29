@@ -1,4 +1,9 @@
-import { ApprovedSkillPin, PendingSkillSummary, SessionState } from '@kreeya/protocol'
+import {
+  ApprovedSkillPin,
+  formatSlashHelp,
+  PendingSkillSummary,
+  SessionState,
+} from '@kreeya/protocol'
 import { KreeyaIpcClient } from './ipc-client'
 
 export interface CommandExecutionResult {
@@ -12,41 +17,12 @@ export interface CommandExecutionResult {
   activeSkills?: ApprovedSkillPin[]
 }
 
+/** /help output. The command list is rendered from the shared SLASH_COMMANDS catalog. */
 export const HELP_TEXT = [
   'kreeya commands:',
   '  <prompt>                     Send a turn to the active session',
   '  !<command>                   Run a shell command through ExecPolicy + nono sandbox',
-  '  /edit [text]                 Write a multi-line prompt in $VISUAL/$EDITOR, sent on save & quit',
-  '  /trust                       Trust the current repo (enables edits, commits, shell, repo config)',
-  '  /classifier [off|shadow|enforce] View or switch shell classifier mode',
-  '  /login <provider> <api-key>  Store an API key in ~/.kreeya/auth.json (mode 0600)',
-  '  /logout <provider>           Remove a stored API key from ~/.kreeya/auth.json',
-  '  /settings                    Open interactive settings dialog (Ctrl+,)',
-  '  /models                      Open interactive model picker dialog (Ctrl+M)',
-  '  /model [provider/id]         View or switch active model',
-  '  /thinking [off|low|medium|high] Set reasoning / thinking level',
-  '  /theme [name|list]           Switch TUI theme live',
-  '  /tokens [on|off|toggle]      Toggle below-prompt token counter',
-  '  /status                      Show session, config generation, and breaker status',
-  '  /cost                        Show session token usage and estimated USD cost',
-  '  /diff                        Show git diff of worktree changes since HEAD',
-  '  /undo [turns]                Revert worktree to a prior turn checkpoint',
-  '  /compact [focus]             Summarize and compact conversation history',
-  '  /apply                       Apply worktree changes back to the main repository',
-  '  /commit [message]            Commit worktree changes to the session branch',
-  '  /push [--to <branch>]        Push session commits; without --to, asks which branch (--branch base first)',
-  '  /sessions [prune [--dry-run]] Open recent sessions dialog, or prune empty sessions',
-  '  /agents                      Open dialog to inspect or interrupt subagents',
-  '  /new                         Start a brand-new session in the current repo',
-  '  /resume <session-id>         Resume a saved session by ID',
-  '  /export [path]               Export session transcript to a Markdown file',
-  '  /skills [refresh]            List active and pending skills (turn-boundary scan)',
-  '  /approve <skill-id>          Approve a pending skill with SHA-256 pin verification',
-  '  /cycle <verify> -- <task>    Run the opt-in coder/reviewer workflow cycle',
-  '  /reload                      Reload ~/.kreeya/config.json via ControlBus',
-  '  /redraw                      Clear and redraw the entire terminal window (Ctrl+L)',
-  '  /help                        Show this help message',
-  '  /quit                        Exit kreeya TUI',
+  formatSlashHelp(),
   '',
   'session tabs:',
   '  Ctrl+T                       Open a new tab with a fresh session',

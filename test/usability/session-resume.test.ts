@@ -74,13 +74,28 @@ describe('Session resume (--resume, /resume, and exit resume banner)', () => {
     const client2 = new KreeyaIpcClient(daemon2.socketPath)
     const resumed = await client2.resumeSession('resume-e2e-1')
 
+    const storedEvents = (
+      await fs.readFile(path.join(home, 'sessions', 'resume-e2e-1', 'events.jsonl'), 'utf8')
+    )
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { type: string; ts?: string; startedAt?: string })
+    const storedUser = storedEvents.find((e) => e.type === 'user_message')
+    const storedAssistant = storedEvents.find((e) => e.type === 'assistant_message')
+    expect(storedUser?.ts).toBeTruthy()
+    expect(storedAssistant?.ts).toBeTruthy()
+
     expect(resumed.state.sessionId).toBe('resume-e2e-1')
     expect(resumed.state.status).toBe('idle')
     expect(resumed.state.turnCount).toBe(1)
     expect(resumed.tamperedSkills).toEqual([])
     expect(resumed.transcript).toEqual([
-      { role: 'user', text: 'Remember my favorite color is cyan' },
-      { role: 'assistant', text: 'Reply to: Remember my favorite color is cyan' },
+      { role: 'user', text: 'Remember my favorite color is cyan', ts: storedUser!.ts },
+      {
+        role: 'assistant',
+        text: 'Reply to: Remember my favorite color is cyan',
+        ts: storedAssistant!.startedAt ?? storedAssistant!.ts,
+      },
     ])
 
     // Worktree must exist on disk after resume

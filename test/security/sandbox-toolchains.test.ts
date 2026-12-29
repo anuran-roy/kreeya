@@ -47,14 +47,19 @@ describe('sandbox language toolchains', () => {
     fs.writeFileSync(path.join(goBin, 'go'), '')
     fs.symlinkSync(path.join(goBin, 'go'), path.join(linkDir, 'go'))
 
+    const headers = path.join(root, 'include')
+    fs.mkdirSync(headers)
     const found = detectLanguageToolchainPaths(
       { PATH: [linkDir, cargoBin, '/usr/local/bin', 'relative/bin'].join(path.delimiter) },
       home,
+      [headers, path.join(root, 'missing-include')],
     )
 
     expect(found).toContain(path.join(root, 'go')) // resolved through the /usr/local/bin-style symlink
     expect(found).toContain(cargoBin) // inside HOME: the bin dir only
     expect(found).toContain(rustup) // Rust toolchain store under the real HOME
+    expect(found).toContain(headers) // C headers for cgo / native builds
+    expect(found).not.toContain(path.join(root, 'missing-include'))
     expect(found).not.toContain(home)
     expect(found).not.toContain(path.join(home, '.cargo'))
     expect(found).not.toContain('/usr/local')

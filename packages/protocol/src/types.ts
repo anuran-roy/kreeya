@@ -49,6 +49,8 @@ export const UiPreferencesSchema = z.object({
   compactMode: z.boolean().default(false),
   showThinking: z.boolean().default(true),
   showTokenCounter: z.boolean().default(true),
+  /** Show a local-time `[HH:MM:SS]` stamp on every transcript entry (turn, reply, tool call). */
+  showTimestamps: z.boolean().default(true),
   historyScope: z.enum(['session', 'repo', 'global']).default('repo'),
 })
 
@@ -182,7 +184,10 @@ export type SessionEvent =
       text: string
       provider?: string
       model?: string
+      /** When the reply was persisted (turn end). */
       ts: string
+      /** When the first assistant text delta streamed, so resume stamps match the live view. */
+      startedAt?: string
     }
   | {
       type: 'tool_call'

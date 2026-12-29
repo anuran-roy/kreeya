@@ -292,16 +292,21 @@ export function detectToolchainReadPaths(): string[] {
 
 const SYSTEM_PREFIXES = new Set(['/', '/usr', '/usr/local', '/bin', '/sbin'])
 
+/** C headers that cgo, cc-based build scripts and native extensions compile against. */
+export const SYSTEM_HEADER_DIRS = ['/usr/include', '/usr/local/include'] as const
+
 /**
  * Language toolchains the sandboxed shell may read and execute (never write), granted only in a
  * trusted workspace. Covers every directory on PATH: outside $HOME the toolchain prefix (the `bin`
  * dir's parent, e.g. /usr/local/go) is granted, inside $HOME only the bin dir itself, so dotfiles
  * such as ~/.local/share stay unreadable. Also grants the Rust toolchain store and the cargo/Go
- * module caches, which those tools need even though the shell's HOME is the scratch dir.
+ * module caches, which those tools need even though the shell's HOME is the scratch dir, and the
+ * system C headers (cgo and native builds need them).
  */
 export function detectLanguageToolchainPaths(
   env: NodeJS.ProcessEnv = process.env,
   home: string = os.homedir(),
+  headerDirs: readonly string[] = SYSTEM_HEADER_DIRS,
 ): string[] {
   const out = new Set<string>()
   const underHome = (p: string) => p === home || p.startsWith(`${home}${path.sep}`)
@@ -338,6 +343,7 @@ export function detectLanguageToolchainPaths(
     }
   }
   for (const p of Object.values(toolchainHomes(env, home))) out.add(p)
+  for (const p of headerDirs) out.add(p)
   return [...out].filter((p) => p !== home && fs.existsSync(p))
 }
 

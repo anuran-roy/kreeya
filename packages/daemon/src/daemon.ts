@@ -24,10 +24,19 @@ import {
 } from '@kreeya/llm'
 import {
   DaemonPushEvent,
+  formatSlashHelp,
   IpcRequestSchema,
   IpcResponse,
+  formatTranscriptMarkdown,
+  isControlOnlySlashCommand,
+  resolveUiToggleArg,
   SavedSessionSummary,
   SessionStateSchema,
+  TranscriptEntry,
+  transcriptFromEvents,
+  UI_TOGGLE_ARGS,
+  UI_TOGGLES,
+  uiTogglePatch,
 } from '@kreeya/protocol'
 import { NonoCliSandbox } from '@kreeya/sandbox-nono'
 import { rehydrateAllSessions } from '@kreeya/session-store'
@@ -60,38 +69,8 @@ import {
   validatePushTargetBranch,
 } from './usability/git-push'
 
-const CONTROL_ONLY_SLASH_COMMANDS = new Set([
-  '/settings',
-  '/models',
-  '/model',
-  '/theme',
-  '/tokens',
-  '/thinking',
-  '/classifier',
-  '/status',
-  '/sessions',
-  '/agents',
-  '/new',
-  '/resume',
-  '/export',
-  '/diff',
-  '/cost',
-  '/reload',
-  '/redraw',
-  '/help',
-  '/quit',
-  '/exit',
-  '/login',
-  '/logout',
-  '/skills',
-])
-
-export function isControlOnlySlashCommand(text: string): boolean {
-  const trimmed = text.trim()
-  if (!trimmed.startsWith('/')) return false
-  const cmd = trimmed.split(/\s+/, 1)[0].toLowerCase()
-  return CONTROL_ONLY_SLASH_COMMANDS.has(cmd)
-}
+/** Re-exported from @kreeya/protocol: derived from the shared SLASH_COMMANDS catalog. */
+export { isControlOnlySlashCommand }
 
 export interface PruneEmptySessionsResult {
   pruned: Array<{ sessionId: string; repoRoot: string }>
@@ -346,7 +325,7 @@ export class KreeyaDaemon {
       sessionId: session.sessionId,
       sessionName: state.name,
       generation: snap.generation,
-      preferences: snap.config.preferences as unknown as Record<string, unknown>,
+      preferences: snap.config.preferences,
       securitySummary: {
         netBlocked: snap.config.security.allowDomains.length === 0,
         nonoInstalled: this.sandbox.probe.installed,
@@ -525,7 +504,7 @@ export class KreeyaDaemon {
       this.pushToAllClients({
         event: 'ui_config_updated',
         generation: result.snapshot.generation,
-        ui: result.snapshot.config.preferences.ui as unknown as Record<string, unknown>,
+        ui: result.snapshot.config.preferences.ui,
       })
     }
 
@@ -675,7 +654,7 @@ export class KreeyaDaemon {
 
   async resumeSession(sessionId: string, repoRoot?: string): Promise<{
     session: ManagedSession
-    transcript: Array<{ role: 'user' | 'assistant'; text: string }>
+    transcript: TranscriptEntry[]
     tamperedSkills: string[]
   }> {
     let session = this.sessions.get(sessionId)
@@ -725,12 +704,7 @@ export class KreeyaDaemon {
     const scan = await session.skills.scanAtUserTurn()
     const tamperedSkills = scan.tampered.map((t) => t.pin.id)
 
-    const events = await session.store.readEvents()
-    const transcript: Array<{ role: 'user' | 'assistant'; text: string }> = []
-    for (const ev of events) {
-      if (ev.type === 'user_message') transcript.push({ role: 'user', text: ev.text })
-      else if (ev.type === 'assistant_message') transcript.push({ role: 'assistant', text: ev.text })
-    }
+    const transcript = transcriptFromEvents(await session.store.readEvents())
 
     return { session, transcript, tamperedSkills }
   }
@@ -757,10 +731,7 @@ export class KreeyaDaemon {
       )
     }
 
-    reg('help', async () => ({
-      kind: 'control',
-      output: `Available commands: ${this.commands.listNames().map((n) => `/${n}`).join(', ')}`,
-    }))
+    reg('help', async () => ({ kind: 'control', output: formatSlashHelp() }))
 
     reg('status', async (_args, session) => {
       const s = session.getState()
@@ -853,26 +824,10 @@ export class KreeyaDaemon {
 
     reg('export', async (args, session) => {
       const state = session.getState()
-      const events = await session.store.readEvents()
-      const skippedTurns = new Set<number>()
-      for (const ev of events) {
-        if (ev.type === 'user_message' && isControlOnlySlashCommand(ev.text)) {
-          skippedTurns.add(ev.turn)
-        }
-      }
-      const exportable = events.filter(
-        (
-          e,
-        ): e is Extract<
-          typeof e,
-          { type: 'user_message' | 'assistant_message' | 'tool_call' | 'tool_result' }
-        > =>
-          (e.type === 'user_message' ||
-            e.type === 'assistant_message' ||
-            e.type === 'tool_call' ||
-            e.type === 'tool_result') &&
-          !skippedTurns.has(e.turn),
-      )
+      // Same entries the TUI shows on resume; control-only slash turns are left out.
+      const entries = transcriptFromEvents(await session.store.readEvents(), {
+        skipTurn: isControlOnlySlashCommand,
+      })
 
       let targetPath: string
       const rawArg = args.trim()
@@ -889,41 +844,20 @@ export class KreeyaDaemon {
         targetPath = path.join(this.kreeyaHome, 'exports', `${state.sessionId}.md`)
       }
 
-      const mdLines: string[] = [
-        `# Kreeya Session ${state.sessionId}`,
-        '',
-        `- **Repository:** \`${state.repoRoot}\``,
-        `- **Turns:** ${state.turnCount}`,
-        `- **Exported:** ${new Date().toISOString()}`,
-        '',
-        '---',
-        '',
-      ]
-      for (const ev of exportable) {
-        if (ev.type === 'user_message') {
-          mdLines.push('## User', '', ev.text, '')
-        } else if (ev.type === 'assistant_message') {
-          mdLines.push('## Assistant', '', ev.text, '')
-        } else if (ev.type === 'tool_call') {
-          mdLines.push(`### Tool Call: \`${ev.tool}\``, '', '```json', JSON.stringify(ev.args, null, 2), '```', '')
-        } else if (ev.type === 'tool_result') {
-          const lang = /^---\s+a\//m.test(ev.output) && /^\+\+\+\s+b\//m.test(ev.output) ? 'diff' : ''
-          mdLines.push(
-            `### Tool Result: \`${ev.tool}\` (${ev.ok ? 'ok' : 'error'})`,
-            '',
-            `\`\`\`${lang}`,
-            ev.output,
-            '```',
-            '',
-          )
-        }
-      }
-
       await fs.mkdir(path.dirname(targetPath), { recursive: true })
-      await fs.writeFile(targetPath, mdLines.join('\n'), 'utf8')
+      await fs.writeFile(
+        targetPath,
+        formatTranscriptMarkdown(entries, {
+          sessionId: state.sessionId,
+          repoRoot: state.repoRoot,
+          turnCount: state.turnCount,
+          exportedAt: new Date(),
+        }),
+        'utf8',
+      )
       return {
         kind: 'control',
-        output: `Exported ${exportable.length} entries to ${targetPath}`,
+        output: `Exported ${entries.length} entries to ${targetPath}`,
       }
     })
 
@@ -1390,29 +1324,33 @@ export class KreeyaDaemon {
       return { kind: 'control', output: `Reloaded config (gen=${res.snapshot.generation}).` }
     })
 
-    reg('tokens', async (args, session) => {
-      const current = this.config.getSnapshot().config.preferences.ui.showTokenCounter
-      let next: boolean
-      if (!args || args === 'toggle') {
-        next = !current
-      } else if (args === 'on') {
-        next = true
-      } else if (args === 'off') {
-        next = false
-      } else {
-        return { kind: 'control', output: 'Usage: /tokens [on|off|toggle]' }
-      }
-      const res = await this.config.applyConfigPatch(
-        'global',
-        { preferences: { ui: { showTokenCounter: next } } },
-        session.workspace.paths.repoRoot,
-      )
-      await this.handleConfigReload(res)
-      return {
-        kind: 'control',
-        output: `Token counter ${next ? 'enabled' : 'disabled'}.`,
-      }
-    })
+    // One handler per UI toggle, derived from UI_TOGGLES (/tokens, /timestamps, ...).
+    for (const toggle of UI_TOGGLES) {
+      if (!toggle.slash) continue
+      reg(toggle.slash, async (args, session) => {
+        let chosenNext: boolean | null = null
+        const res = await this.config.applyConfigUpdate(
+          'nearest',
+          (snap) => {
+            const current = snap.config.preferences.ui[toggle.key]
+            chosenNext = resolveUiToggleArg(current, args)
+            if (chosenNext === null) return null
+            return uiTogglePatch(toggle.key, chosenNext)
+          },
+          session.workspace.paths.repoRoot,
+        )
+        if (chosenNext === null || !res) {
+          return { kind: 'control', output: `Usage: /${toggle.slash} [${UI_TOGGLE_ARGS.join('|')}]` }
+        }
+        await this.handleConfigReload(res)
+        if (!res.ok) {
+          const reason = res.signal.level === 'error' ? res.signal.reason : 'config update rejected'
+          return { kind: 'control', output: `Failed to update ${toggle.noun.toLowerCase()}: ${reason}` }
+        }
+        const effective = res.snapshot.config.preferences.ui[toggle.key]
+        return { kind: 'control', output: `${toggle.noun} ${effective ? 'enabled' : 'disabled'}.` }
+      })
+    }
 
     reg('classifier', async (args, session) => {
       if (!args || args === 'status') {
@@ -1497,32 +1435,16 @@ export class KreeyaDaemon {
             repoRoot: s.workspace.paths.repoRoot,
           })
           const nextTurn = s.getState().turnCount + 1
+          const base = { sessionId: s.sessionId, turn: nextTurn }
           const res = await s.runTurn(req.prompt, {
-            onStreamDelta: (kind, text) => {
-              this.pushToSessionClients(s.sessionId, {
-                event: 'stream_delta',
-                sessionId: s.sessionId,
-                turn: nextTurn,
-                kind,
-                text,
-              })
-            },
-            onToolDiff: (payload) => {
-              this.pushToSessionClients(s.sessionId, {
-                event: 'tool_diff',
-                sessionId: s.sessionId,
-                turn: nextTurn,
-                ...payload,
-              })
-            },
-            onToolResult: (payload) => {
-              this.pushToSessionClients(s.sessionId, {
-                event: 'tool_result',
-                sessionId: s.sessionId,
-                turn: nextTurn,
-                ...payload,
-              })
-            },
+            onStreamDelta: (kind, text, ts) =>
+              this.pushToSessionClients(s.sessionId, { event: 'stream_delta', ...base, kind, text, ts }),
+            onToolCall: (payload) =>
+              this.pushToSessionClients(s.sessionId, { event: 'tool_call', ...base, ...payload }),
+            onToolDiff: (payload) =>
+              this.pushToSessionClients(s.sessionId, { event: 'tool_diff', ...base, ...payload }),
+            onToolResult: (payload) =>
+              this.pushToSessionClients(s.sessionId, { event: 'tool_result', ...base, ...payload }),
           })
           this.pushToSessionClients(s.sessionId, this.buildUiStateSync(s))
           return { ok: true, data: res }

@@ -1,2 +1,5 @@
 export * from './types'
 export * from './ipc'
+export * from './ui-preferences'
+export * from './transcript'
+export * from './slash-commands'

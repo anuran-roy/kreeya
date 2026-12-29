@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { ApprovedSkillPinSchema, ReviewVerdictSchema, SessionStateSchema, SkillSourceSchema } from './types'
+import { ApprovedSkillPinSchema, KreeyaConfigSchema, ReviewVerdictSchema, SessionStateSchema, SkillSourceSchema, UiPreferencesSchema } from './types'
 
 export const PendingSkillSummarySchema = z.object({
   id: z.string(),
@@ -186,124 +186,148 @@ export const IpcRequestSchema = z.discriminatedUnion('op', [
 
 export type IpcRequest = z.infer<typeof IpcRequestSchema>
 
-export type DaemonPushEvent =
-  | {
-      event: 'ui_state_sync'
-      sessionId: string
-      sessionName?: string
-      generation: number
-      preferences: Record<string, unknown>
-      securitySummary: {
-        netBlocked: boolean
-        nonoInstalled?: boolean
-        nonoVersion?: string
-        memoryCap?: 'cgroup' | 'rlimit' | 'unsupported'
-        classifierMode: string
-        consecutiveBlocks: number
-        sessionBlocks: number
-        timeoutMs: number
-      }
-      pendingSkillsCount: number
-      usage: {
-        inputTokens: number
-        outputTokens: number
-        cachedTokens: number
-        reasoningTokens: number
-        costUsd: number
-      }
-      pendingApprovals: Array<{
-        approvalId: string
-        sessionId: string
-        tool: string
-        command: string
-        reason: string
-      }>
-      pendingQuestions: Array<{
-        questionId: string
-        sessionId: string
-        question: string
-        options: string[]
-        multiSelect: boolean
-      }>
-    }
-  | {
-      event: 'ui_config_updated'
-      generation: number
-      ui: Record<string, unknown>
-    }
-  | {
-      event: 'approval_request'
-      approvalId: string
-      sessionId: string
-      tool: string
-      command: string
-      reason: string
-    }
-  | {
-      event: 'approval_resolved'
-      approvalId: string
-      sessionId: string
-      decision: 'allow-once' | 'allow-session' | 'deny-once'
-      denialReason?: 'user-denied' | 'no-approval-channel' | 'timeout' | 'aborted' | 'session-closed'
-    }
-  | {
-      event: 'question_request'
-      questionId: string
-      sessionId: string
-      question: string
-      options: string[]
-      multiSelect: boolean
-    }
-  | {
-      event: 'question_resolved'
-      questionId: string
-      sessionId: string
-      cancelled: boolean
-      cancelReason?: 'no-client' | 'timeout' | 'aborted' | 'cleared' | 'user'
-    }
-  | {
-      event: 'stream_delta'
-      sessionId: string
-      turn: number
-      kind: 'text' | 'thinking'
-      text: string
-    }
-  | {
-      event: 'tool_diff'
-      sessionId: string
-      turn: number
-      tool: 'edit_file' | 'write_file'
-      filePath: string
-      diff: string
-      addedLines: number
-      removedLines: number
-    }
-  | {
-      event: 'tool_result'
-      sessionId: string
-      turn: number
-      tool: string
-      target?: string
-      output: string
-      isError: boolean
-    }
-  | {
-      event: 'subagent_update'
-      rootSessionId: string
-      subagent: SubagentSummary
-    }
-  | {
-      event: 'subagent_delta'
-      rootSessionId: string
-      subagentId: string
-      kind: 'text' | 'thinking'
-      text: string
-    }
-  | {
-      event: 'control_alert'
-      level: 'error' | 'warning'
-      reason: string
-    }
+export const DaemonPushEventSchema = z.discriminatedUnion('event', [
+  z.object({
+    event: z.literal('ui_state_sync'),
+    sessionId: z.string(),
+    sessionName: z.string().optional(),
+    generation: z.number(),
+    preferences: KreeyaConfigSchema.shape.preferences,
+    securitySummary: z.object({
+      netBlocked: z.boolean(),
+      nonoInstalled: z.boolean().optional(),
+      nonoVersion: z.string().optional(),
+      memoryCap: z.enum(['cgroup', 'rlimit', 'unsupported']).optional(),
+      classifierMode: z.string(),
+      consecutiveBlocks: z.number(),
+      sessionBlocks: z.number(),
+      timeoutMs: z.number(),
+    }),
+    pendingSkillsCount: z.number(),
+    usage: z.object({
+      inputTokens: z.number(),
+      outputTokens: z.number(),
+      cachedTokens: z.number(),
+      reasoningTokens: z.number(),
+      costUsd: z.number(),
+    }),
+    pendingApprovals: z.array(
+      z.object({
+        approvalId: z.string(),
+        sessionId: z.string(),
+        tool: z.string(),
+        command: z.string(),
+        reason: z.string(),
+      }),
+    ),
+    pendingQuestions: z.array(
+      z.object({
+        questionId: z.string(),
+        sessionId: z.string(),
+        question: z.string(),
+        options: z.array(z.string()),
+        multiSelect: z.boolean(),
+      }),
+    ),
+  }),
+  z.object({
+    event: z.literal('ui_config_updated'),
+    generation: z.number(),
+    ui: UiPreferencesSchema,
+  }),
+  z.object({
+    event: z.literal('approval_request'),
+    approvalId: z.string(),
+    sessionId: z.string(),
+    tool: z.string(),
+    command: z.string(),
+    reason: z.string(),
+  }),
+  z.object({
+    event: z.literal('approval_resolved'),
+    approvalId: z.string(),
+    sessionId: z.string(),
+    decision: z.enum(['allow-once', 'allow-session', 'deny-once']),
+    denialReason: z
+      .enum(['user-denied', 'no-approval-channel', 'timeout', 'aborted', 'session-closed'])
+      .optional(),
+  }),
+  z.object({
+    event: z.literal('question_request'),
+    questionId: z.string(),
+    sessionId: z.string(),
+    question: z.string(),
+    options: z.array(z.string()),
+    multiSelect: z.boolean(),
+  }),
+  z.object({
+    event: z.literal('question_resolved'),
+    questionId: z.string(),
+    sessionId: z.string(),
+    cancelled: z.boolean(),
+    cancelReason: z.enum(['no-client', 'timeout', 'aborted', 'cleared', 'user']).optional(),
+  }),
+  z.object({
+    event: z.literal('stream_delta'),
+    sessionId: z.string(),
+    turn: z.number(),
+    kind: z.enum(['text', 'thinking']),
+    text: z.string(),
+    /** When this delta was produced (daemon clock). A rendered block shows its first delta's ts. */
+    ts: z.string(),
+  }),
+  z.object({
+    event: z.literal('tool_call'),
+    sessionId: z.string(),
+    turn: z.number(),
+    tool: z.string(),
+    target: z.string().optional(),
+    /** When the model issued the call (same as the persisted tool_call event). */
+    ts: z.string(),
+  }),
+  z.object({
+    event: z.literal('tool_diff'),
+    sessionId: z.string(),
+    turn: z.number(),
+    tool: z.enum(['edit_file', 'write_file']),
+    filePath: z.string(),
+    diff: z.string(),
+    addedLines: z.number(),
+    removedLines: z.number(),
+    /** When the edit landed on disk. */
+    ts: z.string(),
+  }),
+  z.object({
+    event: z.literal('tool_result'),
+    sessionId: z.string(),
+    turn: z.number(),
+    tool: z.string(),
+    target: z.string().optional(),
+    output: z.string(),
+    isError: z.boolean(),
+    /** When the result was recorded (same as the persisted tool_result event). */
+    ts: z.string(),
+  }),
+  z.object({
+    event: z.literal('subagent_update'),
+    rootSessionId: z.string(),
+    subagent: SubagentSummarySchema,
+  }),
+  z.object({
+    event: z.literal('subagent_delta'),
+    rootSessionId: z.string(),
+    subagentId: z.string(),
+    kind: z.enum(['text', 'thinking']),
+    text: z.string(),
+  }),
+  z.object({
+    event: z.literal('control_alert'),
+    level: z.enum(['error', 'warning']),
+    reason: z.string(),
+  }),
+])
+
+export type DaemonPushEvent = z.infer<typeof DaemonPushEventSchema>
 
 export const IpcResponseSchema = z.discriminatedUnion('ok', [
   z.object({
