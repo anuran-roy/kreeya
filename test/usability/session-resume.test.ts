@@ -79,8 +79,8 @@ describe('Session resume (--resume, /resume, and exit resume banner)', () => {
     expect(resumed.state.turnCount).toBe(1)
     expect(resumed.tamperedSkills).toEqual([])
     expect(resumed.transcript).toEqual([
-      { role: 'user', text: 'Remember my favorite color is cyan' },
-      { role: 'assistant', text: 'Reply to: Remember my favorite color is cyan' },
+      { role: 'user', text: 'Remember my favorite color is cyan', ts: expect.any(String) },
+      { role: 'assistant', text: 'Reply to: Remember my favorite color is cyan', ts: expect.any(String) },
     ])
 
     // Worktree must exist on disk after resume
