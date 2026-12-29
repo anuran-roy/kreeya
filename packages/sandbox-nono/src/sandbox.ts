@@ -21,6 +21,10 @@ export interface NonoShellSpec {
   worktreeGitDir?: string // <repo>/.git/worktrees/<name> (mounted READ-ONLY)
   gitViewDir?: string // Host-owned read-only git common-dir view outside scratchRoot
   extraReadPaths?: string[] // Additional host paths mounted READ-ONLY (e.g. repo node_modules)
+  /** Set only when the user trusts the workspace; gates toolchainReadPaths below. Defaults to false. */
+  trustedWorkspace?: boolean
+  /** Language toolchains (Go, Rust, ...) and user `security.allowRead` paths: READ-ONLY, trusted only. */
+  toolchainReadPaths?: string[]
   /**
    * Informational only: whether the host hid skill dirs at provisioning time. It NEVER skips the
    * per-command check below. Every command is refused while `.kreeya/skills` or `.agents/skills`
@@ -134,7 +138,9 @@ export function buildNonoArgs(
     addRoFile(path.join(spec.parentGitDir, 'index'))
   }
 
-  for (const roPath of spec.extraReadPaths ?? []) {
+  // Toolchain read+execute grants apply if and only if the user trusts the workspace.
+  const toolchainPaths = spec.trustedWorkspace ? (spec.toolchainReadPaths ?? []) : []
+  for (const roPath of [...(spec.extraReadPaths ?? []), ...toolchainPaths]) {
     if (!roPath || seenRoDir.has(roPath)) continue
     seenRoDir.add(roPath)
     args.push('--read', roPath)
@@ -284,12 +290,99 @@ export function detectToolchainReadPaths(): string[] {
   return [...roots]
 }
 
+const SYSTEM_PREFIXES = new Set(['/', '/usr', '/usr/local', '/bin', '/sbin'])
+
+/**
+ * Language toolchains the sandboxed shell may read and execute (never write), granted only in a
+ * trusted workspace. Covers every directory on PATH: outside $HOME the toolchain prefix (the `bin`
+ * dir's parent, e.g. /usr/local/go) is granted, inside $HOME only the bin dir itself, so dotfiles
+ * such as ~/.local/share stay unreadable. Also grants the Rust toolchain store and the cargo/Go
+ * module caches, which those tools need even though the shell's HOME is the scratch dir.
+ */
+export function detectLanguageToolchainPaths(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = os.homedir(),
+): string[] {
+  const out = new Set<string>()
+  const underHome = (p: string) => p === home || p.startsWith(`${home}${path.sep}`)
+  const addBinDir = (binDir: string) => {
+    if (underHome(binDir)) {
+      if (binDir !== home) out.add(binDir)
+      return
+    }
+    const prefix = path.basename(binDir) === 'bin' ? path.dirname(binDir) : binDir
+    if (!SYSTEM_PREFIXES.has(prefix)) out.add(prefix)
+  }
+  for (const dir of (env.PATH ?? '').split(path.delimiter)) {
+    if (!dir || !path.isAbsolute(dir)) continue
+    let realDir: string
+    try {
+      realDir = fs.realpathSync(dir)
+    } catch {
+      continue
+    }
+    addBinDir(realDir)
+    let entries: fs.Dirent[] = []
+    try {
+      entries = fs.readdirSync(realDir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (!entry.isSymbolicLink()) continue
+      try {
+        addBinDir(path.dirname(fs.realpathSync(path.join(realDir, entry.name))))
+      } catch {
+        // Dangling symlink
+      }
+    }
+  }
+  for (const p of Object.values(toolchainHomes(env, home))) out.add(p)
+  return [...out].filter((p) => p !== home && fs.existsSync(p))
+}
+
+/** Real toolchain stores/caches that must be visible (read-only) from the scratch HOME. */
+export function toolchainHomes(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = os.homedir(),
+): { RUSTUP_HOME?: string; GOMODCACHE?: string; CARGO_REGISTRY?: string; CARGO_GIT?: string } {
+  const existing = (p?: string) => (p && fs.existsSync(p) ? p : undefined)
+  const cargoHome = env.CARGO_HOME || path.join(home, '.cargo')
+  const goPath = (env.GOPATH || path.join(home, 'go')).split(path.delimiter)[0]
+  const res = {
+    RUSTUP_HOME: existing(env.RUSTUP_HOME || path.join(home, '.rustup')),
+    GOMODCACHE: existing(env.GOMODCACHE || path.join(goPath, 'pkg', 'mod')),
+    CARGO_REGISTRY: existing(path.join(cargoHome, 'registry')),
+    CARGO_GIT: existing(path.join(cargoHome, 'git')),
+  }
+  return Object.fromEntries(Object.entries(res).filter(([, v]) => v)) as typeof res
+}
+
+/**
+ * Points the shell's scratch CARGO_HOME at the real registry/git caches (read-only symlinks), so
+ * cargo builds offline from what is installed while its lock files stay writable in scratch.
+ */
+function linkCargoCaches(scratchRoot: string, homes: ReturnType<typeof toolchainHomes>) {
+  const cargoHome = path.join(scratchRoot, '.cargo')
+  for (const [name, target] of [
+    ['registry', homes.CARGO_REGISTRY],
+    ['git', homes.CARGO_GIT],
+  ] as const) {
+    if (!target) continue
+    const link = path.join(cargoHome, name)
+    if (fs.existsSync(link)) continue
+    fs.mkdirSync(cargoHome, { recursive: true })
+    fs.symlinkSync(target, link)
+  }
+}
+
 export class NonoCliSandbox extends Service {
   private readonly isLinux = process.platform === 'linux'
   private readonly activeBySession = new Map<string, Set<number>>()
   private readonly nonoBin: string
   private readonly supportsMemoryFlag: boolean
   private readonly toolchainReadPaths: string[]
+  private readonly languageToolchainPaths: string[]
   private readonly profilePath: string | undefined
   readonly probe: NonoProbeResult
 
@@ -305,6 +398,7 @@ export class NonoCliSandbox extends Service {
       (this.isLinux && this.probe.installed ? probeNonoSupportsMemoryFlag(this.nonoBin) : false)
     this.probe.memoryCap = this.supportsMemoryFlag ? 'cgroup' : 'unsupported'
     this.toolchainReadPaths = detectToolchainReadPaths()
+    this.languageToolchainPaths = detectLanguageToolchainPaths()
     this.profilePath = this.probe.installed ? createNoTmpNonoProfile(this.isLinux) : undefined
     this.ctx.effect(() => () => {
       this.killAllActive()
@@ -365,6 +459,10 @@ export class NonoCliSandbox extends Service {
       {
         ...spec,
         extraReadPaths: [...(spec.extraReadPaths ?? []), ...this.toolchainReadPaths],
+        toolchainReadPaths: [
+          ...this.languageToolchainPaths,
+          ...(spec.toolchainReadPaths ?? []).filter((p) => path.isAbsolute(p) && fs.existsSync(p)),
+        ],
       },
       {
         isLinux: this.isLinux,
@@ -392,6 +490,13 @@ export class NonoCliSandbox extends Service {
       GIT_WORK_TREE: spec.worktreeDir,
       ...(effectiveGitDir ? { GIT_DIR: effectiveGitDir } : {}),
       ...(spec.gitViewDir ? { GIT_COMMON_DIR: spec.gitViewDir } : {}),
+    }
+    if (spec.trustedWorkspace) {
+      const homes = toolchainHomes()
+      if (homes.RUSTUP_HOME) env.RUSTUP_HOME = homes.RUSTUP_HOME
+      if (homes.GOMODCACHE) env.GOMODCACHE = homes.GOMODCACHE
+      if (process.env.GOROOT) env.GOROOT = process.env.GOROOT
+      linkCargoCaches(spec.scratchRoot, homes)
     }
 
     return new Promise((resolve, reject) => {
