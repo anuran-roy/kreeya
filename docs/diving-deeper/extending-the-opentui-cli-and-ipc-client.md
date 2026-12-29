@@ -58,7 +58,7 @@ An approval can pop up while you are typing, or when you switch to a tab that is
 
 ### Inspecting sub-agents (`/agents`) and copying text
 
-`/agents` opens `AgentsModalController` even while a parent turn is busy (it bypasses prompt queueing). Selecting a sub-agent hides `inputBox` (disabling all typing) and renders `SubagentInspectController` with live `subagent_delta` and `subagent_update` push frames. While the sub-agent is running, `Esc` sends `interrupt_subagent`; once stopped or completed, `Esc` returns to the main session. Pressing `d` in the `/agents` list sends `cleanup_subagent` to delete a finished sub-agent's retained worktree.
+`/agents` opens `AgentsModalController` even while a parent turn is busy (it bypasses prompt queueing). Selecting a sub-agent hides `inputBox` (disabling all typing) and renders `SubagentInspectController` with live `subagent_delta` and `subagent_update` push frames. `Esc` or `Backspace` always returns to the main (parent) session view without affecting the sub-agent, which keeps running in the background. While the sub-agent is running, `x` sends `interrupt_subagent`. Pressing `d` in the `/agents` list sends `cleanup_subagent` to delete a finished sub-agent's retained worktree.
 
 Mouse text selection triggers `copyToClipboard` in `packages/cli/src/tui/clipboard.ts`, writing both an OSC 52 terminal escape sequence and the native OS clipboard (`pbcopy`, `wl-copy`, `xclip`, or `xsel`). Pure formatting and controller modules (`layout.ts`, `tui-tabs.ts`, `settings-modal.ts`, `model-picker-modal.ts`, `sessions-modal.ts`, `agents-modal.ts`, `question-modal.ts`, `api-key-modal.ts`, `commands.ts`) live outside the renderer loop for headless unit testing.
 

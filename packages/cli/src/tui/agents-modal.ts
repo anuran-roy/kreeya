@@ -153,16 +153,22 @@ export class SubagentInspectController {
   }
 
   /**
-   * Read-only subagent view only permits Esc:
-   * - While the subagent is running (and not yet interrupted), Esc interrupts it.
-   * - Once completed/interrupted (or if Esc is pressed again), Esc returns to the main TUI.
+   * Read-only subagent view key semantics:
+   * - Esc / Backspace always return to the parent (main session) view without touching
+   *   the subagent, which keeps running in the background.
+   * - `x` interrupts the subagent while it is running (once).
    */
-  handleEscape(): 'interrupt' | 'exit' {
+  handleEscape(): 'exit' {
+    return 'exit'
+  }
+
+  /** Returns true when an interrupt should be sent (running and not already requested). */
+  requestInterrupt(): boolean {
     if (this.summary.status === 'running' && !this.interruptRequested) {
       this.interruptRequested = true
-      return 'interrupt'
+      return true
     }
-    return 'exit'
+    return false
   }
 
   renderHeader(width = 90): string {
@@ -179,10 +185,10 @@ export class SubagentInspectController {
     let raw: string
     if (this.summary.status === 'running') {
       raw = this.interruptRequested
-        ? `Interrupting ${this.summary.sessionId}… · Press Esc again to return to main session`
-        : `READ-ONLY SUBAGENT VIEW · Typing disabled · Esc Interrupt subagent · PgUp/PgDn Scroll`
+        ? `Interrupting ${this.summary.sessionId}… · Esc/Backspace Back to main session · PgUp/PgDn Scroll`
+        : `READ-ONLY SUBAGENT VIEW · Typing disabled · Esc/Backspace Back to main session · x Interrupt subagent · PgUp/PgDn Scroll`
     } else {
-      raw = `READ-ONLY SUBAGENT VIEW [${this.summary.status}] · Typing disabled · Esc Return to main session · PgUp/PgDn Scroll`
+      raw = `READ-ONLY SUBAGENT VIEW [${this.summary.status}] · Typing disabled · Esc/Backspace Back to main session · PgUp/PgDn Scroll`
     }
     return truncateToWidth(raw, Math.max(20, width - 2))
   }
