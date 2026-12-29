@@ -135,7 +135,7 @@ New repositories start untrusted. Until you trust the repository, `kreeya` restr
    ```text
    /trust
    ```
-2. Prefix a line with `!` in the prompt box to send a command through the 5-stage `ExecPolicyService` gate and `NonoCliSandbox`:
+2. Prefix a line with `!` in the prompt box to send a command through the four `ExecPolicyService` checks and then the `NonoCliSandbox`:
    ```text
    !git status --short
    ```

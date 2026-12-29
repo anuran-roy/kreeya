@@ -2,7 +2,7 @@
 
 ## Intent
 
-Every `shell()` invocation passes through five sequential checks before `NonoCliSandbox` spawns a process. Static rules and the circuit breaker enforce hard boundaries; the stateless `kreeya-classifier` daemon triages ambiguous commands inside those boundaries.
+Every `shell()` invocation passes four policy checks in `ExecPolicyService`, then runs confined in a `NonoCliSandbox` child. Counting that confined run, the gate has five stages. Static rules and the circuit breaker enforce hard boundaries; the stateless `kreeya-classifier` daemon triages ambiguous commands inside those boundaries.
 
 ## Design decisions
 

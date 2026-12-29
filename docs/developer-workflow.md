@@ -281,6 +281,6 @@ Nothing to clean up — the agent worked in your repo.
 
 - [Getting Started](./getting-started.md) — bootstrap, trust a repo, run a confined command, approve a skill, open the TUI.
 - [Confining shell commands with nono](./diving-deeper/design/confining-shell-commands-with-nono.md) — the git view, `/tmp` denial, `pipefail`, and process reaping in detail.
-- [Gating commands with ExecPolicy and the safety classifier](./diving-deeper/design/gating-commands-with-exec-policy-and-classifier.md) — the five stages, `shadow` vs `enforce`, and how to bring your own classifier.
+- [Gating commands with ExecPolicy and the safety classifier](./diving-deeper/design/gating-commands-with-exec-policy-and-classifier.md) — the four policy checks before the `nono` run, `shadow` vs `enforce`, and how to bring your own classifier.
 - [Spawning sub-agents and running review cycles](./diving-deeper/design/spawning-subagents-and-running-review-cycles.md) — `readonly` vs `isolated-write`, change merging, and the five review rules.
 - [Sub-Agent, Review Workflow, Daemon, and CLI](./reference/subagent-workflow-daemon-and-cli.md) — full CLI flag list, slash-command table, and tab shortcuts.
