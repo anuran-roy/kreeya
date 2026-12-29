@@ -44,6 +44,7 @@ function isBlockedSkillPath(relFromWorktree: string): boolean {
 
 export class SessionToolsService extends Service {
   static readonly inject = ['execPolicy', 'sandbox', 'workspace'] as const
+  private readonly loadedSkillIds = new Set<string>()
 
   constructor(
     ctx: Context,
@@ -77,6 +78,27 @@ export class SessionToolsService extends Service {
     }
   }
 
+  private async resolveExtraReadRoots(): Promise<string[]> {
+    const raw = this.ctx.workspace.paths.extraReadPaths ?? []
+    const roots: string[] = []
+    for (const p of raw) {
+      const real = await fs.realpath(p).catch(() => path.resolve(p))
+      roots.push(real)
+    }
+    return roots
+  }
+
+  private async resolveLoadedSkillRoots(): Promise<string[]> {
+    if (!this.ctx.sessionSkills || this.loadedSkillIds.size === 0) return []
+    const roots: string[] = []
+    for (const pin of this.ctx.sessionSkills.getApprovedPins()) {
+      if (!this.loadedSkillIds.has(pin.id)) continue
+      const real = await fs.realpath(pin.canonicalDir).catch(() => path.resolve(pin.canonicalDir))
+      roots.push(real)
+    }
+    return roots
+  }
+
   private async resolveWorktreePath(relOrAbs: string, forWrite = false): Promise<string> {
     const worktreeRoot = await fs.realpath(this.ctx.workspace.paths.worktreePath)
     const candidate = path.isAbsolute(relOrAbs)
@@ -85,17 +107,37 @@ export class SessionToolsService extends Service {
 
     // Always resolve through existing symlinks (or nearest existing ancestor for new files)
     const resolved = await this.resolveExistingAncestorRealpath(candidate)
-    if (!isInsideOrEqual(resolved, worktreeRoot)) {
+    const inWorktree = isInsideOrEqual(resolved, worktreeRoot)
+    const inExtraRead =
+      !inWorktree &&
+      !forWrite &&
+      (await this.resolveExtraReadRoots()).some((root) => isInsideOrEqual(resolved, root))
+    const inLoadedSkill =
+      !inWorktree &&
+      !inExtraRead &&
+      !forWrite &&
+      (await this.resolveLoadedSkillRoots()).some((root) => isInsideOrEqual(resolved, root))
+    if (!inWorktree && !inExtraRead && !inLoadedSkill) {
       throw new Error(`Path escapes worktree boundary: ${relOrAbs}`)
     }
 
+    // Re-verify full-directory SHA-256 on every read inside a loaded approved skill directory
+    // (ARCHITECTURE.md §9). Skill dirs are never added to workspace.paths.extraReadPaths, so
+    // sandboxed shell commands cannot bypass load_skill, and revoked pins are rejected immediately.
+    if (inLoadedSkill && this.ctx.sessionSkills) {
+      await this.ctx.sessionSkills.verifyApprovedSkillPath(resolved)
+    }
+
     // Block all file-tool access (read & write) to .kreeya/skills and .agents/skills so
-    // load_skill is the only route to approved skills (and only SKILL.md is ever exposed).
+    // load_skill is the only route to approved skills.
     const relFromWorktree = path.relative(worktreeRoot, resolved)
     const candidateRelFromWorktree = path.relative(worktreeRoot, candidate)
-    if (isBlockedSkillPath(relFromWorktree) || isBlockedSkillPath(candidateRelFromWorktree)) {
+    if (
+      (inWorktree && isBlockedSkillPath(relFromWorktree)) ||
+      isBlockedSkillPath(candidateRelFromWorktree)
+    ) {
       throw new Error(
-        `Access to skill directory "${relOrAbs}" is blocked; use load_skill("<skillId>") to read approved skills (only SKILL.md is accessible).`,
+        `Access to skill directory "${relOrAbs}" is blocked; use load_skill("<skillId>") to read approved skills.`,
       )
     }
 
@@ -225,31 +267,46 @@ export class SessionToolsService extends Service {
   async grep(pattern: string, subPath = '.'): Promise<GrepMatch[]> {
     const absDir = await this.resolveWorktreePath(subPath, false)
     const worktreeRoot = await fs.realpath(this.ctx.workspace.paths.worktreePath)
+    const extraRoots = await this.resolveExtraReadRoots()
+    const skillRoots = await this.resolveLoadedSkillRoots()
+    const allowedRoots = [worktreeRoot, ...extraRoots, ...skillRoots]
     const re = new RegExp(pattern)
     const matches: GrepMatch[] = []
+    const visitedDirs = new Set<string>()
 
-    const walk = async (dir: string) => {
-      const real = await fs.realpath(dir).catch(() => null)
-      if (!real || !isInsideOrEqual(real, worktreeRoot)) return
+    const walk = async (logicalPath: string) => {
+      const real = await fs.realpath(logicalPath).catch(() => null)
+      if (!real || !allowedRoots.some((root) => isInsideOrEqual(real, root))) return
+      if (skillRoots.some((root) => isInsideOrEqual(real, root)) && this.ctx.sessionSkills) {
+        await this.ctx.sessionSkills.verifyApprovedSkillPath(real)
+      }
       const stat = await fs.stat(real).catch(() => null)
       if (!stat) return
       if (stat.isFile()) {
-        await this.notifyLazyInstructions(real)
+        if (isInsideOrEqual(real, worktreeRoot)) {
+          await this.notifyLazyInstructions(real)
+        }
         const content = await fs.readFile(real, 'utf8').catch(() => '')
         const lines = content.split('\n')
+        const displayFile = isInsideOrEqual(logicalPath, worktreeRoot)
+          ? path.relative(worktreeRoot, logicalPath)
+          : path.relative(worktreeRoot, real)
         lines.forEach((text, idx) => {
           if (re.test(text)) {
-            matches.push({ file: path.relative(worktreeRoot, real), line: idx + 1, text })
+            matches.push({ file: displayFile, line: idx + 1, text })
           }
         })
         return
       }
+      if (visitedDirs.has(real)) return
+      visitedDirs.add(real)
       const entries = await fs.readdir(real, { withFileTypes: true }).catch(() => [])
       for (const entry of entries) {
         if (entry.name === '.git' || entry.name === 'node_modules') continue
-        const nextPath = path.join(real, entry.name)
-        if (isBlockedSkillPath(path.relative(worktreeRoot, nextPath))) continue
-        await walk(nextPath)
+        const nextLogical = path.join(logicalPath, entry.name)
+        const nextRel = path.relative(worktreeRoot, nextLogical)
+        if (isBlockedSkillPath(nextRel)) continue
+        await walk(nextLogical)
       }
     }
 
@@ -261,14 +318,25 @@ export class SessionToolsService extends Service {
     if (!this.ctx.sessionSkills) {
       throw new Error('sessionSkills service is not mounted')
     }
-    return this.ctx.sessionSkills.readApprovedSkill(skillId)
+    try {
+      const content = await this.ctx.sessionSkills.readApprovedSkill(skillId)
+      this.loadedSkillIds.add(skillId)
+      return content
+    } catch (err) {
+      this.loadedSkillIds.delete(skillId)
+      throw err
+    }
   }
 
   private runWtGit(cwd: string, args: string[], env?: NodeJS.ProcessEnv) {
+    const excludeFile = this.ctx.workspace.paths.gitViewDir
+      ? path.join(this.ctx.workspace.paths.gitViewDir, 'info', 'exclude')
+      : null
+    const fullArgs = excludeFile ? ['-c', `core.excludesFile=${excludeFile}`, ...args] : args
     if (cwd === this.ctx.workspace.paths.worktreePath && this.ctx.workspace.paths.worktreeGitDir) {
-      return runHardenedWorktreeGit(this.ctx.workspace.paths.worktreeGitDir, cwd, args, env)
+      return runHardenedWorktreeGit(this.ctx.workspace.paths.worktreeGitDir, cwd, fullArgs, env)
     }
-    return runHardenedGit(cwd, args, env)
+    return runHardenedGit(cwd, fullArgs, env)
   }
 
   async gitHeadSha(cwd = this.ctx.workspace.paths.worktreePath): Promise<string> {
@@ -291,12 +359,28 @@ export class SessionToolsService extends Service {
     return stdout
   }
 
+  private async unstageNodeModules(cwd: string): Promise<void> {
+    await this.runWtGit(cwd, ['reset', '-q', '--', 'node_modules']).catch(() => {})
+    try {
+      const { stdout: staged } = await this.runWtGit(cwd, ['diff', '--cached', '--name-only'])
+      const nmPaths = staged
+        .split('\n')
+        .map((s) => s.trim())
+        .filter((p) => p === 'node_modules' || p.endsWith('/node_modules'))
+      if (nmPaths.length > 0) {
+        await this.runWtGit(cwd, ['reset', '-q', '--', ...nmPaths]).catch(() => {})
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
   async gitSnapshotCommit(worktreePath: string, refName: string): Promise<string> {
     if (this.opts.readOnly) {
       throw new Error('Mutating git tools are stripped in readonly mode')
     }
     await this.runWtGit(worktreePath, ['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS])
-    await this.runWtGit(worktreePath, ['reset', '-q', '--', 'node_modules']).catch(() => {})
+    await this.unstageNodeModules(worktreePath)
     const { stdout: treeSha } = await this.runWtGit(worktreePath, ['write-tree'])
     const { stdout: parentSha } = await this.runWtGit(worktreePath, ['rev-parse', 'HEAD'])
     const { stdout: commitSha } = await this.runWtGit(
@@ -322,20 +406,7 @@ export class SessionToolsService extends Service {
       throw new Error('Mutating git tools are stripped in readonly mode')
     }
     await this.runWtGit(cwd, ['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS])
-    await this.runWtGit(cwd, ['reset', '-q', '--', 'node_modules']).catch(() => {})
-    // Also unstage any symlinked workspace package node_modules
-    try {
-      const { stdout: staged } = await this.runWtGit(cwd, ['diff', '--cached', '--name-only'])
-      const nmPaths = staged
-        .split('\n')
-        .map((s) => s.trim())
-        .filter((p) => p === 'node_modules' || p.endsWith('/node_modules'))
-      if (nmPaths.length > 0) {
-        await this.runWtGit(cwd, ['reset', '-q', '--', ...nmPaths]).catch(() => {})
-      }
-    } catch {
-      // Ignore
-    }
+    await this.unstageNodeModules(cwd)
 
     // Use the user's configured git name and email from the host repo/global config
     const repoRoot = this.ctx.workspace.paths.repoRoot

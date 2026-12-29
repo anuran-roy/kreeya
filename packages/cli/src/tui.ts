@@ -155,6 +155,7 @@ export function formatHeaderSummary(
     netBlocked?: boolean
     nonoInstalled?: boolean
     nonoVersion?: string
+    memoryCap?: 'cgroup' | 'rlimit' | 'unsupported'
     classifierMode?: string
   },
 ): string {
@@ -168,6 +169,7 @@ export function formatHeaderSummary(
     'kreeya',
     `session:${state.sessionId}`,
     sandboxBadge,
+    ...(opts?.memoryCap === 'unsupported' ? ['mem:unsupported'] : []),
     `cls:${opts?.classifierMode ?? 'enforce'}`,
   ]
   if (pendingCount > 0) {
@@ -244,6 +246,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let activeNetBlocked = false
   let activeNonoInstalled: boolean | undefined = undefined
   let activeNonoVersion: string | undefined = undefined
+  let activeMemoryCap: 'cgroup' | 'rlimit' | 'unsupported' | undefined = undefined
 
   let activeTheme: KreeyaTheme = await resolveEffectiveTheme({
     ui: activeUiPrefs,
@@ -923,6 +926,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       netBlocked: activeNetBlocked,
       nonoInstalled: activeNonoInstalled,
       nonoVersion: activeNonoVersion,
+      memoryCap: activeMemoryCap,
       classifierMode: activeClassifierMode,
       activeSkillsCount: appState.activeSkills.length,
       pendingSkillsCount: appState.pendingSkills.length,
@@ -1746,6 +1750,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     activeNetBlocked = ev.securitySummary.netBlocked
     activeNonoInstalled = ev.securitySummary.nonoInstalled
     activeNonoVersion = ev.securitySummary.nonoVersion
+    activeMemoryCap = ev.securitySummary.memoryCap
     if (
       ev.securitySummary.classifierMode === 'off' ||
       ev.securitySummary.classifierMode === 'shadow' ||

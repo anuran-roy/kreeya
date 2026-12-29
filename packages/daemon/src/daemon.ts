@@ -351,6 +351,7 @@ export class KreeyaDaemon {
         netBlocked: snap.config.security.allowDomains.length === 0,
         nonoInstalled: this.sandbox.probe.installed,
         nonoVersion: this.sandbox.probe.version,
+        memoryCap: this.sandbox.probe.memoryCap,
         classifierMode: snap.config.rootServices.classifierMode,
         consecutiveBlocks: state.breaker.consecutiveBlocks,
         sessionBlocks: state.breaker.sessionBlocks,

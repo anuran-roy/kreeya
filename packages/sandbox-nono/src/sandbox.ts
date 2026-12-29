@@ -154,12 +154,16 @@ export function buildNonoArgs(
     args.push('--block-net')
   }
 
-  if (opts.isLinux && opts.supportsMemoryFlag) {
+  const useCgroupMemory = Boolean(opts.isLinux && opts.supportsMemoryFlag && spec.memoryLimitMb > 0)
+  if (useCgroupMemory) {
     args.push('--memory', `${spec.memoryLimitMb}M`)
   }
 
   // Wrap shell execution via argv inside nono so host never parses the command string.
   // Enable pipefail when supported so failed pipeline stages are never hidden.
+  // Note: we intentionally do NOT fall back to `ulimit -v` (RLIMIT_AS) when cgroup v2 is
+  // unavailable because Node/V8 reserves >2 GiB virtual address space and would crash; instead
+  // `probe.memoryCap` reports `'unsupported'` and the TUI status strip surfaces `mem:unsupported`.
   const shellBin = fs.existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh'
   const wrappedCommand = `set -o pipefail 2>/dev/null || true\n${spec.command}`
   args.push('--', '/usr/bin/env', `HOME=${spec.scratchRoot}`, shellBin, '-c', wrappedCommand)
@@ -187,10 +191,13 @@ export function reachableSkillDirs(worktreeDir: string): string[] {
   return found
 }
 
+export type MemoryCapBackend = 'cgroup' | 'rlimit' | 'unsupported'
+
 export interface NonoProbeResult {
   installed: boolean
   version?: string
   binary: string
+  memoryCap?: MemoryCapBackend
 }
 
 export function probeNonoBinary(nonoBin = 'nono'): NonoProbeResult {
@@ -215,7 +222,19 @@ function probeNonoSupportsMemoryFlag(nonoBin: string): boolean {
   try {
     execFileSync(
       nonoBin,
-      ['run', '--silent', '--no-diagnostics', '--block-net', '--memory', '256M', '--', '/bin/sh', '-c', 'true'],
+      [
+        'run',
+        '--silent',
+        '--no-diagnostics',
+        '--allow-cwd',
+        '--block-net',
+        '--memory',
+        '256M',
+        '--',
+        '/bin/sh',
+        '-c',
+        'true',
+      ],
       {
         timeout: 3_000,
         stdio: 'ignore',
@@ -284,6 +303,7 @@ export class NonoCliSandbox extends Service {
     this.supportsMemoryFlag =
       opts.supportsMemoryFlag ??
       (this.isLinux && this.probe.installed ? probeNonoSupportsMemoryFlag(this.nonoBin) : false)
+    this.probe.memoryCap = this.supportsMemoryFlag ? 'cgroup' : 'unsupported'
     this.toolchainReadPaths = detectToolchainReadPaths()
     this.profilePath = this.probe.installed ? createNoTmpNonoProfile(this.isLinux) : undefined
     this.ctx.effect(() => () => {
@@ -332,7 +352,7 @@ export class NonoCliSandbox extends Service {
       return {
         code: 126,
         stdout: '',
-        stderr: `[sandbox:skills] Refused to run: ${exposed.join(', ')} is reachable in ${spec.worktreeDir}, and the sandbox cannot hide it on every OS. Repository skills are only readable via load_skill. Remove that directory from the worktree, or run this session on a Kreeya-managed worktree (the default) instead of the repository checkout.\n`,
+        stderr: `[sandbox:skills] Refused to run: ${exposed.join(', ')} is reachable in ${spec.worktreeDir}, and the sandbox cannot hide it on every OS. Repository skills are only readable via load_skill. Remove that directory from the worktree (or run /undo to clear this), or run this session on a Kreeya-managed worktree (the default) instead of the repository checkout.\n`,
         timedOut: false,
         aborted: false,
       }

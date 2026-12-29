@@ -114,6 +114,18 @@ export class CheckpointManager {
       await this.git(['read-tree', 'HEAD'], idxEnv)
       await this.git(['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS], idxEnv)
       await this.git(['reset', '-q', '--', 'node_modules'], idxEnv).catch(() => {})
+      try {
+        const { stdout: staged } = await this.git(['diff', '--cached', '--name-only'], idxEnv)
+        const nmPaths = staged
+          .split('\n')
+          .map((s) => s.trim())
+          .filter((p) => p === 'node_modules' || p.endsWith('/node_modules'))
+        if (nmPaths.length > 0) {
+          await this.git(['reset', '-q', '--', ...nmPaths], idxEnv).catch(() => {})
+        }
+      } catch {
+        // Ignore
+      }
       const { stdout: treeSha } = await this.git(['write-tree'], idxEnv)
       const { stdout: parentSha } = await this.git(['rev-parse', 'HEAD'])
       const { stdout: commitSha } = await this.git(

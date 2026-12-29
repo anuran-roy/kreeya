@@ -714,6 +714,22 @@ export async function buildReadOnlyGitView(
     await fs.symlink(src, path.join(gitViewDir, name))
   }
 
+  // Copy info/exclude into the host-owned git view (never symlink or mutate parentGitDir/info,
+  // which is outside nono's Landlock read grants on Linux and keeps the host repo's .git untouched).
+  // Also exclude bare `node_modules` (no trailing slash) so hydrated node_modules symlinks don't
+  // show up as untracked in `git status` when `.gitignore` only has `node_modules/`.
+  const parentExclude = path.join(parentGitDir, 'info', 'exclude')
+  const existingExclude = await fs.readFile(parentExclude, 'utf8').catch(() => '')
+  const lines = existingExclude.split(/\r?\n/).map((l) => l.trim())
+  const needsNm = !lines.includes('node_modules')
+  const prefix = existingExclude.length > 0 && !existingExclude.endsWith('\n') ? '\n' : ''
+  const finalExclude = needsNm ? `${existingExclude}${prefix}node_modules\n` : existingExclude
+  await fs.mkdir(path.join(gitViewDir, 'info'), { recursive: true, mode: 0o700 })
+  await fs.writeFile(path.join(gitViewDir, 'info', 'exclude'), finalExclude, {
+    encoding: 'utf8',
+    mode: 0o600,
+  })
+
   // Extract ONLY core.repositoryformatversion and extensions.* from parent .git/config
   let formatVersion = '0'
   const extensions: Array<[string, string]> = []
@@ -867,6 +883,7 @@ async function discoverWorkspacePackageDirs(repoRoot: string): Promise<string[]>
 async function collectHostNodeModulesPaths(repoRoot: string): Promise<Array<{ relPkg: string; realNm: string }>> {
   const results: Array<{ relPkg: string; realNm: string }> = []
   const seen = new Set<string>()
+  const canonicalRepo = await fs.realpath(repoRoot).catch(() => path.resolve(repoRoot))
   const relDirs = ['', ...(await discoverWorkspacePackageDirs(repoRoot))]
 
   for (const relPkg of relDirs) {
@@ -876,7 +893,10 @@ async function collectHostNodeModulesPaths(repoRoot: string): Promise<Array<{ re
       .then((s) => s.isDirectory())
       .catch(() => false)
     if (!hasNm) continue
-    const realNm = await fs.realpath(nm).catch(() => nm)
+    const realNm = await fs.realpath(nm).catch(() => null)
+    if (!realNm) continue
+    // Never admit a node_modules symlink that resolves outside the repository root.
+    if (realNm !== canonicalRepo && !realNm.startsWith(`${canonicalRepo}${path.sep}`)) continue
     if (seen.has(realNm)) continue
     seen.add(realNm)
     results.push({ relPkg, realNm })

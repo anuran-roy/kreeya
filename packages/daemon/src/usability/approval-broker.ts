@@ -66,20 +66,20 @@ export interface ProjectAllowlistFile {
 
 export const PROJECT_ALLOWLIST_REL_PATH = path.join('.kreeya', 'allowlist.json')
 
-const SHELL_CHAIN_RE = /(?:&&|\|\||[;|`\n]|\$\()/
+const SHELL_CHAIN_RE = /(?:&&|\|\||[;|&<>`\n]|\$\()/
 
 /**
  * Matches an exact command or a safe whitespace-delimited prefix (e.g. `pnpm test` matches
- * `pnpm test --watch`) while refusing chained shell payloads (`&&`, `;`, `|`, `$(`, backticks).
+ * `pnpm test --watch`) while refusing chained shell payloads, redirections, and backgrounding
+ * (`&&`, `||`, `;`, `|`, `&`, `>`, `<`, `$(`, backticks).
  */
 export function commandMatchesPrefix(command: string, prefix: string): boolean {
   const cmd = command.trim()
   const rule = prefix.trim()
   if (!cmd || !rule) return false
+  if (SHELL_CHAIN_RE.test(cmd)) return false
   if (cmd === rule) return true
   if (!cmd.startsWith(`${rule} `)) return false
-  const suffix = cmd.slice(rule.length + 1)
-  if (SHELL_CHAIN_RE.test(suffix)) return false
   return true
 }
 
