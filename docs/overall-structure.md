@@ -26,6 +26,8 @@
 - [Isolating skills and project instructions](./diving-deeper/isolating-skills-and-project-instructions.md)
 - [Spawning sub-agents and running review cycles](./diving-deeper/spawning-subagents-and-running-review-cycles.md)
 - [Extending the OpenTUI CLI and IPC client](./diving-deeper/extending-the-opentui-cli-and-ipc-client.md) (includes per-tab session state and the approval key guard)
+- [Passing reasoning back across tool rounds](./diving-deeper/passing-reasoning-back-across-tool-rounds.md)
+- [Tracing kreeya's trust boundaries](./diving-deeper/tracing-trust-boundaries.md) (the security model in one page)
 
 ### Reference
 
