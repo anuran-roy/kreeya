@@ -52,3 +52,11 @@ A running `kreeyad` keeps the environment it started with. Restart it after expo
 ```
 
 The model picker shows each model's context window. Check the provider's model page for the output limit. `/thinking low` also leaves more of the budget for the answer.
+
+## /model saved to the global config, not the repository's
+
+**Symptom.** The repository has a `.kreeya/config.json`, but `/model` (or a UI toggle) reports that it saved to your global `.kreeya/config.json`.
+
+**Cause.** The repository is untrusted. Kreeya sends every `nearest` config write for an untrusted repository to the global config. UI preferences in an untrusted repository's config are ignored anyway.
+
+**Fix.** Run `/trust` if the repository should carry its own model choice, then run `/model` again.

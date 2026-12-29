@@ -13,5 +13,6 @@ Each page lists symptoms as you see them in the transcript or status strip, the 
 | `Missing credential "…". Run /login …` | [Models and credentials](./models-and-credentials.md#missing-credential) |
 | The first prompt opens the model picker | [Models and credentials](./models-and-credentials.md#the-first-prompt-opens-the-model-picker) |
 | A turn ends with thinking but no edits | [Models and credentials](./models-and-credentials.md#a-turn-ends-without-edits) |
+| `/model` saved to the global config, not the repository's | [Models and credentials](./models-and-credentials.md#model-saved-to-the-global-config-not-the-repositorys) |
 | `[untrusted-workspace] Run /trust …` | [Trust and headless runs](./trust-and-headless-runs.md#untrusted-workspace) |
 | `[policy:no-approval-channel]` | [Trust and headless runs](./trust-and-headless-runs.md#policyno-approval-channel) |
