@@ -10,7 +10,7 @@ import { KreeyaConfig, SessionState } from '@kreeya/protocol'
 import { SessionStore } from '@kreeya/session-store'
 import { SessionSkillsService } from '@kreeya/skills'
 import { SessionToolsService } from '@kreeya/tools'
-import { runHardenedWorktreeGit, WorkspaceService } from '@kreeya/workspace'
+import { applyWorktreeChanges, runHardenedWorktreeGit, WorkspaceService } from '@kreeya/workspace'
 
 export interface SubagentSpec {
   mode: 'readonly' | 'isolated-write'
@@ -162,18 +162,90 @@ export async function spawnSubagent(
   })
 
   try {
-    // 1. Provision ~/.kreeya/scratch/<childId>/ (reuse worktreePath for multi-round coder)
+    // 1. Provision ~/.kreeya/scratch/<childId>/ (reuse worktreePath for multi-round coder).
+    // For fresh isolated-write children, branch from the parent worktree's current HEAD
+    // (not repoRoot's HEAD) so commits already made in the parent session are visible to the child.
+    let resolvedBaseRef = opts?.baseSha
+    let childBaselineSha: string | undefined
     if (kreeyaHome && parentCtx.workspace) {
+      if (!resolvedBaseRef && ownsWorktree) {
+        try {
+          const { stdout: parentHead } = await runHardenedWorktreeGit(
+            parentCtx.workspace.paths.worktreeGitDir,
+            parentCtx.workspace.paths.worktreePath,
+            ['rev-parse', 'HEAD'],
+          )
+          resolvedBaseRef = parentHead.trim() || undefined
+        } catch {
+          // Fall back to WorkspaceService's default baseRef resolution if parent HEAD cannot be read.
+        }
+      }
       provisionedWorkspace = await WorkspaceService.provision(childCtx, {
         kreeyaHome,
         sessionId: childId,
         repoRoot,
         mode: spec.mode,
+        baseRef: ownsWorktree ? resolvedBaseRef : undefined,
         existingWorktreePath:
           spec.mode === 'readonly'
             ? spec.readOnlyWorktreePath ?? parentCtx.workspace.paths.worktreePath
             : spec.worktreePath,
       })
+
+      // If the parent worktree also has uncommitted edits, mirror them into the fresh child
+      // worktree and record a detached baseline commit so diff capture and apply_subagent_changes
+      // only include the child's own delta on top of the parent's current working tree.
+      if (ownsWorktree && !opts?.baseSha && resolvedBaseRef) {
+        const parentWtGitDir = parentCtx.workspace.paths.worktreeGitDir
+        const parentWtPath = parentCtx.workspace.paths.worktreePath
+        const { stdout: parentDirty } = await runHardenedWorktreeGit(parentWtGitDir, parentWtPath, [
+          'status',
+          '--porcelain',
+          '--untracked-files=normal',
+        ]).catch(() => ({ stdout: '' }))
+        if (parentDirty.trim()) {
+          const mirrored = await applyWorktreeChanges({
+            sourceWorktreePath: parentWtPath,
+            sourceWorktreeGitDir: parentWtGitDir,
+            baseSha: resolvedBaseRef,
+            targetDir: provisionedWorkspace.paths.worktreePath,
+            targetGitDir: provisionedWorkspace.paths.worktreeGitDir,
+            scratchDir: provisionedWorkspace.paths.scratchRoot,
+            patchPrefix: 'parent-baseline',
+          })
+          if (mirrored.appliedFiles.length > 0) {
+            await runHardenedWorktreeGit(
+              provisionedWorkspace.paths.worktreeGitDir,
+              provisionedWorkspace.paths.worktreePath,
+              ['add', '-A', '--', ...mirrored.appliedFiles],
+            )
+            const { stdout: stagedStatus } = await runHardenedWorktreeGit(
+              provisionedWorkspace.paths.worktreeGitDir,
+              provisionedWorkspace.paths.worktreePath,
+              ['diff', '--cached', '--name-only'],
+            )
+            if (stagedStatus.trim()) {
+              await runHardenedWorktreeGit(
+                provisionedWorkspace.paths.worktreeGitDir,
+                provisionedWorkspace.paths.worktreePath,
+                ['commit', '--no-verify', '-m', 'kreeya: snapshot parent uncommitted state'],
+                {
+                  GIT_AUTHOR_NAME: 'kreeya',
+                  GIT_AUTHOR_EMAIL: 'kreeya@local',
+                  GIT_COMMITTER_NAME: 'kreeya',
+                  GIT_COMMITTER_EMAIL: 'kreeya@local',
+                },
+              )
+              const { stdout: snapSha } = await runHardenedWorktreeGit(
+                provisionedWorkspace.paths.worktreeGitDir,
+                provisionedWorkspace.paths.worktreePath,
+                ['rev-parse', 'HEAD'],
+              )
+              childBaselineSha = snapSha.trim() || undefined
+            }
+          }
+        }
+      }
     }
 
     const worktreePath =
@@ -300,13 +372,15 @@ export async function spawnSubagent(
       },
     })
 
+    const effectiveBaseSha = childBaselineSha ?? opts?.baseSha ?? provisionedWorkspace?.paths.baseSha
+
     await parentCtx.sessionStore?.appendEvent({
       type: 'subagent_spawn',
       childId,
       mode: spec.mode,
       role: spec.role,
       task: spec.task,
-      baseSha: opts?.baseSha ?? provisionedWorkspace?.paths.baseSha,
+      baseSha: effectiveBaseSha,
       ts: new Date().toISOString(),
     })
 
@@ -316,7 +390,7 @@ export async function spawnSubagent(
       depth: parentMeta.depth + 1,
       worktreePath,
       worktreeGitDir: provisionedWorkspace?.paths.worktreeGitDir,
-      baseSha: opts.baseSha ?? provisionedWorkspace?.paths.baseSha,
+      baseSha: effectiveBaseSha,
       model: childConfig.preferences.model,
       abort: (reason: string) => {
         interrupted = true
@@ -357,7 +431,6 @@ export async function spawnSubagent(
 
     // Collect worktree change summary + patch before returning to the parent agent
     const effectiveWorktreeGitDir = provisionedWorkspace?.paths.worktreeGitDir
-    const effectiveBaseSha = opts?.baseSha ?? provisionedWorkspace?.paths.baseSha
     let changedFiles: string[] = []
     let untrackedFiles: string[] = []
     let diff = ''

@@ -439,7 +439,7 @@ function buildLlmToolsForSession(
     defs.push({
       name: 'spawn_subagent',
       description:
-        'Spawn a depth-limited isolated sub-agent to research the codebase (mode="readonly") or implement changes in its own isolated git worktree (mode="isolated-write"). Returns sessionId, worktreePath, changedFiles, untrackedFiles, diff, and finalOutput; the sub-agent and its worktree stay alive so you can follow up with message_subagent or merge via apply_subagent_changes.',
+        'Spawn a depth-limited isolated sub-agent to research the codebase (mode="readonly") or implement changes in its own isolated git worktree (mode="isolated-write"). Returns sessionId, worktreePath, changedFiles, untrackedFiles, patchPath, diffBytes, and finalOutput (set includeDiff=true only if you need the raw diff inline); the sub-agent and its worktree stay alive so you can follow up with message_subagent or merge via apply_subagent_changes.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -458,6 +458,11 @@ function buildLlmToolsForSession(
             type: 'string',
             description:
               'Optional LLM model ID (e.g. "openrouter/anthropic/claude-sonnet-4") to run this sub-agent on. Defaults to inheriting the parent agent\'s active model.',
+          },
+          includeDiff: {
+            type: 'boolean',
+            description:
+              'Include the raw unified diff inline in the tool reply (default false; inspect changedFiles or patchPath instead to save context).',
           },
         },
         required: ['task'],
@@ -478,6 +483,11 @@ function buildLlmToolsForSession(
           message: {
             type: 'string',
             description: 'Follow-up instruction or question for the sub-agent.',
+          },
+          includeDiff: {
+            type: 'boolean',
+            description:
+              'Include the raw unified diff inline in the tool reply (default false; inspect changedFiles or patchPath instead to save context).',
           },
         },
         required: ['subagentId', 'message'],
@@ -817,6 +827,7 @@ async function executeLlmToolCall(
           input.role === 'coder' || input.role === 'reviewer' ? input.role : undefined
         const model =
           typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined
+        const includeDiff = input.includeDiff === true
         const sub = await extraCtx.spawnChild({ task, mode, role, model })
         return {
           output: JSON.stringify({
@@ -828,7 +839,8 @@ async function executeLlmToolCall(
             baseSha: sub.baseSha,
             changedFiles: sub.changedFiles,
             untrackedFiles: sub.untrackedFiles,
-            diff: sub.diff,
+            diffBytes: Buffer.byteLength(sub.diff, 'utf8'),
+            ...(includeDiff ? { diff: sub.diff } : {}),
             patchPath: sub.patchPath,
             patchRef: sub.patchRef,
             interrupted: sub.interrupted,
@@ -849,6 +861,7 @@ async function executeLlmToolCall(
             isError: true,
           }
         }
+        const includeDiff = input.includeDiff === true
         const sub = await extraCtx.messageChild(subagentId, message)
         return {
           output: JSON.stringify({
@@ -858,7 +871,8 @@ async function executeLlmToolCall(
             baseSha: sub.baseSha,
             changedFiles: sub.changedFiles,
             untrackedFiles: sub.untrackedFiles,
-            diff: sub.diff,
+            diffBytes: Buffer.byteLength(sub.diff, 'utf8'),
+            ...(includeDiff ? { diff: sub.diff } : {}),
             patchPath: sub.patchPath,
             interrupted: sub.interrupted,
             finalOutput: truncateWithNotice(sub.finalOutput, 32_000),

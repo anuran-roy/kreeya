@@ -9,8 +9,10 @@ import {
   MAX_TUI_TABS,
   KREEYA_TERMINAL_TITLE,
   KREEYA_TITLE_OSC,
+  MAX_PROMPT_INPUT_LENGTH,
   matchTabShortcut,
   restoreTerminalTitle,
+  sanitizePromptPaste,
   saveTerminalTitle,
   setTerminalTitle,
   TERMINAL_TITLE_POP,
@@ -360,5 +362,29 @@ describe('stale approval/question error detection', () => {
     expect(isStaleQuestionError(new Error('No pending question found: ask_1234'))).toBe(true)
     expect(isStaleQuestionError(new Error('ECONNREFUSED'))).toBe(false)
     expect(isStaleQuestionError(undefined)).toBe(false)
+  })
+})
+
+describe('prompt paste sanitization', () => {
+  it('preserves long pastes well above 1,000 chars and joins newlines with spaces', () => {
+    const longPaste = Array.from({ length: 60 }, (_, i) => `line ${i + 1}: ${'x'.repeat(100)}`).join('\n')
+    expect(longPaste.length).toBeGreaterThan(6_000)
+
+    const res = sanitizePromptPaste(longPaste, 0)
+    expect(res.truncated).toBe(false)
+    expect(res.droppedChars).toBe(0)
+    expect(res.lineCount).toBe(60)
+    expect(res.text).toContain('line 1: ')
+    expect(res.text).toContain('line 60: ')
+    expect(res.text).not.toContain('\n')
+    expect(res.text).toContain(' line 2: ')
+  })
+
+  it('reports truncation when a paste exceeds MAX_PROMPT_INPUT_LENGTH', () => {
+    const res = sanitizePromptPaste('a'.repeat(50), 90, 100)
+    expect(res.truncated).toBe(true)
+    expect(res.text).toHaveLength(10)
+    expect(res.droppedChars).toBe(40)
+    expect(MAX_PROMPT_INPUT_LENGTH).toBeGreaterThanOrEqual(100_000)
   })
 })

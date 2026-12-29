@@ -67,8 +67,10 @@ import {
   isStaleApprovalError,
   isStaleQuestionError,
   KREEYA_TERMINAL_TITLE,
+  MAX_PROMPT_INPUT_LENGTH,
   matchTabShortcut,
   restoreTerminalTitle,
+  sanitizePromptPaste,
   saveTerminalTitle,
   TuiTabData,
   TuiTabDiffEntry,
@@ -470,7 +472,30 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   const promptInput = new InputRenderable(renderer, {
     id: 'kreeya-prompt-input',
     width: '100%',
+    maxLength: MAX_PROMPT_INPUT_LENGTH,
     placeholder: 'Ask kreeya, @file, !cmd, or / for commands...',
+    onPaste: (event) => {
+      event.preventDefault()
+      const decoded = Buffer.from(event.bytes).toString('utf8')
+      const selectedLen = promptInput.getSelectedText?.().length ?? 0
+      const res = sanitizePromptPaste(
+        decoded,
+        Math.max(0, promptInput.value.length - selectedLen),
+        MAX_PROMPT_INPUT_LENGTH,
+      )
+      if (res.text) promptInput.insertText(res.text)
+      if (res.truncated) {
+        appendTranscript(
+          'system',
+          `Pasted text exceeded the ${MAX_PROMPT_INPUT_LENGTH.toLocaleString()}-character prompt limit (${res.droppedChars.toLocaleString()} chars dropped). Use /edit for very large prompts.`,
+        )
+      } else if (res.lineCount > 1) {
+        appendTranscript(
+          'system',
+          `Pasted ${res.lineCount} lines into the single-line prompt (newlines joined with spaces). Use /edit to preserve multi-line formatting.`,
+        )
+      }
+    },
   })
   inputBox.add(promptInput)
 

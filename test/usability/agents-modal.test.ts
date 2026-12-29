@@ -660,12 +660,18 @@ describe('/agents dialog and read-only subagent progress view', () => {
 
     const res = await client.sendPrompt('submsg-root', 'RUN_MULTI_TURN_SUBAGENT')
 
-    // 1. spawn_subagent returned worktreePath, changedFiles, untrackedFiles, diff, model
+    // 1. spawn_subagent returned worktreePath, changedFiles, untrackedFiles, patchPath, diffBytes, model
+    //    (raw diff is omitted by default to avoid bloating parent context; full diff is written to patchPath)
     expect(captured.spawnPayload).not.toBeNull()
     expect(typeof captured.spawnPayload?.worktreePath).toBe('string')
     expect(captured.spawnPayload?.changedFiles).toEqual(['README.md'])
     expect(captured.spawnPayload?.untrackedFiles).toEqual(['sub-note.txt'])
-    expect(String(captured.spawnPayload?.diff)).toContain('updated by subagent')
+    expect(captured.spawnPayload?.diff).toBeUndefined()
+    expect(Number(captured.spawnPayload?.diffBytes)).toBeGreaterThan(0)
+    expect(typeof captured.spawnPayload?.patchPath).toBe('string')
+    expect(await fs.readFile(String(captured.spawnPayload?.patchPath), 'utf8')).toContain(
+      'updated by subagent',
+    )
     expect(captured.spawnPayload?.model).toBe('openrouter/multi-sub')
 
     // 2. Child Turn 2 saw prior conversation history and edited sub-note.txt in the SAME worktree
