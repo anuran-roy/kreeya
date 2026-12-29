@@ -54,6 +54,10 @@ describe('Round 2 fixes', () => {
       await fs.rm(repo, { recursive: true, force: true })
     })
 
+    const repoExcludeBefore = await fs
+      .readFile(path.join(repo, '.git/info/exclude'), 'utf8')
+      .catch(() => '')
+
     const ws = await WorkspaceService.provision(ctx, {
       kreeyaHome: home,
       sessionId: 'r2-item1',
@@ -63,6 +67,12 @@ describe('Round 2 fixes', () => {
     cleanups.push(async () => {
       await ws.cleanup().catch(() => {})
     })
+
+    // Host repo's .git/info/exclude must never be mutated by session provisioning
+    const repoExcludeAfter = await fs
+      .readFile(path.join(repo, '.git/info/exclude'), 'utf8')
+      .catch(() => '')
+    expect(repoExcludeAfter).toBe(repoExcludeBefore)
 
     const tools = new SessionToolsService(ctx, {
       readOnly: false,

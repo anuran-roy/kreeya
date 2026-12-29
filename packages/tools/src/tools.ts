@@ -317,10 +317,14 @@ export class SessionToolsService extends Service {
   }
 
   private runWtGit(cwd: string, args: string[], env?: NodeJS.ProcessEnv) {
+    const excludeFile = this.ctx.workspace.paths.gitViewDir
+      ? path.join(this.ctx.workspace.paths.gitViewDir, 'info', 'exclude')
+      : null
+    const fullArgs = excludeFile ? ['-c', `core.excludesFile=${excludeFile}`, ...args] : args
     if (cwd === this.ctx.workspace.paths.worktreePath && this.ctx.workspace.paths.worktreeGitDir) {
-      return runHardenedWorktreeGit(this.ctx.workspace.paths.worktreeGitDir, cwd, args, env)
+      return runHardenedWorktreeGit(this.ctx.workspace.paths.worktreeGitDir, cwd, fullArgs, env)
     }
-    return runHardenedGit(cwd, args, env)
+    return runHardenedGit(cwd, fullArgs, env)
   }
 
   async gitHeadSha(cwd = this.ctx.workspace.paths.worktreePath): Promise<string> {
