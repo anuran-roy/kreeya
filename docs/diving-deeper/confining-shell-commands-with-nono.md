@@ -35,7 +35,11 @@ A model with `write_file` access inside a worktree could otherwise overwrite `.g
 
 ### Isolating `$HOME` without colliding with `nono` state
 
-Setting `HOME=<scratchRoot>` on the `nono` binary itself causes `nono` to check `$HOME/.local/state/nono`, which overlaps `--allow <scratchRoot>` and fails initialization. `NonoCliSandbox` keeps the host `HOME` for the `nono` launcher and passes `/usr/bin/env HOME=<scratchRoot> /bin/sh -c <command>` inside the sandbox so shell parsing, expansion, and `$HOME` redirection all occur inside kernel confinement.
+Setting `HOME=<scratchRoot>` on the `nono` binary itself causes `nono` to check `$HOME/.local/state/nono`, which overlaps `--allow <scratchRoot>` and fails initialization. `NonoCliSandbox` keeps the host `HOME` for the `nono` launcher and passes `/usr/bin/env HOME=<scratchRoot> /bin/sh -c <command>` inside the sandbox so shell parsing, expansion, and `$HOME` redirection all occur inside kernel confinement. In trusted workspaces, the inner env also sets `RUSTUP_HOME`, `GOMODCACHE`, and `GOROOT` to the real locations. It symlinks `<scratch>/.cargo/{registry,git}` to the host caches, so toolchains find their installs while `HOME` stays the scratch dir.
+
+### Granting trusted workspaces read-only toolchains
+
+A sandbox that can't run `go build` or `cargo check` pushes the model into guessing. In the DeepSWE benchmark, every Go and Rust trial hit `Permission denied` on the toolchain binary, and the model spent turns probing it. `detectLanguageToolchainPaths` scans the daemon's `PATH`, follows symlinks, and adds each toolchain prefix as `--read`. It also adds `RUSTUP_HOME`, `GOMODCACHE`, the Cargo registry and git caches, and `/usr/include`. It never adds `/`, `/usr`, `/usr/local`, or `$HOME` itself, and it never uses `--allow`. `security.allowRead` entries join the same list. The grant applies only when `spec.trustedWorkspace` is true, because an untrusted repository never reaches the shell in the first place. The session's system prompt states these rules, so the model reports a block outside the worktree instead of debugging it.
 
 ### Blocking outbound network and reaping process trees
 
@@ -45,7 +49,7 @@ Setting `HOME=<scratchRoot>` on the `nono` binary itself causes `nono` to check 
 
 ### Building sandbox arguments (`buildNonoArgs`)
 
-`buildNonoArgs(spec, { isLinux, supportsMemoryFlag, profilePath })` translates a `NonoShellSpec` into an `argv` array. On Linux it appends `--memory <memoryLimitMb>M` when cgroup v2 memory enforcement is supported. On macOS it relies on the host supervisor's timeout, output byte cap, and `-pid` reaping.
+`buildNonoArgs(spec, { isLinux, supportsMemoryFlag, profilePath })` translates a `NonoShellSpec` into an `argv` array. On Linux it appends `--memory <memoryLimitMb>M` when cgroup v2 memory enforcement is supported. On macOS it relies on the host supervisor's timeout, output byte cap, and `-pid` reaping. Without cgroup v2 memory support, it adds no fallback. `ulimit -v` would crash Node, because V8 reserves more than 2 GiB of address space. `probe.memoryCap` reports `'unsupported'` instead, and the status strip shows `mem:unsupported`.
 
 ### Executing and reaping commands (`NonoCliSandbox`)
 
