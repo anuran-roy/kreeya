@@ -756,10 +756,11 @@ async function executeLlmToolCall(
         }
         const command = String(input.command ?? '')
         const intentSummary = String(input.intentSummary ?? `LLM tool shell: ${command}`)
-        let res = await tools.shell({ command, intentSummary }, { signal })
+        const trusted = extraCtx?.isRepoTrusted === true
+        let res = await tools.shell({ command, intentSummary }, { signal, trusted })
         if (res.decision.action === 'ask') {
           if (extraCtx?.autoApproveInSandbox) {
-            res = await tools.shell({ command, intentSummary }, { signal, approvedByUser: true })
+            res = await tools.shell({ command, intentSummary }, { signal, approvedByUser: true, trusted })
           } else if (extraCtx?.sessionCtx.approvalBroker) {
             const approval = await extraCtx.sessionCtx.approvalBroker.requestApproval({
               sessionId: extraCtx.rootSessionId,
@@ -771,7 +772,7 @@ async function executeLlmToolCall(
               signal,
             })
             if (approval.decision === 'allow-once' || approval.decision === 'allow-session') {
-              res = await tools.shell({ command, intentSummary }, { signal, approvedByUser: true })
+              res = await tools.shell({ command, intentSummary }, { signal, approvedByUser: true, trusted })
             } else {
               return {
                 output: formatApprovalDenialMessage(approval.denialReason),
@@ -1231,6 +1232,12 @@ async function expandAtFileContext(
   return `${prompt}\n\n${blocks.join('\n\n')}`
 }
 
+/** Tells the model what the run_shell sandbox allows, so it doesn't spend calls probing blocks. */
+export function formatSandboxRules(allowDomains: readonly string[]): string {
+  const network = allowDomains.length > 0 ? `only ${allowDomains.join(', ')}` : 'blocked'
+  return `Sandbox: run_shell runs inside a sandbox. Writes work only in the worktree and in HOME (a per-session scratch dir). Network: ${network}. Language toolchains on PATH (go, cargo, python, node, ...) can be run but not modified. A "Permission denied" or network error on a path outside the worktree comes from the sandbox, not the project: do not investigate it; work around it or report it.`
+}
+
 export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> {
   const { prompt, tools, activeSkills, instructions, sessionCtx, config } = turnCtx
   const isRepoTrusted = turnCtx.isRepoTrusted === true
@@ -1243,13 +1250,13 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     const command = trimmed.slice(1).trim()
     let res = await tools.shell(
       { command, intentSummary: `User shell request: ${command}` },
-      { signal: turnCtx.signal },
+      { signal: turnCtx.signal, trusted: isRepoTrusted },
     )
     if (res.decision.action === 'ask') {
       if (turnCtx.autoApproveInSandbox) {
         res = await tools.shell(
           { command, intentSummary: `User shell request: ${command}` },
-          { signal: turnCtx.signal, approvedByUser: true },
+          { signal: turnCtx.signal, approvedByUser: true, trusted: isRepoTrusted },
         )
       } else if (sessionCtx.approvalBroker) {
         const approval = await sessionCtx.approvalBroker.requestApproval({
@@ -1264,7 +1271,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
         if (approval.decision === 'allow-once' || approval.decision === 'allow-session') {
           res = await tools.shell(
             { command, intentSummary: `User shell request: ${command}` },
-            { signal: turnCtx.signal, approvedByUser: true },
+            { signal: turnCtx.signal, approvedByUser: true, trusted: isRepoTrusted },
           )
         } else {
           return formatApprovalDenialMessage(approval.denialReason)
@@ -1325,6 +1332,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     isRepoTrusted
       ? 'When the user asks you to create, edit, or inspect files, you MUST call the provided tools (write_file, edit_file, read_file, glob_files, grep_files, run_shell) and keep working across tool calls until the entire task is complete—do not stop after only reading files or describing a plan. Note that write_file and edit_file are strictly confined to the session worktree root; if a requested path is outside the worktree (such as ~/Desktop), report that clearly or write inside the worktree and state the exact file path.'
       : 'WORKSPACE UNTRUSTED: File edits, commits, and shell commands are disabled until the user explicitly runs /trust. You may only inspect files using read-only tools and inform the user to run /trust if they want changes applied.',
+    ...(isRepoTrusted ? [formatSandboxRules(config.security.allowDomains)] : []),
     ...instructions.map((entry) => formatInstructionBlock(entry)),
   ]
   if (startSkills.length > 0) {
@@ -2882,7 +2890,10 @@ export class ManagedSession {
     intentSummary: string,
     approvedByUser = false,
   ): Promise<ShellToolOutput> {
-    return this.tools.shell({ command, intentSummary }, { approvedByUser })
+    return this.tools.shell(
+      { command, intentSummary },
+      { approvedByUser, trusted: await this.isEffectiveTrusted() },
+    )
   }
 
   async listSkills(refresh = false): Promise<{
