@@ -1,4 +1,4 @@
-# Extending the OpenTUI CLI and IPC client
+# Structuring the OpenTUI client
 
 ## Intent
 
@@ -38,6 +38,16 @@ One TUI window can host up to `MAX_TUI_TABS` (`9`) root sessions as tabs. `TuiTa
 - **Sibling sessions reuse the launch branch.** `launchKreeyaTui` captures `opts.session.baseBranch` once at startup. `Ctrl+T` and `/new` pass it to `createSession`, so every session in the window starts from the same `--branch`, which is also kept across `--resume`.
 - **Closing a tab is fail-closed.** `closeActiveTab()` detaches the tab's connection and clears its queue. It also sends `interrupt_turn` if the tab is busy, responds `deny-once` to every pending approval, and cancels every pending question. Closing the last tab is refused.
 
+### Declaring slash commands and UI toggles once
+
+A slash command used to be listed in five places: the daemon's handler registry, CLI dispatch, `/help`, auto-suggest, and the rules for which lines `/export` skips and the transcript echoes. These lists drifted. Now `SLASH_COMMANDS` in `packages/protocol/src/slash-commands.ts` is the one list, and each entry says where the command runs (`daemon` or `client`), whether it is `controlOnly` (no model turn, left out of `/export`), and whether the TUI echoes it. `/help`, auto-suggest, and `isControlOnlySlashCommand` all read from it.
+
+On/off UI preferences work the same way. Each entry in `UI_TOGGLES` (`packages/protocol/src/ui-preferences.ts`) names a boolean in `UiPreferencesSchema`, a Settings → Appearance label, and an optional slash name. From that one entry Kreeya derives the Settings row, the `/<slash> [on|off|toggle]` command, its daemon handler, its `/help` line, and its auto-suggest choices. `test/usability/architecture-invariants.test.ts` fails if any of those fall out of step.
+
+### Rebuilding the transcript from the event log
+
+The daemon, not the TUI, owns what the transcript shows. `transcriptFromEvents` in `packages/protocol/src/transcript.ts` turns a session's `events.jsonl` into `TranscriptEntry` records (`user`, `assistant`, `thinking`, `tool_call`, `tool_result`, `diff`), each stamped with the daemon's ISO-8601 time. Resume, the TUI, and `/export` all use those records, so a resumed session shows the same entries and `[HH:MM:SS]` stamps as the live one. A live tool call reaches the TUI as a `tool_call` push event carrying the same `ts` that was written to the log. `formatClockTime` renders local time for both the TUI and `/export`.
+
 ### Scanning skills only at human turn boundaries
 
 `loadTabMetadata(tab, scanSkills)` passes `scanSkills` to `listSkills(sessionId, refresh)`. Only three things set it to `true`: launching, opening a new tab, and `/new`/`/resume`. Each is a human turn boundary for a session that isn't running. Even then, the scan is skipped while the tab is busy. Switching tabs never rescans and only reads the daemon's cached lists. A background tab may be mid-turn, and scanning then could surface a `SKILL.md` the agent wrote during that turn (see [Isolating skills and project instructions](./isolating-skills-and-project-instructions.md)).
@@ -66,18 +76,8 @@ Mouse text selection triggers `copyToClipboard` in `packages/cli/src/tui/clipboa
 
 `@opentui/core` allocates a Zig rendering context. Calling `renderer.destroy()` on `/quit` restores terminal state. Before that, the shutdown path detaches every tab's connection and clears its queue. On launch, `saveTerminalTitle()` pushes the user's terminal title (XTWINOPS `CSI 22;0 t`). While the renderer is running, the title is set to `kreeya` via OSC 0, using `renderer.setTerminalTitle()` so the sequence doesn't interleave with frame output. `restoreTerminalTitle()` pops the saved title only after the alternate screen has been torn down. Meanwhile, `SIGINT`/`SIGTERM` handlers in `packages/cli/src/bin.ts` stop any embedded `KreeyaDaemon` and remove its socket file before exiting.
 
-## API walkthrough
+## Related
 
-### Sending IPC requests (`KreeyaIpcClient`)
-
-```ts
-const client = new KreeyaIpcClient()
-const session = await client.createSession(process.cwd())
-const turn = await client.sendPrompt(session.sessionId, '!git status --short')
-```
-
-### Adding a slash command (`dispatchCliInput`)
-
-Add a branch in `packages/cli/src/commands.ts` returning `CommandExecutionResult` (`{ output, shouldExit?, state?, pendingSkills?, activeSkills? }`). `launchKreeyaTui` merges any returned `state`, `activeSkills`, or `pendingSkills` into `TuiAppState` and refreshes the header and sidebar immediately.
-
-Commands that need the raw terminal, like `/edit`, are intercepted in the TUI's `promptInput` ENTER handler before `dispatchCliInput` runs. `/edit` calls `renderer.suspend()`, runs `editInExternalEditor()` from `packages/cli/src/tui/external-editor.ts` (temp file mode `0600`, editor resolved like git: `$VISUAL` then `$EDITOR`), then calls `renderer.resume()` and submits the edited text through the normal prompt path. `dispatchCliInput` only returns a "TUI only" message for `/edit`.
+- [Driving sessions (APIs)](../apis/driving-sessions.md)
+- [Adding slash commands and UI toggles](../extending/adding-slash-commands-and-ui-toggles.md)
+- [Isolating skills and project instructions](./isolating-skills-and-project-instructions.md)

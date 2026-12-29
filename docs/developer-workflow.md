@@ -65,7 +65,7 @@ Read-only is also a first-class *mode*, not just a startup state. `readonly` sub
 
 ### 3. The sandbox is the only way to run a shell
 
-A normal harness runs `bash` as you. Kreeya runs every shell command through a five-stage gate and then inside a kernel-enforced `nono` sandbox:
+A normal harness runs `bash` as you. Kreeya runs every shell command through a five-stage gate: four policy checks, then the run itself inside a kernel-enforced `nono` sandbox:
 
 1. **Synchronous gate** — a latched breaker returns `deny` immediately.
 2. **Static rules** — `security.hardDeny` denies, `security.askCheckpoints` asks.
@@ -82,7 +82,7 @@ What the sandbox actually enforces:
 - **Network is allowlisted.** `security.allowDomains` defaults to package registries; set it to `[]` for strict `--block-net`. Arbitrary HTTP fails unless you allowlist the domain.
 - **Process trees are reaped.** Every child spawns detached in its own process group, so timeouts, `Esc`, and session teardown `SIGKILL` the whole tree.
 
-The practical cost: long, exotic commands (`aws sts get-caller-identity`, ad-hoc `curl`, inline `python -c`) are either blocked or require approval. That is the trade. You can loosen it by [changing the classifier](./diving-deeper/gating-commands-with-exec-policy-and-classifier.md) or allowlisting domains — but the kernel boundary stays.
+The practical cost: long, exotic commands (`aws sts get-caller-identity`, ad-hoc `curl`, inline `python -c`) are either blocked or require approval. That is the trade. You can loosen it by [changing the classifier](./diving-deeper/design/gating-commands-with-exec-policy-and-classifier.md) or allowlisting domains — but the kernel boundary stays.
 
 ### 4. Host-owned git: the model never holds the keys
 
@@ -280,7 +280,7 @@ Nothing to clean up — the agent worked in your repo.
 ## Where to go next
 
 - [Getting Started](./getting-started.md) — bootstrap, trust a repo, run a confined command, approve a skill, open the TUI.
-- [Confining shell commands with nono](./diving-deeper/confining-shell-commands-with-nono.md) — the git view, `/tmp` denial, `pipefail`, and process reaping in detail.
-- [Gating commands with ExecPolicy and the safety classifier](./diving-deeper/gating-commands-with-exec-policy-and-classifier.md) — the five stages, `shadow` vs `enforce`, and how to bring your own classifier.
-- [Spawning sub-agents and running review cycles](./diving-deeper/spawning-subagents-and-running-review-cycles.md) — `readonly` vs `isolated-write`, change merging, and the five review rules.
+- [Confining shell commands with nono](./diving-deeper/design/confining-shell-commands-with-nono.md) — the git view, `/tmp` denial, `pipefail`, and process reaping in detail.
+- [Gating commands with ExecPolicy and the safety classifier](./diving-deeper/design/gating-commands-with-exec-policy-and-classifier.md) — the four policy checks before the `nono` run, `shadow` vs `enforce`, and how to bring your own classifier.
+- [Spawning sub-agents and running review cycles](./diving-deeper/design/spawning-subagents-and-running-review-cycles.md) — `readonly` vs `isolated-write`, change merging, and the five review rules.
 - [Sub-Agent, Review Workflow, Daemon, and CLI](./reference/subagent-workflow-daemon-and-cli.md) — full CLI flag list, slash-command table, and tab shortcuts.

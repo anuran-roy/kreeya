@@ -54,9 +54,9 @@ kreeya
 
 `kreeya` creates a root session under `~/.kreeya/sessions/<session-id>/` and provisions a linked git worktree under `~/.kreeya/scratch/<session-id>/worktree/`. The OpenTUI layout stacks these regions vertically:
 
-- **Top status strip:** Displays the session ID, network boundary (`nono:block-net`), active classifier mode, skill counts, and live busy state.
+- **Top status strip:** Displays the session ID, sandbox badge (`nono:v<version>:net-allow` with the default registry allowlist, `net-off` when `allowDomains: []`, plus `mem:unsupported` when the memory cap can't be enforced), active classifier mode, skill counts, and live busy state.
 - **Tab bar:** A one-line strip of open session tabs with shortcut hints. Only shown when more than one tab is open (see [Working with multiple sessions (tabs)](#working-with-multiple-sessions-tabs)).
-- **Transcript pane:** Streams interleaved thinking blocks (toggleable with `Ctrl+O`), markdown responses, and colored unified diffs from `edit_file` and `write_file`.
+- **Transcript pane:** Streams interleaved thinking blocks (toggleable with `Ctrl+O`), markdown responses, each tool call as its own entry, and colored unified diffs from `edit_file` and `write_file`. Every entry carries a local `[HH:MM:SS]` stamp. Turn stamps off or on with `/timestamps [on|off|toggle]` or in Settings → Appearance. A resumed session shows the same entries and stamps it showed live.
 - **Inline loader and auto-suggest popup:** Shows turn progress and completes slash commands, `@file` paths, and prompt history.
 - **Prompt box:** Accepts prompts, `@file` mentions, `!cmd` shell requests, and host slash commands (`/settings`, `/models`, `/sessions`, `/agents`, `/apply`, `/undo`, `/compact`).
 - **Footer bar:** Shows the active model, toggleable token/USD counter, and keybinding hints.
@@ -95,6 +95,38 @@ kreeya --prompt "Run tests and fix lint errors" --trust --yes-in-sandbox --apply
 
 `--trust`, `--yes-in-sandbox`, and `--apply` are only valid with `--prompt`. `--trust` trusts the repo for that run only without writing to `~/.kreeya/trusted-repos.json`; `--yes-in-sandbox` skips interactive approval prompts while keeping `nono` confinement and `hardDeny` rules enforced; `/push` and `/approve` stay unavailable headlessly. Non-zero exit codes are returned on failed turns, refused work, or failed `/apply`.
 
+A headless run has no one to answer an approval prompt, so a command that needs one fails closed (`[policy:no-approval-channel]`). To pre-approve command prefixes for the whole team, commit `.kreeya/allowlist.json` to the repository. Kreeya honours it only after the repository is trusted with `/trust` or `--trust`.
+
+## Connecting a model on first run
+
+`bootstrap.sh` writes `preferences.model: "default"`, which names no model. Your first chat prompt opens the model picker (`/models`, `Ctrl+M`) instead of starting a turn. If the chosen provider has no stored key, the picker asks for one and saves it to `~/.kreeya/auth.json` with mode `0600`. That file sits under `blockedPaths`, so sandboxed commands can't read it.
+
+To store a key without the picker, use `/login` or export the provider's variable before launching. A key saved with `/login` takes precedence over the environment. Lines that start with `/login` never enter prompt history.
+
+```text
+/login openrouter <key>
+```
+
+```bash
+export OPENROUTER_API_KEY=...   # also ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, AWS_BEARER_TOKEN_BEDROCK
+```
+
+`/model <provider>/<id>` switches models and saves the choice to `config.json`. Headless `--prompt` runs use that saved model. A model id missing from Kreeya's catalog still works, but it gets a 128k context window and a 16,384-token output cap. A reasoning model can spend that whole cap thinking and end the turn without an edit. Set the model's published limits in `~/.kreeya/config.json`:
+
+```json
+{
+  "rootServices": {
+    "providers": {
+      "openrouter": {
+        "models": {
+          "deepseek/deepseek-v4.1-flash-1214": { "contextWindow": 1048576, "maxOutputTokens": 393216 }
+        }
+      }
+    }
+  }
+}
+```
+
 ## Trusting a repository and running a confined shell command
 
 New repositories start untrusted. Until you trust the repository, `kreeya` restricts the main agent and its sub-agents to read-only inspection and blocks file writes, edits, git commits, and shell commands.
@@ -103,7 +135,7 @@ New repositories start untrusted. Until you trust the repository, `kreeya` restr
    ```text
    /trust
    ```
-2. Prefix a line with `!` in the prompt box to send a command through the 5-stage `ExecPolicyService` gate and `NonoCliSandbox`:
+2. Prefix a line with `!` in the prompt box to send a command through the four `ExecPolicyService` checks and then the `NonoCliSandbox`:
    ```text
    !git status --short
    ```
@@ -113,6 +145,8 @@ Because `bootstrap.sh` writes `rootServices.classifierMode: "shadow"` into the d
 > **Note:** `shadow` is only the bootstrap default. If `~/.kreeya/config.json` is missing or does not set `classifierMode`, the schema default applies, which is `"enforce"`. Use `/classifier [off|shadow|enforce]` to view or switch the mode.
 
 When `classifierMode` is `"enforce"` and the classifier returns `low` risk, `NonoCliSandbox` runs `nono run --profile <profile> --workdir <worktreeDir> --allow <scratchRoot>` with selective read-only git mounts (`~/.kreeya/git-views/<session-id>`, `objects`, `refs`, `packed-refs`, `HEAD`, and `worktrees/<name>` — hiding `<repo>/.git/config`), `/tmp` and skill directories (`.kreeya/skills`, `.agents/skills`) denied via the profile, package-registry `allowDomains` (or `--block-net` when `allowDomains: []`), and `pipefail` enabled inside the sandboxed shell.
+
+In a trusted repository, the sandbox also grants read and execute access, never write, to the toolchains on the daemon's `PATH`. That covers prefixes such as `/usr/local/go`, `~/.cargo/bin`, and `~/.rustup`, the Go module and Cargo registry caches, and `/usr/include`. List any other read-only folders in `security.allowRead`. The model's system prompt states these rules, so it treats a `Permission denied` outside the worktree as a sandbox block, not a project bug. `go mod download` needs `proxy.golang.org` added to `allowDomains`, because the default list doesn't include it.
 
 ## Working with branches, commits, and host-owned `/push`
 
@@ -143,7 +177,7 @@ Skills discovered inside `.agents/skills/` or `.kreeya/skills/` never enter the 
    /approve <skill-id>
    ```
 
-`kreeyad` re-hashes the entire canonical skill directory before storing the pin in `session.json` and appending a `skill_enabled` event to `events.jsonl`. Direct file-tool and shell access to `.kreeya/skills` and `.agents/skills` is blocked so `load_skill` is the only route, and only `SKILL.md` is loaded (both you and the model are told how many extra files are withheld). If any file inside the skill directory changes later, `SessionSkillsService` revokes the skill on the next read.
+`kreeyad` re-hashes the entire canonical skill directory before storing the pin in `session.json` and appending a `skill_enabled` event to `events.jsonl`. Direct file-tool and shell access to `.kreeya/skills` and `.agents/skills` is blocked so `load_skill` is the only route, and `load_skill` returns `SKILL.md` and makes the skill's other files readable, read-only, for the rest of the session. If any file inside the skill directory changes later, `SessionSkillsService` revokes the skill on the next read.
 
 ## Running the verification suite
 

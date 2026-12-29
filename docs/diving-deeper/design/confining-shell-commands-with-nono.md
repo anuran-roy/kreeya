@@ -35,34 +35,18 @@ A model with `write_file` access inside a worktree could otherwise overwrite `.g
 
 ### Isolating `$HOME` without colliding with `nono` state
 
-Setting `HOME=<scratchRoot>` on the `nono` binary itself causes `nono` to check `$HOME/.local/state/nono`, which overlaps `--allow <scratchRoot>` and fails initialization. `NonoCliSandbox` keeps the host `HOME` for the `nono` launcher and passes `/usr/bin/env HOME=<scratchRoot> /bin/sh -c <command>` inside the sandbox so shell parsing, expansion, and `$HOME` redirection all occur inside kernel confinement.
+Setting `HOME=<scratchRoot>` on the `nono` binary itself causes `nono` to check `$HOME/.local/state/nono`, which overlaps `--allow <scratchRoot>` and fails initialization. `NonoCliSandbox` keeps the host `HOME` for the `nono` launcher and passes `/usr/bin/env HOME=<scratchRoot> /bin/sh -c <command>` inside the sandbox so shell parsing, expansion, and `$HOME` redirection all occur inside kernel confinement. In trusted workspaces, the inner env also sets `RUSTUP_HOME`, `GOMODCACHE`, and `GOROOT` to the real locations. It symlinks `<scratch>/.cargo/{registry,git}` to the host caches, so toolchains find their installs while `HOME` stays the scratch dir.
+
+### Granting trusted workspaces read-only toolchains
+
+A sandbox that can't run `go build` or `cargo check` pushes the model into guessing. In the DeepSWE benchmark, every Go and Rust trial hit `Permission denied` on the toolchain binary, and the model spent turns probing it. `detectLanguageToolchainPaths` scans the daemon's `PATH`, follows symlinks, and adds each toolchain prefix as `--read`. It also adds `RUSTUP_HOME`, `GOMODCACHE`, the Cargo registry and git caches, and `/usr/include`. It never adds `/`, `/usr`, `/usr/local`, or `$HOME` itself, and it never uses `--allow`. `security.allowRead` entries join the same list. The grant applies only when `spec.trustedWorkspace` is true, because an untrusted repository never reaches the shell in the first place. The session's system prompt states these rules, so the model reports a block outside the worktree instead of debugging it.
 
 ### Blocking outbound network and reaping process trees
 
 `nono` permits outbound network access unless `--block-net` is passed. `buildNonoArgs` adds `--block-net` whenever `allowDomains` is empty and omits `--allow-cwd` when `readOnlyWorktree` is true. Every child spawns with `detached: true` in its own process group so timeouts, `AbortSignal`, and `killBySession(sessionId)` reap detached grandchildren via `process.kill(-pid, 'SIGKILL')`.
 
-## API walkthrough
+## Related
 
-### Building sandbox arguments (`buildNonoArgs`)
-
-`buildNonoArgs(spec, { isLinux, supportsMemoryFlag, profilePath })` translates a `NonoShellSpec` into an `argv` array. On Linux it appends `--memory <memoryLimitMb>M` when cgroup v2 memory enforcement is supported. On macOS it relies on the host supervisor's timeout, output byte cap, and `-pid` reaping.
-
-### Executing and reaping commands (`NonoCliSandbox`)
-
-`NonoCliSandbox` registers as the `sandbox` Cordis service on the root context and tracks active child PIDs in `activeBySession`:
-
-```ts
-const result = await ctx.sandbox.run({
-  sessionId: 'sess_1234',
-  command: 'pnpm test',
-  scratchRoot: ws.paths.scratchRoot,
-  worktreeDir: ws.paths.worktreePath,
-  parentGitDir: ws.paths.parentGitDir,
-  allowDomains: [],
-  memoryLimitMb: 2048,
-  timeoutMs: 60_000,
-  maxOutputBytes: 128 * 1024,
-})
-```
-
-Call `killBySession(sessionId)` to terminate a single session's sandboxed processes during `critical` preemption or sub-agent disposal, or `killAllActive()` during daemon shutdown.
+- [Running sandboxed commands (APIs)](../apis/running-sandboxed-commands.md)
+- [Gating commands with ExecPolicy and the safety classifier](./gating-commands-with-exec-policy-and-classifier.md)
+- [Tracing kreeya's trust boundaries](../tracing-trust-boundaries.md)

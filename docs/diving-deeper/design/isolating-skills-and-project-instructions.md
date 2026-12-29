@@ -29,16 +29,6 @@ Approving a skill happens strictly over `kreeyad.sock`. Running `/approve <skill
 
 Host-side `@path` import expansion is disabled so untrusted repo files cannot coerce `kreeyad` into reading host secrets. Repo entries are wrapped in `<repo_instructions path="..." trust="untrusted">` and capped by `maxProjectInstructionBytes` (default 64 KiB), retaining the files closest to the edited code when the budget fills.
 
-## API walkthrough
+## Related
 
-### Scanning and approving skills (`SessionSkillsService`)
-
-- `scanAtUserTurn()` — Re-verifies approved pins (revoking tampered ones) and stages unapproved skills in `pending`.
-- `inspectPendingSkill(skillId)` — Verifies live SHA-256 and returns `SKILL.md` plus the sorted list of other files in the skill directory.
-- `enableByUser(skillId, expectedSha256, currentTurn)` — Verifies live SHA-256 matches `expectedSha256`, persists the pin to `session.json`, and queues a tail notice for mid-session approvals.
-- `readApprovedSkill(skillId)` — Re-verifies SHA-256 and returns `SKILL.md` text (plus withheld extra-file count notice if applicable) for the host `load_skill` tool.
-
-### Scanning ambient and nested instructions (`SessionInstructionsService`)
-
-- `scanAtUserTurn(cwd)` — Scans host-global and `worktreeRoot..cwd` chain, returning `{ added, updated, removed, rejectedSymlinks }`.
-- `discoverSubdirectory(targetFilePath)` — Called lazily by `SessionToolsService` (`read`, `edit`, `grep`) when entering deeper monorepo directories.
+- [Managing skills and instructions (APIs)](../apis/managing-skills-and-instructions.md)

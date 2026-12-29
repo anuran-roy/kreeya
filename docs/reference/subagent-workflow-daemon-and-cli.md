@@ -55,7 +55,7 @@ Exports `KreeyaDaemon`, `ManagedSession`, `defaultTurnHandler`, `resolveOrSynthe
 
 ### `loadConfiguredPlugins(rootCtx, config, opts?)`
 
-Loads user Cordis plugins listed in `rootServices.plugins` (`packages/daemon/src/usability/plugin-loader.ts`). `KreeyaDaemon.start()` calls it once, after the initial config load. Each rejected plugin is reported as a `control/alert` `warning`. The function returns `{ loaded, rejected, disposeAll() }`, and `disposeAll()` disposes the plugin forks in LIFO order. See [Loading user Cordis plugins](../diving-deeper/merging-config-and-propagating-control-signals.md#loading-user-cordis-plugins-rootservicesplugins) for the allowlist rules.
+Loads user Cordis plugins listed in `rootServices.plugins` (`packages/daemon/src/usability/plugin-loader.ts`). `KreeyaDaemon.start()` calls it once, after the initial config load. Each rejected plugin is reported as a `control/alert` `warning`. The function returns `{ loaded, rejected, disposeAll() }`, and `disposeAll()` disposes the plugin forks in LIFO order. See [Loading user Cordis plugins](../diving-deeper/extending/loading-cordis-plugins.md) for the allowlist rules.
 
 ### `KreeyaDaemon`
 
@@ -131,11 +131,11 @@ Exports `KreeyaIpcClient`, `dispatchCliInput`, `launchKreeyaTui`, `AgentsModalCo
 | `/login <provider> <api-key>` / `/logout <provider>` | Store or remove a provider API key in `~/.kreeya/auth.json` (plain JSON, mode `0600`) |
 | `/settings` (`Ctrl+,`) / `/models` (`Ctrl+M`) / `/model [provider/id]` | Settings dialog, model picker, view or switch the model |
 | `/thinking [off\|low\|medium\|high]` | Set the reasoning level |
-| `/theme [name\|list]` / `/tokens [on\|off\|toggle]` | Switch theme live / toggle the token counter |
+| `/theme [name\|list]` / `/tokens [on\|off\|toggle]` / `/timestamps [on\|off\|toggle]` | Switch theme live / toggle the token counter / toggle `[HH:MM:SS]` transcript stamps |
 | `/status` / `/cost` | Session, config generation, and breaker status / token usage and estimated USD cost |
 | `/diff` / `/undo [turns]` / `/compact [focus]` | Worktree diff / revert to a checkpoint / summarize history |
 | `/apply` / `/commit [message]` / `/push [--to <branch>]` | Apply to the main repo / commit to the session branch / preview and push (interactive approval). Bare `/push` always asks for the target branch, offering the `--branch` base first, the session branch second, and "Other…" for a custom name; refused headlessly |
-| `/sessions [prune [--dry-run]]` / `/new` / `/resume <id>` / `/export [path]` | Sessions dialog or empty-session prune / new session in this tab / resume in this tab / Markdown export |
+| `/sessions [prune [--dry-run]]` / `/new` / `/resume <id>` / `/export [path]` | Sessions dialog or empty-session prune / new session in this tab / resume in this tab / Markdown export with a time-zone header and timestamped entries (control-only commands left out) |
 | `/agents` | Inspect or interrupt sub-agents |
 | `/skills [refresh]` / `/approve <skill-id>` | List skills (turn-boundary scan) / approve with SHA-256 pin |
 | `/cycle <verify> -- <task>` | Run the opt-in coder/reviewer cycle |
