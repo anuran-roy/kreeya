@@ -118,6 +118,46 @@ export function isStaleApprovalError(err: unknown): boolean {
   return /no pending approval found/i.test(message)
 }
 
+/** Upper bound on prompt input length (OpenTUI's InputRenderable defaults to 1,000). */
+export const MAX_PROMPT_INPUT_LENGTH = 100_000
+
+export interface PromptPasteResult {
+  text: string
+  truncated: boolean
+  droppedChars: number
+  lineCount: number
+}
+
+/**
+ * Sanitizes pasted text for the single-line prompt input: replaces newlines with spaces
+ * (instead of stripping them and mashing adjacent lines together) and reports truncation
+ * when the paste would exceed `maxLength`.
+ */
+export function sanitizePromptPaste(
+  rawText: string,
+  existingLength: number,
+  maxLength = MAX_PROMPT_INPUT_LENGTH,
+): PromptPasteResult {
+  const normalized = rawText.replace(/\r\n?/g, '\n')
+  const lineCount = normalized ? normalized.split('\n').length : 0
+  const flattened = normalized.replace(/\n+/g, ' ')
+  const remaining = Math.max(0, maxLength - Math.max(0, existingLength))
+  if (flattened.length > remaining) {
+    return {
+      text: flattened.slice(0, remaining),
+      truncated: true,
+      droppedChars: flattened.length - remaining,
+      lineCount,
+    }
+  }
+  return {
+    text: flattened,
+    truncated: false,
+    droppedChars: 0,
+    lineCount,
+  }
+}
+
 /**
  * True when a `question_respond` error indicates the question is no longer pending on the
  * daemon (e.g. it timed out, was aborted, or was already answered).
