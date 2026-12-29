@@ -1,5 +1,10 @@
 import { z } from 'zod'
-import { KreeyaConfig, ThemeTokenOverridesSchema, UiPreferences } from '@kreeya/protocol'
+import {
+  KreeyaConfig,
+  ThemeTokenOverridesSchema,
+  UiPreferences,
+  UiPreferencesSchema,
+} from '@kreeya/protocol'
 
 export type ConfigDiffSignal =
   | { level: 'none' }
@@ -28,15 +33,12 @@ const PartialSecurityOverlaySchema = z
   })
   .optional()
 
-const PartialUiOverlaySchema = z
-  .object({
-    theme: z.string().min(1).optional(),
-    themeOverrides: ThemeTokenOverridesSchema.optional(),
-    compactMode: z.boolean().optional(),
-    showThinking: z.boolean().optional(),
-    showTokenCounter: z.boolean().optional(),
-    historyScope: z.enum(['session', 'repo', 'global']).optional(),
-  })
+// Derived from UiPreferencesSchema so a new UI preference can never be silently stripped from
+// repo overlays (this list used to be hand-copied and drifted: showTimestamps was dropped).
+// `.partial()` keeps each field's validation but removes defaults, so omitted fields inherit.
+const PartialUiOverlaySchema = UiPreferencesSchema.omit({ themeOverrides: true })
+  .partial()
+  .extend({ themeOverrides: ThemeTokenOverridesSchema.optional() })
   .optional()
 
 const PartialConfigOverlaySchema = z.object({

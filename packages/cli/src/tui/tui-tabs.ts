@@ -1,47 +1,14 @@
-import { SessionState } from '@kreeya/protocol'
+import { SessionState, TranscriptEntry } from '@kreeya/protocol'
 import { displayWidth, truncateToWidth } from './layout'
 
-/** Plain transcript line (system banner, user prompt, assistant reply, error). */
-export interface TuiTabTextEntry {
-  role: 'system' | 'user' | 'assistant' | 'error'
-  text: string
-}
-
-/** Reasoning block streamed via `stream_delta` (kind=thinking). */
-export interface TuiTabThinkingEntry {
-  role: 'thinking'
-  text: string
-}
-
-/** Unified diff emitted by edit_file / write_file via `tool_diff`. */
-export interface TuiTabDiffEntry {
-  role: 'diff'
-  tool: 'edit_file' | 'write_file'
-  filePath: string
-  addedLines: number
-  removedLines: number
-  diff: string
-}
-
-/** Output of a host tool call (`tool_result` push), shown collapsed unless it is an error. */
-export interface TuiTabToolResultEntry {
-  role: 'tool_result'
-  tool: string
-  target?: string
-  output: string
-  isError: boolean
-}
-
 /**
- * One persisted transcript entry for a tab. The tab transcript is the single source of
- * truth: switching tabs rebuilds the view from it, so it must contain everything that was
- * rendered (including streamed text, thinking blocks and diffs).
+ * One persisted transcript entry for a tab: the shared protocol TranscriptEntry, so what the
+ * daemon sends on resume and what the TUI shows live are the same type. The tab transcript is
+ * the single source of truth: switching tabs rebuilds the view from it.
  */
-export type TuiTabSnapshot =
-  | TuiTabTextEntry
-  | TuiTabThinkingEntry
-  | TuiTabDiffEntry
-  | TuiTabToolResultEntry
+export type TuiTabSnapshot = TranscriptEntry
+export type TuiTabTextEntry = Extract<TranscriptEntry, { role: 'system' | 'user' | 'assistant' | 'error' }>
+export type TuiTabThinkingEntry = Extract<TranscriptEntry, { role: 'thinking' }>
 
 export interface TuiTabData {
   id: string

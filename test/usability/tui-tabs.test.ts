@@ -46,6 +46,8 @@ function tab(n: number): TuiTabData {
   return { id: `tab-${n}`, session: session(`sess-${n}`), transcript: [], draft: '' }
 }
 
+const TS = '2026-01-02T09:05:07.000Z'
+
 function fakeTty() {
   const writes: string[] = []
   const stream = { isTTY: true, write: (s: string) => writes.push(s) } as unknown as NodeJS.WriteStream
@@ -93,7 +95,7 @@ describe('TUI tabs & terminal title', () => {
     // A single tab needs no switching hint.
     expect(tabs.renderBar({ width: 100, activeIndex: 0 })).not.toContain('Ctrl+T')
 
-    tabs.appendTranscript({ role: 'user', text: 'hello' })
+    tabs.appendTranscript({ role: 'user', text: 'hello', ts: TS })
     tabs.setDraft('draft one')
 
     const second = tabs.add({ session: session('sess-2'), transcript: [], draft: '' }, tabs.active.draft)
@@ -104,18 +106,18 @@ describe('TUI tabs & terminal title', () => {
     expect(tabs.renderBar({ width: 140, activeIndex: 1 })).toContain('Ctrl+T new')
 
     tabs.setDraft('draft two')
-    tabs.appendTranscript({ role: 'assistant', text: 'hi from two' })
+    tabs.appendTranscript({ role: 'assistant', text: 'hi from two', ts: TS })
     expect(tabs.at(0)?.draft).toBe('draft one')
-    expect(tabs.at(0)?.transcript).toEqual([{ role: 'user', text: 'hello' }])
+    expect(tabs.at(0)?.transcript).toEqual([{ role: 'user', text: 'hello', ts: TS }])
 
     tabs.cycle(-1)
     expect(tabs.active.session.sessionId).toBe('sess-1')
     expect(tabs.active.draft).toBe('draft one')
-    expect(tabs.active.transcript).toEqual([{ role: 'user', text: 'hello' }])
+    expect(tabs.active.transcript).toEqual([{ role: 'user', text: 'hello', ts: TS }])
 
     expect(tabs.selectByNumber(2)).toBe(tabs.at(1))
     expect(tabs.active.session.sessionId).toBe('sess-2')
-    expect(tabs.active.transcript).toEqual([{ role: 'assistant', text: 'hi from two' }])
+    expect(tabs.active.transcript).toEqual([{ role: 'assistant', text: 'hi from two', ts: TS }])
 
     const closed = tabs.close()
     expect(closed?.removed.id).toBe('tab-2')
@@ -133,9 +135,9 @@ describe('TUI tabs & terminal title', () => {
     const first = tabs.at(0)!
     tabs.setActiveIndex(1)
     // Writing to a captured tab must not touch the active one.
-    first.transcript.push({ role: 'assistant', text: 'late reply for tab 1' })
+    first.transcript.push({ role: 'assistant', text: 'late reply for tab 1', ts: TS })
     expect(tabs.active.transcript).toEqual([])
-    expect(tabs.at(0)?.transcript).toEqual([{ role: 'assistant', text: 'late reply for tab 1' }])
+    expect(tabs.at(0)?.transcript).toEqual([{ role: 'assistant', text: 'late reply for tab 1', ts: TS }])
 
     expect(tabs.has(first)).toBe(true)
     tabs.close(0)
@@ -144,8 +146,8 @@ describe('TUI tabs & terminal title', () => {
 
   it('replaying a transcript snapshot terminates (regression: infinite loop on tab switch)', () => {
     const tabs = new TuiTabsController(tab(1))
-    tabs.appendTranscript({ role: 'user', text: 'a' })
-    tabs.appendTranscript({ role: 'assistant', text: 'b' })
+    tabs.appendTranscript({ role: 'user', text: 'a', ts: TS })
+    tabs.appendTranscript({ role: 'assistant', text: 'b', ts: TS })
     // The old restore path iterated the live list while appending to it. Iterating a
     // snapshot (as the TUI now does) visits each entry exactly once.
     let visited = 0
@@ -159,7 +161,7 @@ describe('TUI tabs & terminal title', () => {
 
   it('stores thinking and diff entries alongside text so they survive tab switches', () => {
     const tabs = new TuiTabsController(tab(1))
-    tabs.appendTranscript({ role: 'thinking', text: 'pondering' })
+    tabs.appendTranscript({ role: 'thinking', text: 'pondering', ts: TS })
     tabs.appendTranscript({
       role: 'diff',
       tool: 'edit_file',
@@ -167,6 +169,7 @@ describe('TUI tabs & terminal title', () => {
       addedLines: 1,
       removedLines: 0,
       diff: '--- a/a.ts\n+++ b/a.ts\n@@ -0,0 +1 @@\n+x\n',
+      ts: TS,
     })
     tabs.add({ session: session('sess-2'), transcript: [], draft: '' })
     tabs.setActiveIndex(0)
