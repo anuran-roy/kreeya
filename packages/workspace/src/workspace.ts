@@ -978,6 +978,12 @@ export class WorkspaceService extends Service {
       repoRoot: string
       mode: 'root' | 'readonly' | 'isolated-write'
       baseRef?: string
+      /**
+       * Commit (or stash-create SHA) a fresh worktree starts from. Unlike baseRef it is not a
+       * user branch: it doesn't mark the session as foreign-branch. Sub-agents pass the parent
+       * session worktree's state here so they see commits the parent made after it started.
+       */
+      startRef?: string
       existingWorktreePath?: string
     },
   ): Promise<WorkspaceService> {
@@ -1052,7 +1058,8 @@ export class WorkspaceService extends Service {
       if (existingBr) sessionBranch = existingBr
     } else {
       worktreePath = path.join(scratchRoot, 'worktree')
-      const ref = baseBranch ?? (await resolveBaseRef(opts.repoRoot))
+      const ref =
+        opts.startRef?.trim() || baseBranch || (await resolveBaseRef(opts.repoRoot))
       if (opts.mode === 'root') {
         sessionBranch = `kreeya/${opts.sessionId}`
         const branchExists = await runHardenedGit(opts.repoRoot, [
@@ -1152,7 +1159,8 @@ export class WorkspaceService extends Service {
     await fs.mkdir(tmpDir, { recursive: true, mode: 0o700 })
     await fs.mkdir(cacheDir, { recursive: true, mode: 0o700 })
 
-    const ref = baseRef ?? (await resolveBaseRef(this.paths.worktreePath))
+    const ref =
+      baseRef ?? (await resolveBaseRef(this.paths.worktreePath, this.paths.worktreeGitDir))
     await runHardenedGit(this.paths.repoRoot, ['worktree', 'add', '--detach', worktreePath, ref])
     const { stdout: wtGitDirRaw } = await runHardenedGit(worktreePath, ['rev-parse', '--git-dir'])
     const worktreeGitDir = path.resolve(worktreePath, wtGitDirRaw.trim())
@@ -1218,15 +1226,27 @@ export class WorkspaceService extends Service {
   }
 }
 
-async function resolveBaseRef(repoOrWorktree: string): Promise<string> {
+/**
+ * Ref a new worktree should start from: HEAD, or a `git stash create` commit if the checkout has
+ * uncommitted changes. Pass `worktreeGitDir` for a Kreeya (model-writable) worktree so git is
+ * pinned to the host-owned git dir instead of trusting the worktree's `.git` file.
+ */
+export async function resolveBaseRef(
+  repoOrWorktree: string,
+  worktreeGitDir?: string,
+): Promise<string> {
+  const git = (args: string[]) =>
+    worktreeGitDir
+      ? runHardenedWorktreeGit(worktreeGitDir, repoOrWorktree, args)
+      : runHardenedGit(repoOrWorktree, args)
   // Capture uncommitted changes via git stash create if dirty
-  const { stdout: statusOut } = await runHardenedGit(repoOrWorktree, ['status', '--porcelain'])
+  const { stdout: statusOut } = await git(['status', '--porcelain'])
   if (statusOut.trim().length > 0) {
-    const { stdout: stashSha } = await runHardenedGit(repoOrWorktree, ['stash', 'create'])
+    const { stdout: stashSha } = await git(['stash', 'create'])
     if (stashSha.trim().length > 0) {
       return stashSha.trim()
     }
   }
-  const { stdout: headSha } = await runHardenedGit(repoOrWorktree, ['rev-parse', 'HEAD'])
+  const { stdout: headSha } = await git(['rev-parse', 'HEAD'])
   return headSha.trim()
 }

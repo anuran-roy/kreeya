@@ -10,7 +10,7 @@ import { KreeyaConfig, SessionState } from '@kreeya/protocol'
 import { SessionStore } from '@kreeya/session-store'
 import { SessionSkillsService } from '@kreeya/skills'
 import { SessionToolsService } from '@kreeya/tools'
-import { runHardenedWorktreeGit, WorkspaceService } from '@kreeya/workspace'
+import { resolveBaseRef, runHardenedWorktreeGit, WorkspaceService } from '@kreeya/workspace'
 
 export interface SubagentSpec {
   mode: 'readonly' | 'isolated-write'
@@ -164,11 +164,22 @@ export async function spawnSubagent(
   try {
     // 1. Provision ~/.kreeya/scratch/<childId>/ (reuse worktreePath for multi-round coder)
     if (kreeyaHome && parentCtx.workspace) {
+      // A fresh isolated-write child must start from the parent session worktree (its commits
+      // plus any uncommitted edits), not from repoRoot's HEAD. Otherwise the child's base
+      // predates the parent's commits and applying its diff back conflicts or reverts them.
+      const startRef =
+        spec.mode === 'isolated-write' && !spec.worktreePath
+          ? await resolveBaseRef(
+              parentCtx.workspace.paths.worktreePath,
+              parentCtx.workspace.paths.worktreeGitDir,
+            )
+          : undefined
       provisionedWorkspace = await WorkspaceService.provision(childCtx, {
         kreeyaHome,
         sessionId: childId,
         repoRoot,
         mode: spec.mode,
+        startRef,
         existingWorktreePath:
           spec.mode === 'readonly'
             ? spec.readOnlyWorktreePath ?? parentCtx.workspace.paths.worktreePath
