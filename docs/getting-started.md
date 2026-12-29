@@ -56,7 +56,7 @@ kreeya
 
 - **Top status strip:** Displays the session ID, sandbox badge (`nono:v<version>:net-allow` with the default registry allowlist, `net-off` when `allowDomains: []`, plus `mem:unsupported` when the memory cap can't be enforced), active classifier mode, skill counts, and live busy state.
 - **Tab bar:** A one-line strip of open session tabs with shortcut hints. Only shown when more than one tab is open (see [Working with multiple sessions (tabs)](#working-with-multiple-sessions-tabs)).
-- **Transcript pane:** Streams interleaved thinking blocks (toggleable with `Ctrl+O`), markdown responses, and colored unified diffs from `edit_file` and `write_file`.
+- **Transcript pane:** Streams interleaved thinking blocks (toggleable with `Ctrl+O`), markdown responses, each tool call as its own entry, and colored unified diffs from `edit_file` and `write_file`. Every entry carries a local `[HH:MM:SS]` stamp. Turn stamps off or on with `/timestamps [on|off|toggle]` or in Settings → Appearance. A resumed session shows the same entries and stamps it showed live.
 - **Inline loader and auto-suggest popup:** Shows turn progress and completes slash commands, `@file` paths, and prompt history.
 - **Prompt box:** Accepts prompts, `@file` mentions, `!cmd` shell requests, and host slash commands (`/settings`, `/models`, `/sessions`, `/agents`, `/apply`, `/undo`, `/compact`).
 - **Footer bar:** Shows the active model, toggleable token/USD counter, and keybinding hints.
