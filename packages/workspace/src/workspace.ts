@@ -707,11 +707,23 @@ export async function buildReadOnlyGitView(
   await fs.rm(gitViewDir, { recursive: true, force: true }).catch(() => {})
   await fs.mkdir(gitViewDir, { recursive: true, mode: 0o700 })
 
-  for (const name of ['objects', 'refs', 'packed-refs', 'HEAD', 'info']) {
+  for (const name of ['objects', 'refs', 'packed-refs', 'HEAD']) {
     const src = path.join(parentGitDir, name)
     const exists = await fs.lstat(src).then(() => true).catch(() => false)
     if (!exists) continue
     await fs.symlink(src, path.join(gitViewDir, name))
+  }
+
+  // Copy info/exclude into the host-owned git view (never symlink parentGitDir/info, which
+  // is outside nono's Landlock read grants on Linux and would make git status fail with EACCES).
+  const parentExclude = path.join(parentGitDir, 'info', 'exclude')
+  const excludeContent = await fs.readFile(parentExclude, 'utf8').catch(() => null)
+  if (excludeContent !== null) {
+    await fs.mkdir(path.join(gitViewDir, 'info'), { recursive: true, mode: 0o700 })
+    await fs.writeFile(path.join(gitViewDir, 'info', 'exclude'), excludeContent, {
+      encoding: 'utf8',
+      mode: 0o600,
+    })
   }
 
   // Extract ONLY core.repositoryformatversion and extensions.* from parent .git/config
