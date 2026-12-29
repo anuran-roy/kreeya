@@ -8,8 +8,22 @@ declare module 'cordis' {
 
 export type CanonicalContentBlock =
   | { type: 'text'; text: string }
-  | { type: 'thinking'; text: string; opaqueSignature?: string; originProvider: string }
-  | { type: 'tool_call'; id: string; name: string; input: Record<string, unknown> }
+  | {
+      type: 'thinking'
+      text: string
+      opaqueSignature?: string
+      /** Provider-specific structured reasoning blocks (e.g. OpenRouter `reasoning_details`). */
+      reasoningDetails?: unknown[]
+      originProvider: string
+    }
+  | {
+      type: 'tool_call'
+      id: string
+      name: string
+      input: Record<string, unknown>
+      /** Provider-specific thought signature attached to a tool call (e.g. Gemini `thoughtSignature`). */
+      thoughtSignature?: string
+    }
 
 export type CanonicalMessage =
   | { role: 'user'; content: string | Array<{ type: 'text'; text: string }> }
@@ -28,9 +42,20 @@ export interface LlmUsage {
 export type LlmStreamEvent =
   | { type: 'text_delta'; text: string }
   | { type: 'thinking_delta'; text: string }
-  | { type: 'thinking_complete'; text: string; opaqueSignature?: string }
+  | {
+      type: 'thinking_complete'
+      text: string
+      opaqueSignature?: string
+      reasoningDetails?: unknown[]
+    }
   | { type: 'tool_call_delta'; id: string; name?: string; partialJson: string }
-  | { type: 'tool_call_complete'; id: string; name: string; input: Record<string, unknown> }
+  | {
+      type: 'tool_call_complete'
+      id: string
+      name: string
+      input: Record<string, unknown>
+      thoughtSignature?: string
+    }
   | {
       type: 'done'
       stopReason: 'stop' | 'tool_use' | 'max_tokens' | 'aborted'

@@ -30,6 +30,9 @@ export function sanitizeMessagesForProvider(
             originProvider: targetProvider,
           })
         }
+      } else if (block.type === 'tool_call' && block.thoughtSignature && msg.provider !== targetProvider) {
+        const { thoughtSignature: _stripped, ...rest } = block
+        blocks.push(rest)
       } else {
         blocks.push(block)
       }
@@ -86,6 +89,11 @@ export function buildOpenAiMessages(req: LlmRequest): Array<Record<string, unkno
           : msg.content.map((c) => c.text).join('\n')
       out.push({ role: 'user', content })
     } else if (msg.role === 'assistant') {
+      const thinkingBlocks = msg.content.filter(
+        (b): b is Extract<CanonicalContentBlock, { type: 'thinking' }> => b.type === 'thinking',
+      )
+      const reasoningText = thinkingBlocks.map((b) => b.text).filter(Boolean).join('')
+      const reasoningDetails = thinkingBlocks.flatMap((b) => b.reasoningDetails ?? [])
       const textParts = msg.content
         .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
         .map((b) => b.text)
@@ -100,9 +108,18 @@ export function buildOpenAiMessages(req: LlmRequest): Array<Record<string, unkno
           type: 'function',
           function: { name: tc.name, arguments: JSON.stringify(tc.input) },
         }))
+      // Pass reasoning back on assistant messages for OpenRouter / OpenAI-compatible reasoning
+      // models (DeepSeek, Qwen, Kimi, GLM, MiniMax, etc.) so interleaved tool-call rounds retain
+      // chain-of-thought. Native api.openai.com chat/completions rejects unknown `reasoning_content`
+      // and `reasoning_details`.
+      const isNativeOpenAi = req.model.provider === 'openai'
+      const includeReasoningContent = Boolean(reasoningText && !isNativeOpenAi)
+      const includeReasoningDetails = Boolean(reasoningDetails.length > 0 && !isNativeOpenAi)
       out.push({
         role: 'assistant',
         content: textParts || null,
+        ...(includeReasoningContent ? { reasoning_content: reasoningText } : {}),
+        ...(includeReasoningDetails ? { reasoning_details: reasoningDetails } : {}),
         ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
       })
     } else if (msg.role === 'tool_result') {
@@ -272,6 +289,9 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       const usage: LlmUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0 }
       let stopReason: 'stop' | 'tool_use' | 'max_tokens' | 'aborted' = 'stop'
       const toolBuffers = new Map<number, { id: string; name: string; args: string }>()
+      let reasoningText = ''
+      const reasoningDetails: Array<Record<string, unknown>> = []
+      const reasoningDetailByKey = new Map<string, Record<string, unknown>>()
 
       for await (const data of readSseDataLines(res.body)) {
         if (data === '[DONE]') break
@@ -281,6 +301,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
               content?: string | null
               reasoning?: string | null
               reasoning_content?: string | null
+              reasoning_details?: Array<Record<string, unknown>>
               tool_calls?: Array<{
                 index: number
                 id?: string
@@ -319,7 +340,40 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         if (delta) {
           const thinking = delta.reasoning_content ?? delta.reasoning
           if (thinking) {
+            reasoningText += thinking
             yield { type: 'thinking_delta', text: thinking }
+          }
+          if (Array.isArray(delta.reasoning_details)) {
+            for (const item of delta.reasoning_details) {
+              if (!item || typeof item !== 'object') continue
+              const key =
+                typeof item.index === 'number'
+                  ? `${String(item.type ?? '')}:${item.index}`
+                  : typeof item.id === 'string' && item.id
+                    ? `${String(item.type ?? '')}:id:${item.id}`
+                    : null
+              const existing = key ? reasoningDetailByKey.get(key) : undefined
+              if (existing && existing.type === item.type) {
+                if (typeof item.text === 'string') {
+                  existing.text = `${typeof existing.text === 'string' ? existing.text : ''}${item.text}`
+                }
+                if (typeof item.summary === 'string') {
+                  existing.summary = `${typeof existing.summary === 'string' ? existing.summary : ''}${item.summary}`
+                }
+                if (typeof item.data === 'string') {
+                  existing.data = `${typeof existing.data === 'string' ? existing.data : ''}${item.data}`
+                }
+                if (typeof item.signature === 'string') {
+                  existing.signature = `${typeof existing.signature === 'string' ? existing.signature : ''}${item.signature}`
+                }
+                if (item.id !== undefined) existing.id = item.id
+                if (item.format !== undefined) existing.format = item.format
+              } else {
+                const copy = { ...item }
+                reasoningDetails.push(copy)
+                if (key) reasoningDetailByKey.set(key, copy)
+              }
+            }
           }
           if (delta.content) {
             yield { type: 'text_delta', text: delta.content }
@@ -340,6 +394,14 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
 
         if (choice?.finish_reason === 'tool_calls') stopReason = 'tool_use'
         else if (choice?.finish_reason === 'length') stopReason = 'max_tokens'
+      }
+
+      if (reasoningText.length > 0 || reasoningDetails.length > 0) {
+        yield {
+          type: 'thinking_complete',
+          text: reasoningText,
+          ...(reasoningDetails.length > 0 ? { reasoningDetails } : {}),
+        }
       }
 
       for (const tc of toolBuffers.values()) {
@@ -363,6 +425,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           content?: string
           reasoning?: string
           reasoning_content?: string
+          reasoning_details?: Array<Record<string, unknown>>
           tool_calls?: Array<{ id: string; function: { name: string; arguments: string } }>
         }
         finish_reason?: string
@@ -371,9 +434,19 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     }
 
     const choice = body.choices?.[0]
-    const thinking = choice?.message?.reasoning_content ?? choice?.message?.reasoning
+    const thinking = choice?.message?.reasoning_content ?? choice?.message?.reasoning ?? ''
+    const reasoningDetails = Array.isArray(choice?.message?.reasoning_details)
+      ? choice.message.reasoning_details
+      : []
     if (thinking) {
       yield { type: 'thinking_delta', text: thinking }
+    }
+    if (thinking || reasoningDetails.length > 0) {
+      yield {
+        type: 'thinking_complete',
+        text: thinking,
+        ...(reasoningDetails.length > 0 ? { reasoningDetails } : {}),
+      }
     }
     const text = choice?.message?.content ?? ''
     if (text) {
@@ -602,7 +675,7 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
   async *stream(req: LlmRequest, apiKey: string | undefined): AsyncIterable<LlmStreamEvent> {
     const prefix = `${req.model.provider}/`
     const modelName = req.model.id.startsWith(prefix) ? req.model.id.slice(prefix.length) : req.model.id
-    const safe = sanitizeMessagesForProvider(req.messages, this.id)
+    const safe = sanitizeMessagesForProvider(req.messages, req.model.provider)
 
     const contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> = []
     const pushContent = (role: 'user' | 'model', parts: Array<Record<string, unknown>>) => {
@@ -623,10 +696,19 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
       } else if (m.role === 'assistant') {
         const parts: Array<Record<string, unknown>> = []
         for (const b of m.content) {
-          if (b.type === 'text' && b.text) {
+          if (b.type === 'thinking' && (b.text || b.opaqueSignature)) {
+            parts.push({
+              thought: true,
+              ...(b.text ? { text: b.text } : {}),
+              ...(b.opaqueSignature ? { thoughtSignature: b.opaqueSignature } : {}),
+            })
+          } else if (b.type === 'text' && b.text) {
             parts.push({ text: b.text })
           } else if (b.type === 'tool_call') {
-            parts.push({ functionCall: { name: b.name, args: b.input } })
+            parts.push({
+              functionCall: { name: b.name, args: b.input },
+              ...(b.thoughtSignature ? { thoughtSignature: b.thoughtSignature } : {}),
+            })
           }
         }
         if (parts.length === 0) parts.push({ text: '(continued)' })
@@ -706,6 +788,8 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
     if (contentType.includes('text/event-stream') && res.body) {
       let sawToolCall = false
       let stopReason: 'stop' | 'tool_use' | 'max_tokens' | 'aborted' = 'stop'
+      let thoughtText = ''
+      let thoughtSignature: string | undefined
       for await (const data of readSseDataLines(res.body)) {
         let chunk: {
           candidates?: Array<{
@@ -714,6 +798,7 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
               parts?: Array<{
                 text?: string
                 thought?: boolean
+                thoughtSignature?: string
                 functionCall?: { name: string; args?: Record<string, unknown> }
               }>
             }
@@ -739,10 +824,18 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
               id: `gemini_call_${++geminiCallSeq}`,
               name: part.functionCall.name,
               input: part.functionCall.args ?? {},
+              ...(part.thoughtSignature ? { thoughtSignature: part.thoughtSignature } : {}),
             }
-          } else if (part.text) {
-            if (part.thought) yield { type: 'thinking_delta', text: part.text }
-            else yield { type: 'text_delta', text: part.text }
+          } else {
+            if (part.thoughtSignature) thoughtSignature = part.thoughtSignature
+            if (part.text) {
+              if (part.thought) {
+                thoughtText += part.text
+                yield { type: 'thinking_delta', text: part.text }
+              } else {
+                yield { type: 'text_delta', text: part.text }
+              }
+            }
           }
         }
         if (cand?.finishReason === 'MAX_TOKENS') stopReason = 'max_tokens'
@@ -752,6 +845,9 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
           usage.cachedTokens = chunk.usageMetadata.cachedContentTokenCount ?? usage.cachedTokens
           usage.reasoningTokens = chunk.usageMetadata.thoughtsTokenCount ?? usage.reasoningTokens
         }
+      }
+      if (thoughtText || thoughtSignature) {
+        yield { type: 'thinking_complete', text: thoughtText, opaqueSignature: thoughtSignature }
       }
       yield { type: 'done', stopReason: sawToolCall ? 'tool_use' : stopReason, usage }
       return
@@ -765,6 +861,7 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
           parts?: Array<{
             text?: string
             thought?: boolean
+            thoughtSignature?: string
             functionCall?: { name: string; args?: Record<string, unknown> }
           }>
         }
@@ -778,6 +875,8 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
     }
 
     let sawToolCall = false
+    let thoughtText = ''
+    let thoughtSignature: string | undefined
     for (const part of body.candidates?.[0]?.content?.parts ?? []) {
       if (part.functionCall?.name) {
         sawToolCall = true
@@ -786,11 +885,22 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
           id: `gemini_call_${++geminiCallSeq}`,
           name: part.functionCall.name,
           input: part.functionCall.args ?? {},
+          ...(part.thoughtSignature ? { thoughtSignature: part.thoughtSignature } : {}),
         }
-      } else if (part.text) {
-        if (part.thought) yield { type: 'thinking_delta', text: part.text }
-        else yield { type: 'text_delta', text: part.text }
+      } else {
+        if (part.thoughtSignature) thoughtSignature = part.thoughtSignature
+        if (part.text) {
+          if (part.thought) {
+            thoughtText += part.text
+            yield { type: 'thinking_delta', text: part.text }
+          } else {
+            yield { type: 'text_delta', text: part.text }
+          }
+        }
       }
+    }
+    if (thoughtText || thoughtSignature) {
+      yield { type: 'thinking_complete', text: thoughtText, opaqueSignature: thoughtSignature }
     }
 
     yield {
@@ -838,7 +948,16 @@ export function buildBedrockConversePayload(req: LlmRequest): Record<string, unk
     } else if (msg.role === 'assistant') {
       const blocks: Array<Record<string, unknown>> = []
       for (const b of msg.content) {
-        if (b.type === 'text' && b.text) {
+        if (b.type === 'thinking' && b.opaqueSignature) {
+          blocks.push({
+            reasoningContent: {
+              reasoningText: {
+                text: b.text,
+                signature: b.opaqueSignature,
+              },
+            },
+          })
+        } else if (b.type === 'text' && b.text) {
           blocks.push({ text: b.text })
         } else if (b.type === 'tool_call') {
           blocks.push({
@@ -1024,6 +1143,7 @@ export class BedrockConverseAdapter implements ProviderAdapter {
       const usage: LlmUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0 }
       let stopReason: 'stop' | 'tool_use' | 'max_tokens' | 'aborted' = 'stop'
       const toolBlocks = new Map<number, { id: string; name: string; partialJson: string }>()
+      const reasoningBlocks = new Map<number, { text: string; signature: string }>()
 
       for await (const { eventType, payload } of readAwsEventStream(res.body)) {
         const idx = typeof payload.contentBlockIndex === 'number' ? payload.contentBlockIndex : 0
@@ -1040,12 +1160,20 @@ export class BedrockConverseAdapter implements ProviderAdapter {
           const delta = payload.delta as
             | {
                 text?: string
-                reasoningContent?: { text?: string }
+                reasoningContent?: { text?: string; signature?: string }
                 toolUse?: { input?: string }
               }
             | undefined
           if (delta?.reasoningContent?.text) {
+            const rb = reasoningBlocks.get(idx) ?? { text: '', signature: '' }
+            rb.text += delta.reasoningContent.text
+            reasoningBlocks.set(idx, rb)
             yield { type: 'thinking_delta', text: delta.reasoningContent.text }
+          }
+          if (delta?.reasoningContent?.signature) {
+            const rb = reasoningBlocks.get(idx) ?? { text: '', signature: '' }
+            rb.signature += delta.reasoningContent.signature
+            reasoningBlocks.set(idx, rb)
           }
           if (delta?.text) {
             yield { type: 'text_delta', text: delta.text }
@@ -1055,6 +1183,17 @@ export class BedrockConverseAdapter implements ProviderAdapter {
             if (tb) tb.partialJson += delta.toolUse.input
           }
         } else if (eventType === 'contentBlockStop') {
+          const rb = reasoningBlocks.get(idx)
+          if (rb) {
+            reasoningBlocks.delete(idx)
+            if (rb.text || rb.signature) {
+              yield {
+                type: 'thinking_complete',
+                text: rb.text,
+                ...(rb.signature ? { opaqueSignature: rb.signature } : {}),
+              }
+            }
+          }
           const tb = toolBlocks.get(idx)
           if (tb) {
             toolBlocks.delete(idx)
@@ -1082,6 +1221,16 @@ export class BedrockConverseAdapter implements ProviderAdapter {
         }
       }
 
+      for (const rb of reasoningBlocks.values()) {
+        if (rb.text || rb.signature) {
+          yield {
+            type: 'thinking_complete',
+            text: rb.text,
+            ...(rb.signature ? { opaqueSignature: rb.signature } : {}),
+          }
+        }
+      }
+
       for (const tb of toolBlocks.values()) {
         let input: Record<string, unknown> = {}
         try {
@@ -1101,7 +1250,7 @@ export class BedrockConverseAdapter implements ProviderAdapter {
         message?: {
           content?: Array<{
             text?: string
-            reasoningContent?: { reasoningText?: { text?: string } }
+            reasoningContent?: { reasoningText?: { text?: string; signature?: string } }
             toolUse?: { toolUseId: string; name: string; input?: Record<string, unknown> }
           }>
         }
@@ -1118,8 +1267,16 @@ export class BedrockConverseAdapter implements ProviderAdapter {
     let sawToolUse = false
     for (const block of blocks) {
       const reasoning = block.reasoningContent?.reasoningText?.text
+      const signature = block.reasoningContent?.reasoningText?.signature
       if (reasoning) {
         yield { type: 'thinking_delta', text: reasoning }
+      }
+      if (reasoning || signature) {
+        yield {
+          type: 'thinking_complete',
+          text: reasoning ?? '',
+          ...(signature ? { opaqueSignature: signature } : {}),
+        }
       }
       if (block.text) {
         yield { type: 'text_delta', text: block.text }
