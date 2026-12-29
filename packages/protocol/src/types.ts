@@ -49,6 +49,8 @@ export const UiPreferencesSchema = z.object({
   compactMode: z.boolean().default(false),
   showThinking: z.boolean().default(true),
   showTokenCounter: z.boolean().default(true),
+  /** Show a local-time `[HH:MM:SS]` stamp on every transcript entry (turn, reply, tool call). */
+  showTimestamps: z.boolean().default(true),
   historyScope: z.enum(['session', 'repo', 'global']).default('repo'),
 })
 

@@ -23,6 +23,7 @@ const SLASH_COMMANDS: Array<{ cmd: string; description: string }> = [
   { cmd: '/settings', description: 'Open interactive settings dialog (Ctrl+,)' },
   { cmd: '/theme', description: 'Switch TUI theme live (/theme <name>)' },
   { cmd: '/tokens', description: 'Toggle below-prompt token counter (/tokens on|off|toggle)' },
+  { cmd: '/timestamps', description: 'Toggle [HH:MM:SS] stamps on transcript entries' },
   { cmd: '/models', description: 'Open searchable model picker dialog (Ctrl+M)' },
   { cmd: '/model', description: 'Open model picker or set model (/model <provider/id>)' },
   { cmd: '/thinking', description: 'Set thinking level (off|low|medium|high)' },
@@ -210,6 +211,17 @@ export class AutoSuggestEngine {
           value: `/tokens ${m}`,
           label: `/tokens ${m}`,
           description: `Turn token counter ${m}`,
+          kind: 'arg',
+        }))
+    }
+
+    if (cmd === '/timestamps') {
+      return (['on', 'off', 'toggle'] as const)
+        .filter((m) => m.startsWith(argPrefix))
+        .map((m) => ({
+          value: `/timestamps ${m}`,
+          label: `/timestamps ${m}`,
+          description: `Turn transcript timestamps ${m}`,
           kind: 'arg',
         }))
     }

@@ -27,6 +27,7 @@ export const HELP_TEXT = [
   '  /thinking [off|low|medium|high] Set reasoning / thinking level',
   '  /theme [name|list]           Switch TUI theme live',
   '  /tokens [on|off|toggle]      Toggle below-prompt token counter',
+  '  /timestamps [on|off|toggle]  Toggle [HH:MM:SS] stamps on transcript entries',
   '  /status                      Show session, config generation, and breaker status',
   '  /cost                        Show session token usage and estimated USD cost',
   '  /diff                        Show git diff of worktree changes since HEAD',

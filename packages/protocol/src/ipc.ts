@@ -267,6 +267,8 @@ export type DaemonPushEvent =
       turn: number
       kind: 'text' | 'thinking'
       text: string
+      /** ISO-8601 timestamp of the first delta of this streamed block. */
+      ts?: string
     }
   | {
       event: 'tool_diff'
@@ -277,6 +279,7 @@ export type DaemonPushEvent =
       diff: string
       addedLines: number
       removedLines: number
+      ts?: string
     }
   | {
       event: 'tool_result'
@@ -286,6 +289,7 @@ export type DaemonPushEvent =
       target?: string
       output: string
       isError: boolean
+      ts?: string
     }
   | {
       event: 'subagent_update'

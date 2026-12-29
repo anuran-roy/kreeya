@@ -66,6 +66,7 @@ const CONTROL_ONLY_SLASH_COMMANDS = new Set([
   '/model',
   '/theme',
   '/tokens',
+  '/timestamps',
   '/thinking',
   '/classifier',
   '/status',
@@ -675,7 +676,7 @@ export class KreeyaDaemon {
 
   async resumeSession(sessionId: string, repoRoot?: string): Promise<{
     session: ManagedSession
-    transcript: Array<{ role: 'user' | 'assistant'; text: string }>
+    transcript: Array<{ role: 'user' | 'assistant'; text: string; ts?: string }>
     tamperedSkills: string[]
   }> {
     let session = this.sessions.get(sessionId)
@@ -726,10 +727,11 @@ export class KreeyaDaemon {
     const tamperedSkills = scan.tampered.map((t) => t.pin.id)
 
     const events = await session.store.readEvents()
-    const transcript: Array<{ role: 'user' | 'assistant'; text: string }> = []
+    const transcript: Array<{ role: 'user' | 'assistant'; text: string; ts?: string }> = []
     for (const ev of events) {
-      if (ev.type === 'user_message') transcript.push({ role: 'user', text: ev.text })
-      else if (ev.type === 'assistant_message') transcript.push({ role: 'assistant', text: ev.text })
+      if (ev.type === 'user_message') transcript.push({ role: 'user', text: ev.text, ts: ev.ts })
+      else if (ev.type === 'assistant_message')
+        transcript.push({ role: 'assistant', text: ev.text, ts: ev.ts })
     }
 
     return { session, transcript, tamperedSkills }
@@ -900,16 +902,26 @@ export class KreeyaDaemon {
         '',
       ]
       for (const ev of exportable) {
+        // Every exported entry carries the timestamp it was recorded with, so the Markdown
+        // transcript matches what the TUI showed.
+        const stamp = ev.ts ? ` · ${ev.ts}` : ''
         if (ev.type === 'user_message') {
-          mdLines.push('## User', '', ev.text, '')
+          mdLines.push(`## User${stamp}`, '', ev.text, '')
         } else if (ev.type === 'assistant_message') {
-          mdLines.push('## Assistant', '', ev.text, '')
+          mdLines.push(`## Assistant${stamp}`, '', ev.text, '')
         } else if (ev.type === 'tool_call') {
-          mdLines.push(`### Tool Call: \`${ev.tool}\``, '', '```json', JSON.stringify(ev.args, null, 2), '```', '')
+          mdLines.push(
+            `### Tool Call: \`${ev.tool}\`${stamp}`,
+            '',
+            '```json',
+            JSON.stringify(ev.args, null, 2),
+            '```',
+            '',
+          )
         } else if (ev.type === 'tool_result') {
           const lang = /^---\s+a\//m.test(ev.output) && /^\+\+\+\s+b\//m.test(ev.output) ? 'diff' : ''
           mdLines.push(
-            `### Tool Result: \`${ev.tool}\` (${ev.ok ? 'ok' : 'error'})`,
+            `### Tool Result: \`${ev.tool}\` (${ev.ok ? 'ok' : 'error'})${stamp}`,
             '',
             `\`\`\`${lang}`,
             ev.output,
@@ -1414,6 +1426,30 @@ export class KreeyaDaemon {
       }
     })
 
+    reg('timestamps', async (args, session) => {
+      const current = this.config.getSnapshot().config.preferences.ui.showTimestamps
+      let next: boolean
+      if (!args || args === 'toggle') {
+        next = !current
+      } else if (args === 'on') {
+        next = true
+      } else if (args === 'off') {
+        next = false
+      } else {
+        return { kind: 'control', output: 'Usage: /timestamps [on|off|toggle]' }
+      }
+      const res = await this.config.applyConfigPatch(
+        'global',
+        { preferences: { ui: { showTimestamps: next } } },
+        session.workspace.paths.repoRoot,
+      )
+      await this.handleConfigReload(res)
+      return {
+        kind: 'control',
+        output: `Timestamps ${next ? 'enabled' : 'disabled'}.`,
+      }
+    })
+
     reg('classifier', async (args, session) => {
       if (!args || args === 'status') {
         const cfg = this.config.getSnapshot().config.rootServices
@@ -1505,6 +1541,7 @@ export class KreeyaDaemon {
                 turn: nextTurn,
                 kind,
                 text,
+                ts: new Date().toISOString(),
               })
             },
             onToolDiff: (payload) => {
@@ -1513,6 +1550,7 @@ export class KreeyaDaemon {
                 sessionId: s.sessionId,
                 turn: nextTurn,
                 ...payload,
+                ts: new Date().toISOString(),
               })
             },
             onToolResult: (payload) => {
@@ -1521,6 +1559,7 @@ export class KreeyaDaemon {
                 sessionId: s.sessionId,
                 turn: nextTurn,
                 ...payload,
+                ts: new Date().toISOString(),
               })
             },
           })

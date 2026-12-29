@@ -2,11 +2,13 @@ import {
   BoxRenderable,
   createCliRenderer,
   DiffRenderable,
+  fg,
   InputRenderable,
   InputRenderableEvents,
   MarkdownRenderable,
   Renderable,
   ScrollBoxRenderable,
+  StyledText,
   SyntaxStyle,
   TextRenderable,
 } from '@opentui/core'
@@ -63,6 +65,7 @@ import {
   SettingsModalViewData,
 } from './tui/settings-modal'
 import { KreeyaTheme, resolveEffectiveTheme } from './tui/theme'
+import { formatTimestampPrefix, nowIso } from './tui/timestamps'
 import {
   ApprovalInputGuard,
   isStaleApprovalError,
@@ -213,7 +216,7 @@ export interface LaunchTuiOptions {
   client: KreeyaIpcClient
   session: SessionState
   cliThemeOverride?: string
-  initialTranscript?: Array<{ role: 'user' | 'assistant'; text: string }>
+  initialTranscript?: Array<{ role: 'user' | 'assistant'; text: string; ts?: string }>
   tamperedSkills?: string[]
   onSessionChange?: (sessionId: string) => void
   onExit?: (sessionId: string) => void
@@ -1425,6 +1428,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     previewNode: Renderable | null
     fullNode: Renderable
     truncated: boolean
+    /** `[HH:MM:SS] ` stamp kept so Ctrl+O can rebuild the header without losing it. */
+    tsPrefix: string
   }> = []
   const toolResultEntries: Array<{
     header: TextRenderable
@@ -1433,6 +1438,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     target?: string
     lineCount: number
     isError: boolean
+    tsPrefix: string
   }> = []
 
   // Live renderables for the in-progress stream of the tab on screen. A background tab keeps
@@ -1440,9 +1446,22 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let streamingNode: MarkdownRenderable | null = null
   let thinkingNode: TextRenderable | null = null
 
-  const formatThinking = (text: string) => `┄ thinking ┄\n${text}\n`
+  /** `[HH:MM:SS] ` prefix for an entry, honouring the showTimestamps preference. */
+  const tsPrefix = (entry: { ts?: string }): string =>
+    formatTimestampPrefix(entry.ts, { enabled: activeUiPrefs.showTimestamps })
+
+  const formatThinking = (text: string, prefix = '') => `${prefix}┄ thinking ┄\n${text}\n`
   const diffHint = (truncated: boolean, expanded: boolean) =>
     truncated ? (expanded ? ' · Ctrl+O collapse diff' : ' · Ctrl+O expand full diff') : ''
+
+  /**
+   * Builds a two-tone line: the muted `[HH:MM:SS] ` stamp followed by `body` in `color`.
+   * Falls back to a plain string when there is no stamp so existing styling is unchanged.
+   */
+  const stampedLine = (prefix: string, body: string, color: string): StyledText | string => {
+    if (!prefix) return body
+    return new StyledText([fg(activeTheme.colors.textMuted)(prefix), fg(color)(body)])
+  }
 
   /** Renders one transcript entry into the on-screen transcript (does not persist it). */
   const renderEntry = (entry: TuiTabSnapshot, optsRender?: { streaming?: boolean }): Renderable => {
@@ -1455,7 +1474,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         id: `transcript-thinking-${++entrySeq}`,
         width: '100%',
         flexShrink: 0,
-        content: formatThinking(entry.text),
+        content: formatThinking(entry.text, tsPrefix(entry)),
         fg: activeTheme.colors.thinkingText,
         visible: activeUiPrefs.showThinking,
       })
@@ -1473,7 +1492,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         id: `transcript-diff-header-${++entrySeq}`,
         width: '100%',
         flexShrink: 0,
-        content: `✎ ${entry.tool} ${entry.filePath} (+${entry.addedLines} -${entry.removedLines})${diffHint(truncated, expanded)}`,
+        content: stampedLine(
+          tsPrefix(entry),
+          `✎ ${entry.tool} ${entry.filePath} (+${entry.addedLines} -${entry.removedLines})${diffHint(truncated, expanded)}`,
+          activeTheme.colors.accent,
+        ),
         fg: activeTheme.colors.accent,
       })
       const fullNode = createDiffRenderable(
@@ -1513,6 +1536,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         previewNode,
         fullNode,
         truncated,
+        tsPrefix: tsPrefix(entry),
       })
       renderer.requestRender()
       return header
@@ -1525,12 +1549,18 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       const summary = entry.isError ? 'error' : `${lineCount} line${lineCount === 1 ? '' : 's'}`
       const hint = expanded ? ' · Ctrl+O hide result' : ' · Ctrl+O show result'
 
+      const prefix = tsPrefix(entry)
+      const headerColor = entry.isError ? activeTheme.colors.danger : activeTheme.colors.textMuted
       const header = new TextRenderable(renderer, {
         id: `transcript-toolres-header-${++entrySeq}`,
         width: '100%',
         flexShrink: 0,
-        content: `▸ result \`${entry.tool}\`${targetStr}: ${summary}${hint}`,
-        fg: entry.isError ? activeTheme.colors.danger : activeTheme.colors.textMuted,
+        content: stampedLine(
+          prefix,
+          `▸ result \`${entry.tool}\`${targetStr}: ${summary}${hint}`,
+          headerColor,
+        ),
+        fg: headerColor,
       })
       const displayOutput =
         entry.output.length > 4000
@@ -1555,6 +1585,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         target: entry.target,
         lineCount,
         isError: entry.isError,
+        tsPrefix: prefix,
       })
       renderer.requestRender()
       return header
@@ -1562,6 +1593,20 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
     if (entry.role === 'assistant') {
       const id = `transcript-entry-${++entrySeq}`
+      // The stamp sits on its own line above the markdown body so it never disturbs the
+      // markdown block layout (and stays put while the body streams in).
+      const prefix = tsPrefix(entry)
+      if (prefix) {
+        const stampNode = new TextRenderable(renderer, {
+          id: `transcript-assistant-stamp-${++entrySeq}`,
+          width: '100%',
+          flexShrink: 0,
+          content: prefix.trimEnd(),
+          fg: activeTheme.colors.textMuted,
+        })
+        transcriptNodes.push(stampNode)
+        transcriptBox.add(stampNode)
+      }
       const node: Renderable =
         !optsRender?.streaming && isUnifiedDiff(entry.text)
           ? createDiffRenderable(renderer, id, entry.text, activeTheme, activeSyntaxStyle)
@@ -1593,7 +1638,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       id: `transcript-entry-${++entrySeq}`,
       width: '100%',
       flexShrink: 0,
-      content: `${prefixMap[entry.role]}${entry.text}\n`,
+      content: stampedLine(
+        tsPrefix(entry),
+        `${prefixMap[entry.role]}${entry.text}\n`,
+        colorMap[entry.role],
+      ),
       fg: colorMap[entry.role],
     })
     transcriptNodes.push(item)
@@ -1612,6 +1661,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     optsRender?: { streaming?: boolean },
   ): Renderable | null => {
     if (!tabs.has(tab)) return null
+    // Every entry gets a timestamp at the moment it enters the transcript, so the stamp
+    // reflects when the turn/reply/tool call actually happened (not when it was replayed).
+    if (!entry.ts) entry.ts = nowIso()
     tab.transcript.push(entry)
     return tab === tabs.active ? renderEntry(entry, optsRender) : null
   }
@@ -1621,8 +1673,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     role: 'system' | 'user' | 'assistant' | 'error',
     text: string,
     optsRender?: { streaming?: boolean },
+    ts?: string,
   ): Renderable => {
-    const entry: TuiTabTextEntry = { role, text }
+    const entry: TuiTabTextEntry = { role, text, ts: ts ?? nowIso() }
     tabs.active.transcript.push(entry)
     return renderEntry(entry, optsRender)
   }
@@ -1774,7 +1827,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       `Resumed session ${opts.session.sessionId} (${opts.initialTranscript.length} prior messages).`,
     )
     for (const msg of opts.initialTranscript) {
-      appendTranscript(msg.role, msg.text)
+      appendTranscript(msg.role, msg.text, undefined, msg.ts)
     }
   }
   if (opts.tamperedSkills && opts.tamperedSkills.length > 0) {
@@ -1862,7 +1915,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       if (stream.kind !== 'thinking' || stream.turn !== ev.turn || !stream.entry) {
         // Finalize any open text block before starting a new interleaved thinking block
         finalizeStream(tab)
-        const entry: TuiTabThinkingEntry = { role: 'thinking', text: ev.text }
+        const entry: TuiTabThinkingEntry = { role: 'thinking', text: ev.text, ts: ev.ts }
         stream.kind = 'thinking'
         stream.turn = ev.turn
         stream.entry = entry
@@ -1871,7 +1924,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       } else {
         stream.entry.text += ev.text
         if (onScreen && thinkingNode) {
-          thinkingNode.content = formatThinking(stream.entry.text)
+          thinkingNode.content = formatThinking(stream.entry.text, tsPrefix(stream.entry))
           thinkingNode.visible = activeUiPrefs.showThinking
           renderer.requestRender()
         }
@@ -1882,7 +1935,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       if (stream.kind !== 'text' || stream.turn !== ev.turn || !stream.entry) {
         // Close the current thinking block so subsequent thinking starts a new interleaved block below
         finalizeStream(tab)
-        const entry: TuiTabTextEntry = { role: 'assistant', text: ev.text }
+        const entry: TuiTabTextEntry = { role: 'assistant', text: ev.text, ts: ev.ts }
         stream.kind = 'text'
         stream.turn = ev.turn
         stream.entry = entry
@@ -1905,6 +1958,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         addedLines: ev.addedLines,
         removedLines: ev.removedLines,
         diff: ev.diff,
+        ts: ev.ts,
       }
       appendToTab(tab, entry)
     } else if (ev.event === 'tool_result') {
@@ -1919,6 +1973,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         target: ev.target,
         output: ev.output,
         isError: ev.isError,
+        ts: ev.ts,
       }
       appendToTab(tab, entry)
     } else if (ev.event === 'ui_config_updated') {
@@ -2148,7 +2203,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   /** Replaces `targetTab`'s session (used by /new and /resume within a tab). */
   const switchToSession = async (
     nextState: SessionState,
-    transcript?: Array<{ role: 'user' | 'assistant'; text: string }>,
+    transcript?: Array<{ role: 'user' | 'assistant'; text: string; ts?: string }>,
     tamperedSkills?: string[],
     bannerText?: string,
     targetTab: TuiTabRuntime = tabs.active,
@@ -2198,7 +2253,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       appendToTab(tab, { role: 'system', text: bannerText })
     }
     for (const msg of transcript ?? []) {
-      appendToTab(tab, { role: msg.role, text: msg.text })
+      appendToTab(tab, { role: msg.role, text: msg.text, ts: msg.ts })
     }
     if (tamperedSkills && tamperedSkills.length > 0) {
       appendToTab(tab, {
@@ -2699,7 +2754,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
             const hint = nextShowThinking
               ? ' · Ctrl+O collapse diff'
               : ' · Ctrl+O expand full diff'
-            entry.header.content = `✎ ${entry.tool} ${entry.filePath} (+${entry.addedLines} -${entry.removedLines})${hint}`
+            entry.header.content = stampedLine(
+              entry.tsPrefix,
+              `✎ ${entry.tool} ${entry.filePath} (+${entry.addedLines} -${entry.removedLines})${hint}`,
+              activeTheme.colors.accent,
+            )
           }
           for (const entry of toolResultEntries) {
             entry.bodyNode.visible = nextShowThinking
@@ -2708,7 +2767,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
               ? 'error'
               : `${entry.lineCount} line${entry.lineCount === 1 ? '' : 's'}`
             const hint = nextShowThinking ? ' · Ctrl+O hide result' : ' · Ctrl+O show result'
-            entry.header.content = `▸ result \`${entry.tool}\`${targetStr}: ${summary}${hint}`
+            entry.header.content = stampedLine(
+              entry.tsPrefix,
+              `▸ result \`${entry.tool}\`${targetStr}: ${summary}${hint}`,
+              entry.isError ? activeTheme.colors.danger : activeTheme.colors.textMuted,
+            )
           }
           if (isBusy()) {
             renderLoaderFrame()
@@ -2939,6 +3002,17 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
             )
             activeUiPrefs = { ...activeUiPrefs, showThinking: next }
             modalStatusMsg = `Show thinking ${next ? 'ON' : 'OFF'}`
+          } else if (selectedRow.id === 'showTimestamps') {
+            const next = !activeUiPrefs.showTimestamps
+            await opts.client.configPatch(
+              'global',
+              { preferences: { ui: { showTimestamps: next } } },
+              appState.session.repoRoot,
+            )
+            activeUiPrefs = { ...activeUiPrefs, showTimestamps: next }
+            modalStatusMsg = `Timestamps ${next ? 'ON' : 'OFF'}`
+            // Re-render the transcript so existing entries gain/lose their stamps immediately.
+            renderActiveTabTranscript()
           } else if (selectedRow.id === 'thinkingLevel') {
             const levels = ['off', 'low', 'medium', 'high'] as const
             const next = levels[(levels.indexOf(activeThinking) + 1) % levels.length]
@@ -3345,6 +3419,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       cmd === '/agents' ||
       cmd === '/redraw' ||
       cmd === '/tokens' ||
+      cmd === '/timestamps' ||
       cmd === '/theme' ||
       cmd === '/export'
     )

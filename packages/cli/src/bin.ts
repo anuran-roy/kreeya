@@ -261,7 +261,7 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
 
   try {
     let session
-    let initialTranscript: Array<{ role: 'user' | 'assistant'; text: string }> | undefined
+    let initialTranscript: Array<{ role: 'user' | 'assistant'; text: string; ts?: string }> | undefined
     let tamperedSkills: string[] | undefined
 
     if (args.resumeSessionId) {

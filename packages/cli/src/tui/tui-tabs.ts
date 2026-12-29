@@ -1,20 +1,28 @@
 import { SessionState } from '@kreeya/protocol'
 import { displayWidth, truncateToWidth } from './layout'
 
+/**
+ * Every transcript entry carries an ISO-8601 `ts` so the TUI can show a `[HH:MM:SS]` stamp
+ * next to each turn, reply, thinking block, tool call and tool result.
+ */
+interface TuiTabTimestamped {
+  ts?: string
+}
+
 /** Plain transcript line (system banner, user prompt, assistant reply, error). */
-export interface TuiTabTextEntry {
+export interface TuiTabTextEntry extends TuiTabTimestamped {
   role: 'system' | 'user' | 'assistant' | 'error'
   text: string
 }
 
 /** Reasoning block streamed via `stream_delta` (kind=thinking). */
-export interface TuiTabThinkingEntry {
+export interface TuiTabThinkingEntry extends TuiTabTimestamped {
   role: 'thinking'
   text: string
 }
 
 /** Unified diff emitted by edit_file / write_file via `tool_diff`. */
-export interface TuiTabDiffEntry {
+export interface TuiTabDiffEntry extends TuiTabTimestamped {
   role: 'diff'
   tool: 'edit_file' | 'write_file'
   filePath: string
@@ -24,7 +32,7 @@ export interface TuiTabDiffEntry {
 }
 
 /** Output of a host tool call (`tool_result` push), shown collapsed unless it is an error. */
-export interface TuiTabToolResultEntry {
+export interface TuiTabToolResultEntry extends TuiTabTimestamped {
   role: 'tool_result'
   tool: string
   target?: string

@@ -195,6 +195,12 @@ export class SettingsModalController {
             value: data.ui.showThinking ? 'ON' : 'OFF',
             hint: 'Space/Enter toggle',
           },
+          {
+            id: 'showTimestamps',
+            label: 'Show Timestamps',
+            value: data.ui.showTimestamps ? 'ON' : 'OFF',
+            hint: 'Space/Enter toggle',
+          },
         ]
       case 'models':
         return [

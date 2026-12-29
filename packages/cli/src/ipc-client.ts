@@ -136,7 +136,7 @@ export class KreeyaIpcClient {
     repoRoot?: string,
   ): Promise<{
     state: SessionState
-    transcript: Array<{ role: 'user' | 'assistant'; text: string }>
+    transcript: Array<{ role: 'user' | 'assistant'; text: string; ts?: string }>
     tamperedSkills: string[]
   }> {
     return this.request({ op: 'resume_session', sessionId, repoRoot })
