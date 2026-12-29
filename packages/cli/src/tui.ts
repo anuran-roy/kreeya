@@ -24,6 +24,7 @@ import { AgentsModalController, SubagentInspectController } from './tui/agents-m
 import { AutoSuggestEngine } from './tui/auto-suggest'
 import { copyToClipboard } from './tui/clipboard'
 import {
+  createSuspendableTtyInput,
   detachStdin,
   discardBufferedStdin,
   editInExternalEditor,
@@ -335,11 +336,16 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   // Remember the user's terminal title so it can be restored when kreeya exits.
   saveTerminalTitle()
+  // Use an independent closable /dev/tty input proxy so Bun's process.stdin poller never
+  // runs and cannot steal pasted bytes while an external $EDITOR owns the terminal.
+  const ttyInput = createSuspendableTtyInput()
   const renderer = await createCliRenderer({
+    ...(ttyInput ? { stdin: ttyInput as unknown as NodeJS.ReadStream } : {}),
     exitOnCtrlC: false,
     selectionBg: activeTheme.colors.accent,
     selectionFg: activeTheme.colors.bg,
     onDestroy: () => {
+      ttyInput?.stop()
       opts.onExit?.(appState.session.sessionId)
       resolveExit?.()
     },
@@ -2602,6 +2608,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   const shutdownTui = () => {
     if (shuttingDown) return
     shuttingDown = true
+    ttyInput?.stop()
     stopLoader()
     if (copiedToastTimer) clearTimeout(copiedToastTimer)
     process.stdout.off('resize', onStdoutResize)
@@ -3427,17 +3434,16 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       appendTranscript('error', `Could not release the terminal for the editor: ${(err as Error).message}`)
       return
     }
-    // renderer.suspend() pauses its own reader, but any other stdin listener (or Bun's eager
-    // TTY reads) keeps pulling bytes, so the editor and the TUI split the input between them and
-    // each stolen newline was submitted as a separate queued prompt. Detach stdin entirely.
-    const reattachStdin = detachStdin(process.stdin)
+    // Close our /dev/tty fd (or detach process.stdin as fallback) so Kreeya has zero open
+    // readers on the TTY while $EDITOR owns the terminal.
+    ttyInput?.stop()
+    const reattachStdin = ttyInput ? () => {} : detachStdin(process.stdin)
     try {
       result = await editInExternalEditor({ initialText })
     } catch (err) {
       result = { status: 'failed', editor: resolveEditorCommand(), message: (err as Error).message }
     } finally {
-      // Anything buffered while the editor owned the terminal belongs to the editor, not the prompt.
-      discardBufferedStdin(process.stdin)
+      if (!ttyInput) discardBufferedStdin(process.stdin)
       // Clear any stale draft and re-enable Enter before resuming input so keystrokes typed
       // while renderer.resume() is completing are neither erased nor ignored.
       promptInput.value = ''
@@ -3451,7 +3457,10 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       } catch (err) {
         resumeErr = err
       } finally {
-        if (!shuttingDown) reattachStdin()
+        if (!shuttingDown) {
+          ttyInput?.start()
+          reattachStdin()
+        }
         externalEditorResuming = false
       }
       if (!shuttingDown) {

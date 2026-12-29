@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process'
+import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { PassThrough } from 'node:stream'
 
 export type ExternalEditorResult =
   | { status: 'ok'; text: string; editor: string }
@@ -17,6 +19,16 @@ export interface ExternalEditorOptions {
   platform?: NodeJS.Platform
   /** Working directory for the editor process. */
   cwd?: string
+}
+
+/**
+ * Formats a human-readable prompt filename like `prompt-20261229-13-37.md`.
+ */
+export function formatPromptFilename(now: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const date = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`
+  const time = `${pad(now.getHours())}-${pad(now.getMinutes())}`
+  return `prompt-${date}-${time}.md`
 }
 
 /**
@@ -38,14 +50,99 @@ export function normalizeEditedPrompt(raw: string): string {
 }
 
 /**
- * Fully releases the parent's hold on stdin while a child editor owns the TTY.
+ * A `NodeJS.ReadStream`-compatible proxy for OpenTUI backed by an independent, non-blocking
+ * `/dev/tty` file descriptor rather than `process.stdin`.
  *
- * Pausing the renderer is not enough on its own: any remaining `data`/`readable` listener keeps
- * the stream flowing (and under Bun, a paused stdin can keep reading), so the parent and the
- * editor race for the same bytes. The parent's share ends up in the prompt input, where every
- * newline acts as Enter and gets queued as a separate prompt. This detaches every listener,
- * pauses the stream, and returns a restore function that hands the listeners back (skipping any
- * the renderer already re-attached on resume). Call `discardBufferedStdin` before resuming.
+ * Why: under Bun on macOS, once `process.stdin` has been read, Bun's internal stdin poller keeps
+ * reading fd 0 even after `removeListener`/`pause()`/`spawnSync`, stealing bytes from `$EDITOR`.
+ * Because this proxy never reads `process.stdin` and synchronously closes its `/dev/tty` fd in
+ * `stop()`, Bun has zero open readers on the TTY while the editor runs (0 lost bytes, no EIO,
+ * and no SIGSTOP/shell suspension).
+ */
+export class SuspendableTtyInput extends PassThrough {
+  isTTY = true
+  isRaw = false
+  private fd: number | null = null
+  private timer: ReturnType<typeof setInterval> | null = null
+  private readonly buf = Buffer.allocUnsafe(8192)
+
+  constructor(private readonly ttyPath = '/dev/tty') {
+    super()
+    this.start()
+  }
+
+  setRawMode(mode: boolean): this {
+    this.isRaw = mode
+    if (typeof process.stdin.setRawMode === 'function') {
+      process.stdin.setRawMode(mode)
+    }
+    return this
+  }
+
+  ref(): this {
+    return this
+  }
+
+  unref(): this {
+    return this
+  }
+
+  start(): void {
+    if (this.fd !== null) return
+    const fd = fsSync.openSync(this.ttyPath, fsSync.constants.O_RDONLY | fsSync.constants.O_NONBLOCK)
+    this.fd = fd
+    this.timer = setInterval(() => this.drain(), 8)
+  }
+
+  private drain(): void {
+    if (this.fd === null) return
+    while (this.fd !== null) {
+      try {
+        const n = fsSync.readSync(this.fd, this.buf, 0, this.buf.length, null)
+        if (n <= 0) break
+        this.write(Buffer.from(this.buf.subarray(0, n)))
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code
+        if (code === 'EAGAIN' || code === 'EWOULDBLOCK' || code === 'EINTR') break
+        break
+      }
+    }
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer)
+      this.timer = null
+    }
+    const fd = this.fd
+    this.fd = null
+    if (fd !== null) {
+      try {
+        fsSync.closeSync(fd)
+      } catch {
+        // Already closed
+      }
+    }
+  }
+}
+
+/**
+ * Creates a `SuspendableTtyInput` when running interactively on a POSIX TTY.
+ * Returns `null` on Windows, non-TTY environments, or if `/dev/tty` is unavailable.
+ */
+export function createSuspendableTtyInput(): SuspendableTtyInput | null {
+  if (process.platform === 'win32' || !process.stdin.isTTY) return null
+  try {
+    return new SuspendableTtyInput('/dev/tty')
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Fallback stdin detach for environments without `SuspendableTtyInput`.
+ * Detaches `data`/`readable` listeners, pauses the stream, and returns an idempotent restore
+ * function that preserves listener multiplicity without duplicating re-attached handlers.
  */
 export function detachStdin(stdin: NodeJS.ReadStream = process.stdin): () => void {
   const events = ['data', 'readable'] as const
@@ -60,8 +157,6 @@ export function detachStdin(stdin: NodeJS.ReadStream = process.stdin): () => voi
     if (restored) return
     restored = true
     for (const { event, listeners } of saved) {
-      // Track how many times each listener was already re-attached (e.g. by renderer.resume())
-      // so we restore the original multiplicity without duplicating re-attached handlers.
       const currentCounts = new Map<(...args: unknown[]) => void, number>()
       for (const fn of stdin.listeners(event) as ((...args: unknown[]) => void)[]) {
         currentCounts.set(fn, (currentCounts.get(fn) ?? 0) + 1)
@@ -105,9 +200,7 @@ const NON_TERMINATING_SIGNALS = new Set([
 
 /**
  * Maps a shell's conventional `128 + n` exit status back to the terminating signal that killed
- * the editor (e.g. 129 SIGHUP, 130 SIGINT, 137 SIGKILL, 143 SIGTERM). The editor runs under
- * `/bin/sh -c`, so a signal death is often reported as an exit code rather than `signal`.
- * Returns null for ordinary exit codes and for non-terminating signals.
+ * the editor (e.g. 129 SIGHUP, 130 SIGINT, 137 SIGKILL, 143 SIGTERM).
  */
 export function signalFromExitCode(code: number | null): NodeJS.Signals | null {
   if (code === null || code <= 128 || code > 128 + 64) return null
@@ -122,12 +215,8 @@ const TERMINAL_SIGNALS = ['SIGINT', 'SIGQUIT'] as const
 type TerminalSignal = (typeof TERMINAL_SIGNALS)[number]
 
 /**
- * Like git's `sigchain_push_common`, ignore terminal-generated SIGINT/SIGQUIT in Kreeya while a
- * child editor owns the TTY: Ctrl+C / Ctrl+\ reach the whole foreground process group, and only
- * the editor should react to them. Existing listeners (e.g. the CLI's "SIGINT => exit" handler)
- * are detached and a no-op listener is installed so Node does not apply its default
- * terminate-on-SIGINT behaviour. Returns an idempotent restore function that puts back exactly
- * the original listeners (raw listeners, so `once` semantics survive).
+ * Ignore terminal-generated SIGINT/SIGQUIT in Kreeya while a child editor owns the TTY so
+ * Ctrl+C / Ctrl+\ only affect the editor. Returns an idempotent restore function.
  */
 export function ignoreTerminalSignals(proc: NodeJS.Process = process): () => void {
   const noop = () => {}
@@ -150,8 +239,8 @@ export function ignoreTerminalSignals(proc: NodeJS.Process = process): () => voi
 
 function runEditor(editor: string, file: string, platform: NodeJS.Platform, cwd?: string) {
   return new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>((resolve) => {
-    // Like git, run the editor through the shell so `$EDITOR` can carry arguments
-    // (`code --wait`, `emacs -nw`). The file path is passed as a positional arg, never interpolated.
+    // Run through the shell so `$EDITOR` can carry arguments (`code --wait`, `emacs -nw`);
+    // the file path is passed as a positional arg, never interpolated.
     const child =
       platform === 'win32'
         ? spawn(`${editor} "${file}"`, { stdio: 'inherit', shell: true, cwd })
@@ -162,17 +251,15 @@ function runEditor(editor: string, file: string, platform: NodeJS.Platform, cwd?
 }
 
 /**
- * Opens a private temp file in the user's editor, waits for it to exit, and returns the
- * contents. The caller is responsible for releasing the terminal beforehand (TUI suspend).
- * A non-zero editor exit (e.g. vim `:cq`) is treated as an abort, matching git. SIGINT/SIGQUIT
- * are ignored by Kreeya while the editor runs, so Ctrl+C only reaches the editor. If the editor
- * is killed by a signal after content was written, the draft file is kept and its path reported.
+ * Opens a private timestamped prompt file (`prompt-YYYYMMDD-HH-MM.md`) in the user's editor,
+ * waits for it to exit, and returns the contents. The caller is responsible for releasing the
+ * terminal beforehand (TUI suspend + stopping `SuspendableTtyInput`).
  */
 export async function editInExternalEditor(opts: ExternalEditorOptions = {}): Promise<ExternalEditorResult> {
   const platform = opts.platform ?? process.platform
   const editor = resolveEditorCommand(opts.env ?? process.env, platform)
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-edit-'))
-  const file = path.join(dir, 'PROMPT.md')
+  const file = path.join(dir, formatPromptFilename())
   let keepDraft = false
   try {
     await fs.writeFile(file, opts.initialText ?? '', { encoding: 'utf8', mode: 0o600 })
@@ -186,11 +273,8 @@ export async function editInExternalEditor(opts: ExternalEditorOptions = {}): Pr
     if (res.error) {
       return { status: 'failed', editor, message: `Could not start editor "${editor}": ${res.error.message}` }
     }
-    // Killed by a signal — directly, or reported by the wrapping shell as 128 + <signal number>
-    // (SIGHUP when the terminal closes, SIGTERM/SIGKILL from another process, SIGINT, ...).
     const signal = res.signal ?? signalFromExitCode(res.code)
     if (signal) {
-      // Not a deliberate `:cq`-style abort: don't throw away a draft that has content.
       const draft = await fs.readFile(file, 'utf8').catch(() => '')
       if (normalizeEditedPrompt(draft)) {
         keepDraft = true

@@ -9,12 +9,14 @@ import {
   discardBufferedStdin,
   dispatchCliInput,
   editInExternalEditor,
+  formatPromptFilename,
   HELP_TEXT,
   ignoreTerminalSignals,
   KreeyaIpcClient,
   normalizeEditedPrompt,
   resolveEditorCommand,
   signalFromExitCode,
+  SuspendableTtyInput,
 } from '@kreeya/cli'
 
 const cleanup: string[] = []
@@ -54,6 +56,48 @@ describe.skipIf(process.platform === 'win32')('/edit external editor', () => {
     const res = await editInExternalEditor({ env: { VISUAL: `${editor} --wait` } })
     expect(res.status).toBe('ok')
     if (res.status === 'ok') expect(res.text).toBe('with args')
+  })
+
+  it('formats a timestamped prompt filename like prompt-YYYYMMDD-HH-MM.md', async () => {
+    expect(formatPromptFilename(new Date(2026, 11, 29, 13, 37))).toBe('prompt-20261229-13-37.md')
+
+    // Verify editInExternalEditor passes a prompt-*.md filename to the editor
+    const editor = await fakeEditor(`basename "$1" > "$1"`)
+    const res = await editInExternalEditor({ env: { EDITOR: editor } })
+    expect(res.status).toBe('ok')
+    if (res.status === 'ok') {
+      expect(res.text).toMatch(/^prompt-\d{8}-\d{2}-\d{2}\.md$/)
+    }
+  })
+
+  it('SuspendableTtyInput reads from a closable fd, stops cleanly, and resumes on start()', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-tty-proxy-'))
+    cleanup.push(dir)
+    const file = path.join(dir, 'input.txt')
+    await fs.writeFile(file, 'hello', 'utf8')
+
+    const proxy = new SuspendableTtyInput(file)
+    try {
+      const received: string[] = []
+      proxy.on('data', (chunk: Buffer) => received.push(chunk.toString('utf8')))
+      await new Promise((r) => setTimeout(r, 40))
+      expect(received.join('')).toBe('hello')
+
+      // stop() is idempotent and closes the fd so no further reads occur
+      proxy.stop()
+      proxy.stop()
+
+      await fs.writeFile(file, 'after-stop', 'utf8')
+      await new Promise((r) => setTimeout(r, 30))
+      expect(received.join('')).toBe('hello')
+
+      // start() reopens the fd and resumes delivering bytes
+      proxy.start()
+      await new Promise((r) => setTimeout(r, 40))
+      expect(received.join('')).toBe('helloafter-stop')
+    } finally {
+      proxy.stop()
+    }
   })
 
   it('reports empty buffers and non-zero exits without submitting', async () => {
