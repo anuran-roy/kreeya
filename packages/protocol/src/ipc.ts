@@ -197,6 +197,7 @@ export type DaemonPushEvent =
         netBlocked: boolean
         nonoInstalled?: boolean
         nonoVersion?: string
+        memoryCap?: 'cgroup' | 'rlimit' | 'unsupported'
         classifierMode: string
         consecutiveBlocks: number
         sessionBlocks: number

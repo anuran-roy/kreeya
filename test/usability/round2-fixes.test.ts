@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from 'cordis'
 import { CheckpointManager, commandMatchesPrefix } from '@kreeya/daemon'
 import { KreeyaConfigSchema } from '@kreeya/protocol'
+import { buildNonoArgs, NonoCliSandbox } from '@kreeya/sandbox-nono'
 import { SessionSkillsService } from '@kreeya/skills'
 import { SessionToolsService } from '@kreeya/tools'
 import { runHardenedGit, runHardenedWorktreeGit, WorkspaceService } from '@kreeya/workspace'
@@ -228,5 +229,32 @@ describe('Round 2 fixes', () => {
     await expect(tools.writeFile(patternPath, 'tampered')).rejects.toThrow(
       /escapes worktree boundary/i,
     )
+  })
+
+  it('Item 5: applies rlimit fallback on Linux when cgroup --memory is unavailable and reports memoryCap accurately', () => {
+    const linuxNoCgroup = buildNonoArgs(
+      {
+        sessionId: 'r2-mem',
+        command: 'ulimit -v',
+        scratchRoot: '/tmp/s',
+        worktreeDir: '/tmp/s/wt',
+        parentGitDir: '/tmp/repo/.git',
+        allowDomains: [],
+        memoryLimitMb: 512,
+        timeoutMs: 5000,
+        maxOutputBytes: 1024,
+      },
+      { isLinux: true, supportsMemoryFlag: false },
+    )
+    expect(linuxNoCgroup).not.toContain('--memory')
+    const wrapped = linuxNoCgroup[linuxNoCgroup.length - 1]
+    expect(wrapped).toContain('ulimit -v 524288')
+
+    const ctx = new Context()
+    const sandbox = new NonoCliSandbox(ctx)
+    expect(['cgroup', 'rlimit', 'unsupported']).toContain(sandbox.probe.memoryCap)
+    if (process.platform === 'darwin') {
+      expect(sandbox.probe.memoryCap).toBe('unsupported')
+    }
   })
 })

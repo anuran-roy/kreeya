@@ -154,6 +154,7 @@ export function formatResponsiveTopBar(params: {
   netBlocked: boolean
   nonoInstalled?: boolean
   nonoVersion?: string
+  memoryCap?: 'cgroup' | 'rlimit' | 'unsupported'
   classifierMode: string
   activeSkillsCount: number
   pendingSkillsCount: number
@@ -183,6 +184,9 @@ export function formatResponsiveTopBar(params: {
     } else {
       const ver = params.nonoVersion ? `v${params.nonoVersion}:` : ''
       rightParts.push(`nono:${ver}${params.netBlocked ? 'net-off' : 'net-allow'}`)
+    }
+    if (params.memoryCap === 'unsupported') {
+      rightParts.push('mem:unsupported')
     }
     rightParts.push(`cls:${params.classifierMode}`)
   }
