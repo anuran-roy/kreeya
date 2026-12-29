@@ -37,6 +37,10 @@ For repositories absent from `~/.kreeya/trusted-repos.json`, `stripUntrustedRepo
 
 Plugins run in the daemon process with full host privileges, outside the `nono` sandbox. Only allowlist code you trust.
 
+### Writing `nearest` patches only where they take effect
+
+`/model`, the model picker, and the UI toggles save through `applyConfigPatch('nearest', ...)`, which writes the closest `.kreeya/config.json` walking up from the repository. An untrusted repository's config has its UI and privileged keys stripped at merge time, so a write there would be saved and then ignored. When the nearest file belongs to an untrusted repository, the patch goes to `~/.kreeya/config.json` instead. Patches run one at a time through a queue, and toggles use `applyConfigUpdate`, which reads the latest snapshot inside that queue, so two quick flips never overwrite each other. `/theme`, `/thinking`, and `/classifier` always write the global config.
+
 ### Staging reloads before touching live sessions
 
 `ConfigService.loadAndStage()` parses JSON, validates schemas, and computes the monotonic merge into a staging object. Invalid JSON or escalation attempts emit a `control/alert` `error` event while active sessions continue running on the last valid generation.
