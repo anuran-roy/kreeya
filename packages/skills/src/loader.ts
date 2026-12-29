@@ -449,4 +449,26 @@ export class SessionSkillsService extends Service {
     }
     return content
   }
+
+  /**
+   * Re-verifies full-directory SHA-256 when a file tool reads inside an approved skill's
+   * directory, revoking the pin immediately if any file was tampered with after approval.
+   * Returns the matched skill's `canonicalDir` if `realPath` belongs to an approved skill.
+   */
+  async verifyApprovedSkillPath(realPath: string): Promise<string | null> {
+    for (const [skillId, pin] of [...this.approved.entries()]) {
+      const canon = await fs.realpath(pin.canonicalDir).catch(() => path.resolve(pin.canonicalDir))
+      const rel = path.relative(canon, realPath)
+      if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+        const liveHash = await hashResolvedSkillDir(pin.canonicalDir)
+        if (liveHash !== pin.sha256) {
+          this.approved.delete(skillId)
+          await this.revokePin(skillId, 'mid_turn_tamper_detected')
+          throw new Error(`Skill "${skillId}" failed SHA-256 verification and was revoked`)
+        }
+        return canon
+      }
+    }
+    return null
+  }
 }

@@ -104,6 +104,28 @@ export class SessionToolsService extends Service {
       throw new Error(`Path escapes worktree boundary: ${relOrAbs}`)
     }
 
+    // Re-verify full-directory SHA-256 on every read inside an approved skill directory
+    // (ARCHITECTURE.md §9), revoking the workspace read grant if tampering is detected.
+    if (inExtraRead && this.ctx.sessionSkills) {
+      const matchingPin = await (async () => {
+        for (const pin of this.ctx.sessionSkills!.getApprovedPins()) {
+          const canon = await fs
+            .realpath(pin.canonicalDir)
+            .catch(() => path.resolve(pin.canonicalDir))
+          if (isInsideOrEqual(resolved, canon)) return pin
+        }
+        return null
+      })()
+      if (matchingPin) {
+        try {
+          await this.ctx.sessionSkills.verifyApprovedSkillPath(resolved)
+        } catch (err) {
+          await this.ctx.workspace.revokeExtraReadPath(matchingPin.canonicalDir)
+          throw err
+        }
+      }
+    }
+
     // Block all file-tool access (read & write) to .kreeya/skills and .agents/skills so
     // load_skill is the only route to approved skills.
     const relFromWorktree = path.relative(worktreeRoot, resolved)
@@ -294,23 +316,14 @@ export class SessionToolsService extends Service {
       const content = await this.ctx.sessionSkills.readApprovedSkill(skillId)
       const pin = this.ctx.sessionSkills.getApprovedPins().find((p) => p.id === skillId)
       if (pin && this.ctx.workspace) {
-        // Grant read-only access to this approved, hash-verified skill's host-owned directory
-        // (never widening the writable worktree boundary or exposing unapproved skills).
-        const realSkillDir = await fs
-          .realpath(pin.canonicalDir)
-          .catch(() => path.resolve(pin.canonicalDir))
-        if (!this.ctx.workspace.paths.extraReadPaths.includes(realSkillDir)) {
-          this.ctx.workspace.paths.extraReadPaths.push(realSkillDir)
-        }
+        // Grant read-only access via WorkspaceService seam (never widening the writable
+        // worktree boundary or exposing unapproved skills).
+        await this.ctx.workspace.grantExtraReadPath(pin.canonicalDir)
       }
       return content
     } catch (err) {
       if (priorPin && this.ctx.workspace) {
-        const realSkillDir = await fs
-          .realpath(priorPin.canonicalDir)
-          .catch(() => path.resolve(priorPin.canonicalDir))
-        const idx = this.ctx.workspace.paths.extraReadPaths.indexOf(realSkillDir)
-        if (idx !== -1) this.ctx.workspace.paths.extraReadPaths.splice(idx, 1)
+        await this.ctx.workspace.revokeExtraReadPath(priorPin.canonicalDir)
       }
       throw err
     }

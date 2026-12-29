@@ -239,6 +239,13 @@ describe('Round 2 fixes', () => {
     await expect(tools.writeFile(patternPath, 'tampered')).rejects.toThrow(
       /escapes worktree boundary/i,
     )
+
+    // Mid-session tampering with an approved skill's extra file must be caught on the next
+    // read_file, revoking both the skill pin and the workspace read grant
+    await fs.writeFile(patternPath, '# Tampered\n', 'utf8')
+    await expect(tools.read(patternPath)).rejects.toThrow(/SHA-256 verification/i)
+    expect(skills.getApprovedPins().find((p) => p.id === 'tui-design')).toBeUndefined()
+    await expect(tools.read(patternPath)).rejects.toThrow(/escapes worktree boundary/i)
   })
 
   it('Item 5: applies rlimit fallback on Linux when cgroup --memory is unavailable and reports memoryCap accurately', () => {
