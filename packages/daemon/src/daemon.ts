@@ -1328,18 +1328,27 @@ export class KreeyaDaemon {
     for (const toggle of UI_TOGGLES) {
       if (!toggle.slash) continue
       reg(toggle.slash, async (args, session) => {
-        const current = this.config.getSnapshot().config.preferences.ui[toggle.key]
-        const next = resolveUiToggleArg(current, args)
-        if (next === null) {
-          return { kind: 'control', output: `Usage: /${toggle.slash} [${UI_TOGGLE_ARGS.join('|')}]` }
-        }
-        const res = await this.config.applyConfigPatch(
-          'global',
-          uiTogglePatch(toggle.key, next),
+        let chosenNext: boolean | null = null
+        const res = await this.config.applyConfigUpdate(
+          'nearest',
+          (snap) => {
+            const current = snap.config.preferences.ui[toggle.key]
+            chosenNext = resolveUiToggleArg(current, args)
+            if (chosenNext === null) return null
+            return uiTogglePatch(toggle.key, chosenNext)
+          },
           session.workspace.paths.repoRoot,
         )
+        if (chosenNext === null || !res) {
+          return { kind: 'control', output: `Usage: /${toggle.slash} [${UI_TOGGLE_ARGS.join('|')}]` }
+        }
         await this.handleConfigReload(res)
-        return { kind: 'control', output: `${toggle.noun} ${next ? 'enabled' : 'disabled'}.` }
+        if (!res.ok) {
+          const reason = res.signal.level === 'error' ? res.signal.reason : 'config update rejected'
+          return { kind: 'control', output: `Failed to update ${toggle.noun.toLowerCase()}: ${reason}` }
+        }
+        const effective = res.snapshot.config.preferences.ui[toggle.key]
+        return { kind: 'control', output: `${toggle.noun} ${effective ? 'enabled' : 'disabled'}.` }
       })
     }
 

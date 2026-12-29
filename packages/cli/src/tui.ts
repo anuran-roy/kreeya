@@ -1390,19 +1390,30 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   }
 
   /**
-   * Sets one UI toggle (Settings → Appearance). Persists to global config, applies locally
-   * right away (no wait for the daemon's ui_config_updated echo) and refreshes what's on screen.
+   * Sets one UI toggle (Settings → Appearance). Persists to the effective config scope
+   * (`nearest` so trusted repo overlays are updated too), checks the patch result before
+   * updating local UI state, and refreshes what's on screen.
    */
   const setUiToggle = async (toggle: UiToggleSpec, next: boolean) => {
-    await opts.client.configPatch(
-      'global',
-      uiTogglePatch(toggle.key, next),
-      appState.session.repoRoot,
-    )
-    const prev = activeUiPrefs
-    activeUiPrefs = { ...activeUiPrefs, [toggle.key]: next }
-    modalStatusMsg = `${toggle.noun} ${next ? 'ON' : 'OFF'}`
-    applyUiPreferenceChange(prev, activeUiPrefs)
+    try {
+      const res = (await opts.client.configPatch(
+        'nearest',
+        uiTogglePatch(toggle.key, next),
+        appState.session.repoRoot,
+      )) as { ok?: boolean; signal?: { reason?: string } } | null
+      if (res && res.ok === false) {
+        modalStatusMsg = `Rejected: ${res.signal?.reason ?? `could not update ${toggle.noun.toLowerCase()}`}`
+        refreshChrome()
+        return
+      }
+      const prev = activeUiPrefs
+      activeUiPrefs = { ...activeUiPrefs, [toggle.key]: next }
+      modalStatusMsg = `${toggle.noun} ${next ? 'ON' : 'OFF'}`
+      applyUiPreferenceChange(prev, activeUiPrefs)
+    } catch (err) {
+      modalStatusMsg = `Error: ${(err as Error).message}`
+      refreshChrome()
+    }
   }
 
   const closeSettingsModal = async (revertTheme = true) => {

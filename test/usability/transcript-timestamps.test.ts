@@ -1,4 +1,9 @@
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { Context } from 'cordis'
+import { ConfigService } from '@kreeya/config'
 import {
   blocksForEntry,
   RenderedEntryHandle,
@@ -190,32 +195,78 @@ describe('Transcript timestamps & TranscriptView', () => {
     expect(prefs.showTimestamps).toBe(true)
 
     const ctrl = new SettingsModalController('kreeya-dark')
-    const rows = ctrl.getRows({
+    const viewOff = {
       session: session('sess-1'),
       ui: UiPreferencesSchema.parse({ showTimestamps: false }),
       model: 'openrouter/test-model',
-      thinkingLevel: 'off',
-      classifierMode: 'enforce',
+      thinkingLevel: 'off' as const,
+      classifierMode: 'enforce' as const,
       netBlocked: true,
       activeSkills: [],
       pendingSkills: [],
-    })
+    }
+    const rows = ctrl.getRows(viewOff)
     const row = rows.find((r) => r.id === 'showTimestamps')
     expect(row).toBeDefined()
     expect(row?.label).toBe('Show Timestamps')
     expect(row?.value).toBe('OFF')
+    expect(ctrl.renderContent(viewOff, 90)).toMatch(/Show Timestamps.*\bOFF\b/)
+
+    const viewOn = { ...viewOff, ui: UiPreferencesSchema.parse({ showTimestamps: true }) }
+    expect(ctrl.renderContent(viewOn, 90)).toMatch(/Show Timestamps.*\bON\b/)
   })
 
-  it('keeps per-entry timestamps when a tab transcript is replayed on tab switch', () => {
+  it('keeps per-entry timestamps when a tab transcript is replayed into TranscriptView on tab switch', () => {
     const tabs = new TuiTabsController<TuiTabData>(tab(1))
     const ts = new Date(2026, 0, 2, 8, 0, 0).toISOString()
     tabs.active.transcript.push({ role: 'user', text: 'hello', ts })
     tabs.active.transcript.push({ role: 'assistant', text: 'hi', ts })
 
-    tabs.add(tab(2))
-    tabs.setActiveIndex(0)
+    const fake = fakeTranscriptRenderer()
+    const view = new TranscriptView(fake.renderer, { showThinking: true, showTimestamps: true })
+    view.replace(tabs.active.transcript)
 
-    expect(tabs.active.transcript.map((e) => e.ts)).toEqual([ts, ts])
-    expect(tabs.active.transcript.map((e) => e.role)).toEqual(['user', 'assistant'])
+    // Switch to tab 2 (empty), then switch back to tab 1 and replay its transcript
+    tabs.add(tab(2))
+    view.replace(tabs.active.transcript)
+    expect(fake.lineTexts()).toEqual([])
+
+    tabs.setActiveIndex(0)
+    view.replace(tabs.active.transcript)
+    expect(fake.lineTexts()).toEqual(['[08:00:00] ❯ hello', '[08:00:00] ⏺ reply'])
+  })
+
+  it('serializes concurrent config patches and atomic toggles without losing updates', async () => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-cfg-serial-'))
+    try {
+      const ctx = new Context()
+      const cfg = new ConfigService(ctx, { kreeyaHome: home })
+      await cfg.loadAndStage()
+
+      // Two concurrent global patches on different UI keys must both survive
+      const [r1, r2] = await Promise.all([
+        cfg.applyConfigPatch('global', { preferences: { ui: { showTimestamps: false } } }),
+        cfg.applyConfigPatch('global', { preferences: { ui: { showTokenCounter: false } } }),
+      ])
+      expect(r1.ok).toBe(true)
+      expect(r2.ok).toBe(true)
+      expect(cfg.getSnapshot().config.preferences.ui.showTimestamps).toBe(false)
+      expect(cfg.getSnapshot().config.preferences.ui.showTokenCounter).toBe(false)
+
+      // Two concurrent atomic toggles must apply both flips (false -> true -> false)
+      const [t1, t2] = await Promise.all([
+        cfg.applyConfigUpdate('global', (snap) => ({
+          preferences: { ui: { showTimestamps: !snap.config.preferences.ui.showTimestamps } },
+        })),
+        cfg.applyConfigUpdate('global', (snap) => ({
+          preferences: { ui: { showTimestamps: !snap.config.preferences.ui.showTimestamps } },
+        })),
+      ])
+      expect(t1?.ok).toBe(true)
+      expect(t2?.ok).toBe(true)
+      expect(cfg.getSnapshot().config.preferences.ui.showTimestamps).toBe(false)
+    } finally {
+      await fs.rm(home, { recursive: true, force: true })
+    }
   })
 })
