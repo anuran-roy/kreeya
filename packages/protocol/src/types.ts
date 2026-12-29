@@ -169,15 +169,37 @@ export type SessionEvent =
   | { type: 'turn_start'; turn: number; generation: number; ts: string }
   | { type: 'user_message'; turn: number; text: string; ts: string }
   | {
+      type: 'assistant_thinking'
+      turn: number
+      provider: string
+      model?: string
+      text: string
+      opaqueSignature?: string
+      reasoningDetails?: unknown[]
+      ts: string
+    }
+  | {
       type: 'assistant_message'
       turn: number
       text: string
+      provider?: string
+      model?: string
       /** When the reply was persisted (turn end). */
       ts: string
       /** When the first assistant text delta streamed, so resume stamps match the live view. */
       startedAt?: string
     }
-  | { type: 'tool_call'; turn: number; callId?: string; tool: string; args: unknown; ts: string }
+  | {
+      type: 'tool_call'
+      turn: number
+      callId?: string
+      tool: string
+      args: unknown
+      provider?: string
+      model?: string
+      thoughtSignature?: string
+      ts: string
+    }
   | {
       type: 'tool_result'
       turn: number

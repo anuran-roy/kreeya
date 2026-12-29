@@ -782,10 +782,11 @@ async function executeLlmToolCall(
         }
         const command = String(input.command ?? '')
         const intentSummary = String(input.intentSummary ?? `LLM tool shell: ${command}`)
-        let res = await tools.shell({ command, intentSummary }, { signal })
+        const trusted = extraCtx?.isRepoTrusted === true
+        let res = await tools.shell({ command, intentSummary }, { signal, trusted })
         if (res.decision.action === 'ask') {
           if (extraCtx?.autoApproveInSandbox) {
-            res = await tools.shell({ command, intentSummary }, { signal, approvedByUser: true })
+            res = await tools.shell({ command, intentSummary }, { signal, approvedByUser: true, trusted })
           } else if (extraCtx?.sessionCtx.approvalBroker) {
             const approval = await extraCtx.sessionCtx.approvalBroker.requestApproval({
               sessionId: extraCtx.rootSessionId,
@@ -797,7 +798,7 @@ async function executeLlmToolCall(
               signal,
             })
             if (approval.decision === 'allow-once' || approval.decision === 'allow-session') {
-              res = await tools.shell({ command, intentSummary }, { signal, approvedByUser: true })
+              res = await tools.shell({ command, intentSummary }, { signal, approvedByUser: true, trusted })
             } else {
               return {
                 output: formatApprovalDenialMessage(approval.denialReason),
@@ -978,8 +979,15 @@ function estimateMessageTokens(msg: CanonicalMessage): number {
   }
   let chars = 0
   for (const b of msg.content) {
-    if (b.type === 'text' || b.type === 'thinking') chars += b.text.length
-    else if (b.type === 'tool_call') chars += b.name.length + JSON.stringify(b.input).length
+    if (b.type === 'text') chars += b.text.length
+    else if (b.type === 'thinking') {
+      chars += b.text.length
+      if (b.opaqueSignature) chars += b.opaqueSignature.length
+      if (b.reasoningDetails?.length) chars += JSON.stringify(b.reasoningDetails).length
+    } else if (b.type === 'tool_call') {
+      chars += b.name.length + JSON.stringify(b.input).length
+      if (b.thoughtSignature) chars += b.thoughtSignature.length
+    }
   }
   return Math.ceil(chars / 4) + 8
 }
@@ -1050,18 +1058,44 @@ export function reconstructHistoryFromEvents(
 
   const slice = events.slice(lastCompactionIdx + 1)
   let fallbackCallSeq = 0
+  let pendingThinking: Array<Extract<CanonicalContentBlock, { type: 'thinking' }>> = []
+  let pendingProvider: string | undefined
+  let pendingModel: string | undefined
   let i = 0
   while (i < slice.length) {
     const ev = slice[i]
     if (ev.type === 'user_message') {
+      // Clear any orphaned thinking from a prior crashed/aborted turn
+      pendingThinking = []
+      pendingProvider = undefined
+      pendingModel = undefined
       history.push({ role: 'user', content: ev.text })
+      i += 1
+      continue
+    }
+
+    if (ev.type === 'assistant_thinking') {
+      pendingThinking.push({
+        type: 'thinking',
+        text: ev.text,
+        ...(ev.opaqueSignature ? { opaqueSignature: ev.opaqueSignature } : {}),
+        ...(ev.reasoningDetails ? { reasoningDetails: ev.reasoningDetails } : {}),
+        originProvider: ev.provider,
+      })
+      pendingProvider = ev.provider
+      if (ev.model) pendingModel = ev.model
       i += 1
       continue
     }
 
     if (ev.type === 'tool_call') {
       // Group consecutive tool_call events followed by their matching tool_result events
-      const callBlocks: CanonicalContentBlock[] = []
+      const callBlocks: CanonicalContentBlock[] = [...pendingThinking]
+      let batchProvider = pendingProvider
+      let batchModel = pendingModel
+      pendingThinking = []
+      pendingProvider = undefined
+      pendingModel = undefined
       const batchIds: string[] = []
       while (i < slice.length && slice[i].type === 'tool_call') {
         const tc = slice[i] as Extract<SessionEvent, { type: 'tool_call' }>
@@ -1070,14 +1104,22 @@ export function reconstructHistoryFromEvents(
           tc.args && typeof tc.args === 'object' && !Array.isArray(tc.args)
             ? (tc.args as Record<string, unknown>)
             : {}
-        callBlocks.push({ type: 'tool_call', id: callId, name: tc.tool, input })
+        if (tc.provider) batchProvider = tc.provider
+        if (tc.model) batchModel = tc.model
+        callBlocks.push({
+          type: 'tool_call',
+          id: callId,
+          name: tc.tool,
+          input,
+          ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
+        })
         batchIds.push(callId)
         i += 1
       }
       history.push({
         role: 'assistant',
-        provider: 'kreeya',
-        model: modelId,
+        provider: batchProvider ?? 'kreeya',
+        model: batchModel ?? modelId,
         content: callBlocks,
       })
 
@@ -1100,12 +1142,21 @@ export function reconstructHistoryFromEvents(
 
     if (ev.type === 'assistant_message') {
       const cleaned = stripToolNoticeLines(ev.text)
+      const blocks: CanonicalContentBlock[] = [...pendingThinking]
+      const msgProvider = ev.provider ?? pendingProvider ?? 'kreeya'
+      const msgModel = ev.model ?? pendingModel ?? modelId
+      pendingThinking = []
+      pendingProvider = undefined
+      pendingModel = undefined
       if (cleaned) {
+        blocks.push({ type: 'text', text: cleaned })
+      }
+      if (blocks.length > 0) {
         history.push({
           role: 'assistant',
-          provider: 'kreeya',
-          model: modelId,
-          content: [{ type: 'text', text: cleaned }],
+          provider: msgProvider,
+          model: msgModel,
+          content: blocks,
         })
       }
     }
@@ -1202,6 +1253,12 @@ async function expandAtFileContext(
   return `${prompt}\n\n${blocks.join('\n\n')}`
 }
 
+/** Tells the model what the run_shell sandbox allows, so it doesn't spend calls probing blocks. */
+export function formatSandboxRules(allowDomains: readonly string[]): string {
+  const network = allowDomains.length > 0 ? `only ${allowDomains.join(', ')}` : 'blocked'
+  return `Sandbox: run_shell runs inside a sandbox. Writes work only in the worktree and in HOME (a per-session scratch dir). Network: ${network}. Language toolchains on PATH (go, cargo, python, node, ...) can be run but not modified. A "Permission denied" or network error on a path outside the worktree comes from the sandbox, not the project: do not investigate it; work around it or report it.`
+}
+
 export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> {
   const { prompt, tools, activeSkills, instructions, sessionCtx, config } = turnCtx
   const isRepoTrusted = turnCtx.isRepoTrusted === true
@@ -1214,13 +1271,13 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     const command = trimmed.slice(1).trim()
     let res = await tools.shell(
       { command, intentSummary: `User shell request: ${command}` },
-      { signal: turnCtx.signal },
+      { signal: turnCtx.signal, trusted: isRepoTrusted },
     )
     if (res.decision.action === 'ask') {
       if (turnCtx.autoApproveInSandbox) {
         res = await tools.shell(
           { command, intentSummary: `User shell request: ${command}` },
-          { signal: turnCtx.signal, approvedByUser: true },
+          { signal: turnCtx.signal, approvedByUser: true, trusted: isRepoTrusted },
         )
       } else if (sessionCtx.approvalBroker) {
         const approval = await sessionCtx.approvalBroker.requestApproval({
@@ -1235,7 +1292,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
         if (approval.decision === 'allow-once' || approval.decision === 'allow-session') {
           res = await tools.shell(
             { command, intentSummary: `User shell request: ${command}` },
-            { signal: turnCtx.signal, approvedByUser: true },
+            { signal: turnCtx.signal, approvedByUser: true, trusted: isRepoTrusted },
           )
         } else {
           return formatApprovalDenialMessage(approval.denialReason)
@@ -1296,6 +1353,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     isRepoTrusted
       ? 'When the user asks you to create, edit, or inspect files, you MUST call the provided tools (write_file, edit_file, read_file, glob_files, grep_files, run_shell) and keep working across tool calls until the entire task is complete—do not stop after only reading files or describing a plan. Note that write_file and edit_file are strictly confined to the session worktree root; if a requested path is outside the worktree (such as ~/Desktop), report that clearly or write inside the worktree and state the exact file path.'
       : 'WORKSPACE UNTRUSTED: File edits, commits, and shell commands are disabled until the user explicitly runs /trust. You may only inspect files using read-only tools and inform the user to run /trust if they want changes applied.',
+    ...(isRepoTrusted ? [formatSandboxRules(config.security.allowDomains)] : []),
     ...instructions.map((entry) => formatInstructionBlock(entry)),
   ]
   if (startSkills.length > 0) {
@@ -1360,8 +1418,19 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
       return Math.ceil((m.name.length + m.output.length) / 4) + 12
     }
     const len = m.content.reduce((acc, b) => {
-      if (b.type === 'text' || b.type === 'thinking') return acc + b.text.length
-      return acc + b.name.length + JSON.stringify(b.input).length
+      if (b.type === 'text') return acc + b.text.length
+      if (b.type === 'thinking') {
+        const extra =
+          (b.opaqueSignature?.length ?? 0) +
+          (b.reasoningDetails?.length ? JSON.stringify(b.reasoningDetails).length : 0)
+        return acc + b.text.length + extra
+      }
+      return (
+        acc +
+        b.name.length +
+        JSON.stringify(b.input).length +
+        (b.thoughtSignature?.length ?? 0)
+      )
     }, 0)
     return Math.ceil(len / 4) + 12
   }
@@ -1476,8 +1545,17 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
       }
       let roundText = ''
       let roundStopReason: 'stop' | 'tool_use' | 'max_tokens' | 'aborted' = 'stop'
-      const roundToolCalls: Array<{ id: string; name: string; input: Record<string, unknown> }> = []
-      const roundThinkingBlocks: Array<{ text: string; opaqueSignature?: string }> = []
+      const roundToolCalls: Array<{
+        id: string
+        name: string
+        input: Record<string, unknown>
+        thoughtSignature?: string
+      }> = []
+      const roundThinkingBlocks: Array<{
+        text: string
+        opaqueSignature?: string
+        reasoningDetails?: unknown[]
+      }> = []
 
       let retriedOverflow = false
       while (true) {
@@ -1499,9 +1577,18 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
             } else if (ev.type === 'thinking_delta') {
               turnCtx.onStreamDelta?.('thinking', ev.text, new Date().toISOString())
             } else if (ev.type === 'thinking_complete') {
-              roundThinkingBlocks.push({ text: ev.text, opaqueSignature: ev.opaqueSignature })
+              roundThinkingBlocks.push({
+                text: ev.text,
+                opaqueSignature: ev.opaqueSignature,
+                reasoningDetails: ev.reasoningDetails,
+              })
             } else if (ev.type === 'tool_call_complete') {
-              roundToolCalls.push({ id: ev.id, name: ev.name, input: ev.input })
+              roundToolCalls.push({
+                id: ev.id,
+                name: ev.name,
+                input: ev.input,
+                ...(ev.thoughtSignature ? { thoughtSignature: ev.thoughtSignature } : {}),
+              })
             } else if (ev.type === 'done') {
               roundStopReason = ev.stopReason
               const costUsd = estimateUsageCostUsd(spec, ev.usage)
@@ -1543,10 +1630,33 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
           !turnCtx.signal.aborted
         ) {
           tokenContinuations += 1
-          if (roundText) {
+          for (const tb of roundThinkingBlocks) {
+            await sessionCtx.sessionStore?.appendEvent({
+              type: 'assistant_thinking',
+              turn: turnCtx.turn,
+              provider: spec.provider,
+              model: spec.id,
+              text: tb.text,
+              ...(tb.opaqueSignature ? { opaqueSignature: tb.opaqueSignature } : {}),
+              ...(tb.reasoningDetails ? { reasoningDetails: tb.reasoningDetails } : {}),
+              ts: new Date().toISOString(),
+            })
+          }
+          if (roundThinkingBlocks.length > 0 || roundText) {
+            const continuationBlocks: CanonicalContentBlock[] = []
+            for (const tb of roundThinkingBlocks) {
+              continuationBlocks.push({
+                type: 'thinking',
+                text: tb.text,
+                opaqueSignature: tb.opaqueSignature,
+                reasoningDetails: tb.reasoningDetails,
+                originProvider: spec.provider,
+              })
+            }
+            if (roundText) continuationBlocks.push({ type: 'text', text: roundText })
             messages.push({
               role: 'assistant',
-              content: [{ type: 'text', text: roundText }],
+              content: continuationBlocks,
               provider: spec.provider,
               model: spec.id,
             })
@@ -1556,6 +1666,18 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
             content: 'Continue seamlessly from where your previous output was cut off.',
           })
           continue
+        }
+        for (const tb of roundThinkingBlocks) {
+          await sessionCtx.sessionStore?.appendEvent({
+            type: 'assistant_thinking',
+            turn: turnCtx.turn,
+            provider: spec.provider,
+            model: spec.id,
+            text: tb.text,
+            ...(tb.opaqueSignature ? { opaqueSignature: tb.opaqueSignature } : {}),
+            ...(tb.reasoningDetails ? { reasoningDetails: tb.reasoningDetails } : {}),
+            ts: new Date().toISOString(),
+          })
         }
         break
       }
@@ -1570,12 +1692,19 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
           type: 'thinking',
           text: tb.text,
           opaqueSignature: tb.opaqueSignature,
+          reasoningDetails: tb.reasoningDetails,
           originProvider: spec.provider,
         })
       }
       if (roundText) assistantBlocks.push({ type: 'text', text: roundText })
       for (const tc of roundToolCalls) {
-        assistantBlocks.push({ type: 'tool_call', id: tc.id, name: tc.name, input: tc.input })
+        assistantBlocks.push({
+          type: 'tool_call',
+          id: tc.id,
+          name: tc.name,
+          input: tc.input,
+          ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
+        })
       }
       messages.push({
         role: 'assistant',
@@ -1584,8 +1713,21 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
         model: spec.id,
       })
 
-      // Persist tool_call events once before executing so history replays real tool invocations,
-      // and surface each call as its own transcript entry stamped with the persisted time.
+      // Persist thinking and tool_call events before executing so multi-turn and post-restart
+      // replay reconstruct real reasoning blocks and signed tool invocations; surface each call
+      // as its own transcript entry stamped with the persisted time.
+      for (const tb of roundThinkingBlocks) {
+        await sessionCtx.sessionStore?.appendEvent({
+          type: 'assistant_thinking',
+          turn: turnCtx.turn,
+          provider: spec.provider,
+          model: spec.id,
+          text: tb.text,
+          ...(tb.opaqueSignature ? { opaqueSignature: tb.opaqueSignature } : {}),
+          ...(tb.reasoningDetails ? { reasoningDetails: tb.reasoningDetails } : {}),
+          ts: new Date().toISOString(),
+        })
+      }
       for (const tc of roundToolCalls) {
         const ts = new Date().toISOString()
         await sessionCtx.sessionStore?.appendEvent({
@@ -1594,6 +1736,9 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
           callId: tc.id,
           tool: tc.name,
           args: tc.input,
+          provider: spec.provider,
+          model: spec.id,
+          ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
           ts,
         })
         turnCtx.onToolCall?.({ tool: tc.name, target: describeToolTarget(tc.name, tc.input) || undefined, ts })
@@ -2452,6 +2597,8 @@ export class ManagedSession {
         type: 'assistant_message',
         turn,
         text: response,
+        ...(resolvedSpec?.provider ? { provider: resolvedSpec.provider } : {}),
+        model: activeModelId,
         ts: new Date().toISOString(),
         ...(replyStartedAt ? { startedAt: replyStartedAt } : {}),
       })
@@ -2747,7 +2894,10 @@ export class ManagedSession {
     intentSummary: string,
     approvedByUser = false,
   ): Promise<ShellToolOutput> {
-    return this.tools.shell({ command, intentSummary }, { approvedByUser })
+    return this.tools.shell(
+      { command, intentSummary },
+      { approvedByUser, trusted: await this.isEffectiveTrusted() },
+    )
   }
 
   async listSkills(refresh = false): Promise<{

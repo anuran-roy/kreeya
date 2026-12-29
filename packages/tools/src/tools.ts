@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { Context, Service } from 'cordis'
 import { InstructionEntry } from '@kreeya/instructions'
@@ -435,7 +436,7 @@ export class SessionToolsService extends Service {
 
   async shell(
     req: { command: string; intentSummary: string },
-    opts?: { approvedByUser?: boolean; signal?: AbortSignal },
+    opts?: { approvedByUser?: boolean; signal?: AbortSignal; trusted?: boolean },
   ): Promise<ShellToolOutput> {
     const cfg = this.opts.getTurnConfig()
     const decision = await this.ctx.execPolicy.evaluate({
@@ -461,6 +462,8 @@ export class SessionToolsService extends Service {
       worktreeGitDir: this.ctx.workspace.paths.worktreeGitDir,
       gitViewDir: this.ctx.workspace.paths.gitViewDir,
       extraReadPaths: this.ctx.workspace.paths.extraReadPaths,
+      trustedWorkspace: opts?.trusted === true,
+      toolchainReadPaths: cfg.security.allowRead.map((p) => p.replace(/^~(?=$|\/)/, os.homedir())),
       skillDirsHidden: this.ctx.workspace.paths.skillDirsHidden,
       allowDomains: cfg.security.allowDomains,
       memoryLimitMb: cfg.security.memoryLimitMb,
