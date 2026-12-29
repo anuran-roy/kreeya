@@ -229,6 +229,7 @@ describe('Multi-provider model catalog, live loading, dropdowns, and nearest con
 
     expect(events).toEqual([
       { type: 'thinking_delta', text: 'Planning on Bedrock...' },
+      { type: 'thinking_complete', text: 'Planning on Bedrock...' },
       { type: 'text_delta', text: 'Hello from Amazon Bedrock!' },
       {
         type: 'done',
