@@ -957,8 +957,15 @@ function estimateMessageTokens(msg: CanonicalMessage): number {
   }
   let chars = 0
   for (const b of msg.content) {
-    if (b.type === 'text' || b.type === 'thinking') chars += b.text.length
-    else if (b.type === 'tool_call') chars += b.name.length + JSON.stringify(b.input).length
+    if (b.type === 'text') chars += b.text.length
+    else if (b.type === 'thinking') {
+      chars += b.text.length
+      if (b.opaqueSignature) chars += b.opaqueSignature.length
+      if (b.reasoningDetails?.length) chars += JSON.stringify(b.reasoningDetails).length
+    } else if (b.type === 'tool_call') {
+      chars += b.name.length + JSON.stringify(b.input).length
+      if (b.thoughtSignature) chars += b.thoughtSignature.length
+    }
   }
   return Math.ceil(chars / 4) + 8
 }
@@ -1339,8 +1346,19 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
       return Math.ceil((m.name.length + m.output.length) / 4) + 12
     }
     const len = m.content.reduce((acc, b) => {
-      if (b.type === 'text' || b.type === 'thinking') return acc + b.text.length
-      return acc + b.name.length + JSON.stringify(b.input).length
+      if (b.type === 'text') return acc + b.text.length
+      if (b.type === 'thinking') {
+        const extra =
+          (b.opaqueSignature?.length ?? 0) +
+          (b.reasoningDetails?.length ? JSON.stringify(b.reasoningDetails).length : 0)
+        return acc + b.text.length + extra
+      }
+      return (
+        acc +
+        b.name.length +
+        JSON.stringify(b.input).length +
+        (b.thoughtSignature?.length ?? 0)
+      )
     }, 0)
     return Math.ceil(len / 4) + 12
   }
@@ -1455,7 +1473,12 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
       }
       let roundText = ''
       let roundStopReason: 'stop' | 'tool_use' | 'max_tokens' | 'aborted' = 'stop'
-      const roundToolCalls: Array<{ id: string; name: string; input: Record<string, unknown> }> = []
+      const roundToolCalls: Array<{
+        id: string
+        name: string
+        input: Record<string, unknown>
+        thoughtSignature?: string
+      }> = []
       const roundThinkingBlocks: Array<{
         text: string
         opaqueSignature?: string
@@ -1488,7 +1511,12 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
                 reasoningDetails: ev.reasoningDetails,
               })
             } else if (ev.type === 'tool_call_complete') {
-              roundToolCalls.push({ id: ev.id, name: ev.name, input: ev.input })
+              roundToolCalls.push({
+                id: ev.id,
+                name: ev.name,
+                input: ev.input,
+                ...(ev.thoughtSignature ? { thoughtSignature: ev.thoughtSignature } : {}),
+              })
             } else if (ev.type === 'done') {
               roundStopReason = ev.stopReason
               const costUsd = estimateUsageCostUsd(spec, ev.usage)
@@ -1574,7 +1602,13 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
       }
       if (roundText) assistantBlocks.push({ type: 'text', text: roundText })
       for (const tc of roundToolCalls) {
-        assistantBlocks.push({ type: 'tool_call', id: tc.id, name: tc.name, input: tc.input })
+        assistantBlocks.push({
+          type: 'tool_call',
+          id: tc.id,
+          name: tc.name,
+          input: tc.input,
+          ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
+        })
       }
       messages.push({
         role: 'assistant',

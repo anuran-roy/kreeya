@@ -30,6 +30,9 @@ export function sanitizeMessagesForProvider(
             originProvider: targetProvider,
           })
         }
+      } else if (block.type === 'tool_call' && block.thoughtSignature && msg.provider !== targetProvider) {
+        const { thoughtSignature: _stripped, ...rest } = block
+        blocks.push(rest)
       } else {
         blocks.push(block)
       }
@@ -107,13 +110,16 @@ export function buildOpenAiMessages(req: LlmRequest): Array<Record<string, unkno
         }))
       // Pass reasoning back on assistant messages for OpenRouter / OpenAI-compatible reasoning
       // models (DeepSeek, Qwen, Kimi, GLM, MiniMax, etc.) so interleaved tool-call rounds retain
-      // chain-of-thought. Native api.openai.com chat/completions rejects unknown `reasoning_content`.
-      const includeReasoningContent = Boolean(reasoningText && req.model.provider !== 'openai')
+      // chain-of-thought. Native api.openai.com chat/completions rejects unknown `reasoning_content`
+      // and `reasoning_details`.
+      const isNativeOpenAi = req.model.provider === 'openai'
+      const includeReasoningContent = Boolean(reasoningText && !isNativeOpenAi)
+      const includeReasoningDetails = Boolean(reasoningDetails.length > 0 && !isNativeOpenAi)
       out.push({
         role: 'assistant',
         content: textParts || null,
         ...(includeReasoningContent ? { reasoning_content: reasoningText } : {}),
-        ...(reasoningDetails.length > 0 ? { reasoning_details: reasoningDetails } : {}),
+        ...(includeReasoningDetails ? { reasoning_details: reasoningDetails } : {}),
         ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
       })
     } else if (msg.role === 'tool_result') {
@@ -699,7 +705,10 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
           } else if (b.type === 'text' && b.text) {
             parts.push({ text: b.text })
           } else if (b.type === 'tool_call') {
-            parts.push({ functionCall: { name: b.name, args: b.input } })
+            parts.push({
+              functionCall: { name: b.name, args: b.input },
+              ...(b.thoughtSignature ? { thoughtSignature: b.thoughtSignature } : {}),
+            })
           }
         }
         if (parts.length === 0) parts.push({ text: '(continued)' })
@@ -808,7 +817,6 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
         }
         const cand = chunk.candidates?.[0]
         for (const part of cand?.content?.parts ?? []) {
-          if (part.thoughtSignature) thoughtSignature = part.thoughtSignature
           if (part.functionCall?.name) {
             sawToolCall = true
             yield {
@@ -816,13 +824,17 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
               id: `gemini_call_${++geminiCallSeq}`,
               name: part.functionCall.name,
               input: part.functionCall.args ?? {},
+              ...(part.thoughtSignature ? { thoughtSignature: part.thoughtSignature } : {}),
             }
-          } else if (part.text) {
-            if (part.thought) {
-              thoughtText += part.text
-              yield { type: 'thinking_delta', text: part.text }
-            } else {
-              yield { type: 'text_delta', text: part.text }
+          } else {
+            if (part.thoughtSignature) thoughtSignature = part.thoughtSignature
+            if (part.text) {
+              if (part.thought) {
+                thoughtText += part.text
+                yield { type: 'thinking_delta', text: part.text }
+              } else {
+                yield { type: 'text_delta', text: part.text }
+              }
             }
           }
         }
@@ -866,7 +878,6 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
     let thoughtText = ''
     let thoughtSignature: string | undefined
     for (const part of body.candidates?.[0]?.content?.parts ?? []) {
-      if (part.thoughtSignature) thoughtSignature = part.thoughtSignature
       if (part.functionCall?.name) {
         sawToolCall = true
         yield {
@@ -874,13 +885,17 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
           id: `gemini_call_${++geminiCallSeq}`,
           name: part.functionCall.name,
           input: part.functionCall.args ?? {},
+          ...(part.thoughtSignature ? { thoughtSignature: part.thoughtSignature } : {}),
         }
-      } else if (part.text) {
-        if (part.thought) {
-          thoughtText += part.text
-          yield { type: 'thinking_delta', text: part.text }
-        } else {
-          yield { type: 'text_delta', text: part.text }
+      } else {
+        if (part.thoughtSignature) thoughtSignature = part.thoughtSignature
+        if (part.text) {
+          if (part.thought) {
+            thoughtText += part.text
+            yield { type: 'thinking_delta', text: part.text }
+          } else {
+            yield { type: 'text_delta', text: part.text }
+          }
         }
       }
     }
@@ -933,12 +948,12 @@ export function buildBedrockConversePayload(req: LlmRequest): Record<string, unk
     } else if (msg.role === 'assistant') {
       const blocks: Array<Record<string, unknown>> = []
       for (const b of msg.content) {
-        if (b.type === 'thinking' && b.text) {
+        if (b.type === 'thinking' && b.opaqueSignature) {
           blocks.push({
             reasoningContent: {
               reasoningText: {
                 text: b.text,
-                ...(b.opaqueSignature ? { signature: b.opaqueSignature } : {}),
+                signature: b.opaqueSignature,
               },
             },
           })

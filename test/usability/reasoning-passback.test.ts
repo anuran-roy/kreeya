@@ -296,14 +296,14 @@ describe('Reasoning passback across tool-call rounds', () => {
             { role: 'user', content: 'Hi' },
             {
               role: 'assistant',
-              provider: 'openrouter',
-              model: 'openrouter/deepseek-r1',
+              provider: 'openai',
+              model: 'openai/gpt-4o',
               content: [
                 {
                   type: 'thinking',
-                  text: 'Thought on OpenRouter',
+                  text: 'Thought on OpenAI',
                   reasoningDetails: [{ type: 'reasoning.encrypted', data: 'secret' }],
-                  originProvider: 'openrouter',
+                  originProvider: 'openai',
                 },
                 { type: 'text', text: 'Answer' },
               ],
@@ -430,7 +430,13 @@ describe('Reasoning passback across tool-call rounds', () => {
     expect(assistantTurn?.reasoning_details).toEqual([
       { type: 'reasoning.text', index: 0, text: 'I should read hello.txt first.' },
     ])
-    expect(Array.isArray(assistantTurn?.tool_calls)).toBe(true)
+    expect(assistantTurn?.tool_calls).toEqual([
+      {
+        id: 'tc_read_1',
+        type: 'function',
+        function: { name: 'read_file', arguments: '{"path":"hello.txt"}' },
+      },
+    ])
   })
 
   it('round-trips GoogleGenAiAdapter thought parts and thoughtSignature', async () => {
@@ -457,7 +463,12 @@ describe('Reasoning passback across tool-call rounds', () => {
             candidates: [
               {
                 content: {
-                  parts: [{ functionCall: { name: 'read_file', args: { path: 'hello.txt' } } }],
+                  parts: [
+                    {
+                      functionCall: { name: 'read_file', args: { path: 'hello.txt' } },
+                      thoughtSignature: 'gsig_fc_1',
+                    },
+                  ],
                 },
                 finishReason: 'STOP',
               },
@@ -513,6 +524,13 @@ describe('Reasoning passback across tool-call rounds', () => {
       text: 'Plan: check file.',
       opaqueSignature: 'gsig_1',
     })
+    const toolCall = r1.find((e) => e.type === 'tool_call_complete')
+    expect(toolCall).toMatchObject({
+      type: 'tool_call_complete',
+      name: 'read_file',
+      input: { path: 'hello.txt' },
+      thoughtSignature: 'gsig_fc_1',
+    })
 
     await collectEvents(
       adapter.stream(
@@ -532,7 +550,13 @@ describe('Reasoning passback across tool-call rounds', () => {
                   opaqueSignature: 'gsig_1',
                   originProvider: 'google',
                 },
-                { type: 'tool_call', id: 'c1', name: 'read_file', input: { path: 'hello.txt' } },
+                {
+                  type: 'tool_call',
+                  id: 'c1',
+                  name: 'read_file',
+                  input: { path: 'hello.txt' },
+                  thoughtSignature: 'gsig_fc_1',
+                },
               ],
             },
             {
@@ -559,6 +583,10 @@ describe('Reasoning passback across tool-call rounds', () => {
       thought: true,
       text: 'Plan: check file.',
       thoughtSignature: 'gsig_1',
+    })
+    expect(modelTurn?.parts[1]).toEqual({
+      functionCall: { name: 'read_file', args: { path: 'hello.txt' } },
+      thoughtSignature: 'gsig_fc_1',
     })
   })
 
@@ -658,6 +686,17 @@ describe('Reasoning passback across tool-call rounds', () => {
                   opaqueSignature: 'bsig_1',
                   originProvider: 'bedrock',
                 },
+                {
+                  type: 'thinking',
+                  text: '',
+                  opaqueSignature: 'bsig_only',
+                  originProvider: 'bedrock',
+                },
+                {
+                  type: 'thinking',
+                  text: 'Foreign unsigned thinking',
+                  originProvider: 'openrouter',
+                },
                 { type: 'tool_call', id: 'b1', name: 'read_file', input: { path: 'hello.txt' } },
               ],
             },
@@ -681,10 +720,24 @@ describe('Reasoning passback across tool-call rounds', () => {
       content: Array<Record<string, unknown>>
     }>
     const assistantMsg = sentMessages.find((m) => m.role === 'assistant')
-    expect(assistantMsg?.content[0]).toEqual({
-      reasoningContent: {
-        reasoningText: { text: 'Think on Bedrock', signature: 'bsig_1' },
+    expect(assistantMsg?.content).toEqual([
+      {
+        reasoningContent: {
+          reasoningText: { text: 'Think on Bedrock', signature: 'bsig_1' },
+        },
       },
-    })
+      {
+        reasoningContent: {
+          reasoningText: { text: '', signature: 'bsig_only' },
+        },
+      },
+      {
+        toolUse: {
+          toolUseId: 'b1',
+          name: 'read_file',
+          input: { path: 'hello.txt' },
+        },
+      },
+    ])
   })
 })
