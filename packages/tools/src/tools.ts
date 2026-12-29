@@ -77,6 +77,16 @@ export class SessionToolsService extends Service {
     }
   }
 
+  private async resolveExtraReadRoots(): Promise<string[]> {
+    const raw = this.ctx.workspace.paths.extraReadPaths ?? []
+    const roots: string[] = []
+    for (const p of raw) {
+      const real = await fs.realpath(p).catch(() => path.resolve(p))
+      roots.push(real)
+    }
+    return roots
+  }
+
   private async resolveWorktreePath(relOrAbs: string, forWrite = false): Promise<string> {
     const worktreeRoot = await fs.realpath(this.ctx.workspace.paths.worktreePath)
     const candidate = path.isAbsolute(relOrAbs)
@@ -85,17 +95,25 @@ export class SessionToolsService extends Service {
 
     // Always resolve through existing symlinks (or nearest existing ancestor for new files)
     const resolved = await this.resolveExistingAncestorRealpath(candidate)
-    if (!isInsideOrEqual(resolved, worktreeRoot)) {
+    const inWorktree = isInsideOrEqual(resolved, worktreeRoot)
+    const inExtraRead =
+      !inWorktree &&
+      !forWrite &&
+      (await this.resolveExtraReadRoots()).some((root) => isInsideOrEqual(resolved, root))
+    if (!inWorktree && !inExtraRead) {
       throw new Error(`Path escapes worktree boundary: ${relOrAbs}`)
     }
 
     // Block all file-tool access (read & write) to .kreeya/skills and .agents/skills so
-    // load_skill is the only route to approved skills (and only SKILL.md is ever exposed).
+    // load_skill is the only route to approved skills.
     const relFromWorktree = path.relative(worktreeRoot, resolved)
     const candidateRelFromWorktree = path.relative(worktreeRoot, candidate)
-    if (isBlockedSkillPath(relFromWorktree) || isBlockedSkillPath(candidateRelFromWorktree)) {
+    if (
+      (inWorktree && isBlockedSkillPath(relFromWorktree)) ||
+      isBlockedSkillPath(candidateRelFromWorktree)
+    ) {
       throw new Error(
-        `Access to skill directory "${relOrAbs}" is blocked; use load_skill("<skillId>") to read approved skills (only SKILL.md is accessible).`,
+        `Access to skill directory "${relOrAbs}" is blocked; use load_skill("<skillId>") to read approved skills.`,
       )
     }
 
@@ -225,31 +243,41 @@ export class SessionToolsService extends Service {
   async grep(pattern: string, subPath = '.'): Promise<GrepMatch[]> {
     const absDir = await this.resolveWorktreePath(subPath, false)
     const worktreeRoot = await fs.realpath(this.ctx.workspace.paths.worktreePath)
+    const allowedRoots = [worktreeRoot, ...(await this.resolveExtraReadRoots())]
     const re = new RegExp(pattern)
     const matches: GrepMatch[] = []
+    const visitedDirs = new Set<string>()
 
-    const walk = async (dir: string) => {
-      const real = await fs.realpath(dir).catch(() => null)
-      if (!real || !isInsideOrEqual(real, worktreeRoot)) return
+    const walk = async (logicalPath: string) => {
+      const real = await fs.realpath(logicalPath).catch(() => null)
+      if (!real || !allowedRoots.some((root) => isInsideOrEqual(real, root))) return
       const stat = await fs.stat(real).catch(() => null)
       if (!stat) return
       if (stat.isFile()) {
-        await this.notifyLazyInstructions(real)
+        if (isInsideOrEqual(real, worktreeRoot)) {
+          await this.notifyLazyInstructions(real)
+        }
         const content = await fs.readFile(real, 'utf8').catch(() => '')
         const lines = content.split('\n')
+        const displayFile = isInsideOrEqual(logicalPath, worktreeRoot)
+          ? path.relative(worktreeRoot, logicalPath)
+          : path.relative(worktreeRoot, real)
         lines.forEach((text, idx) => {
           if (re.test(text)) {
-            matches.push({ file: path.relative(worktreeRoot, real), line: idx + 1, text })
+            matches.push({ file: displayFile, line: idx + 1, text })
           }
         })
         return
       }
+      if (visitedDirs.has(real)) return
+      visitedDirs.add(real)
       const entries = await fs.readdir(real, { withFileTypes: true }).catch(() => [])
       for (const entry of entries) {
         if (entry.name === '.git' || entry.name === 'node_modules') continue
-        const nextPath = path.join(real, entry.name)
-        if (isBlockedSkillPath(path.relative(worktreeRoot, nextPath))) continue
-        await walk(nextPath)
+        const nextLogical = path.join(logicalPath, entry.name)
+        const nextRel = path.relative(worktreeRoot, nextLogical)
+        if (isBlockedSkillPath(nextRel)) continue
+        await walk(nextLogical)
       }
     }
 

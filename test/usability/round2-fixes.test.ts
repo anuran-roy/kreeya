@@ -91,4 +91,45 @@ describe('Round 2 fixes', () => {
       expect(entries).toContain('packages/app/index.ts')
     }
   })
+
+  it('Item 2: allows read_file and grep inside linked node_modules (extraReadPaths) while rejecting escapes', async () => {
+    const repo = await initPnpmMonorepo()
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-r2-item2-home-'))
+    const outsideFile = path.join(home, 'outside-secret.txt')
+    await fs.writeFile(outsideFile, 'secret\n', 'utf8')
+    const ctx = new Context()
+    cleanups.push(async () => {
+      await fs.rm(home, { recursive: true, force: true })
+      await fs.rm(repo, { recursive: true, force: true })
+    })
+
+    const ws = await WorkspaceService.provision(ctx, {
+      kreeyaHome: home,
+      sessionId: 'r2-item2',
+      repoRoot: repo,
+      mode: 'root',
+    })
+    cleanups.push(async () => {
+      await ws.cleanup().catch(() => {})
+    })
+
+    const tools = new SessionToolsService(ctx, {
+      readOnly: false,
+      getTurnConfig: () => KreeyaConfigSchema.parse({}),
+    })
+
+    expect(await tools.read('node_modules/zod/index.d.ts')).toContain('export type ZodType')
+    expect(await tools.read('packages/app/node_modules/left-pad/index.js')).toContain('module.exports')
+
+    const grepHits = await tools.grep('ZodType', 'node_modules')
+    expect(grepHits.length).toBeGreaterThan(0)
+    expect(grepHits[0]?.file).toBe('node_modules/zod/index.d.ts')
+
+    // Writes into linked node_modules and reads outside worktree/extraReadPaths must still throw
+    await expect(tools.writeFile('node_modules/zod/pwn.js', 'bad')).rejects.toThrow(
+      /escapes worktree boundary/i,
+    )
+    await expect(tools.read(outsideFile)).rejects.toThrow(/escapes worktree boundary/i)
+    await expect(tools.read('../../etc/passwd')).rejects.toThrow(/escapes worktree boundary/i)
+  })
 })
