@@ -10,6 +10,8 @@ import {
   dispatchCliInput,
   editInExternalEditor,
   HELP_TEXT,
+  buildEditorSpawn,
+  guardBackgroundTty,
   ignoreTerminalSignals,
   KreeyaIpcClient,
   normalizeEditedPrompt,
@@ -54,6 +56,119 @@ describe.skipIf(process.platform === 'win32')('/edit external editor', () => {
     const res = await editInExternalEditor({ env: { VISUAL: `${editor} --wait` } })
     expect(res.status).toBe('ok')
     if (res.status === 'ok') expect(res.text).toBe('with args')
+  })
+
+  describe('editor in its own foreground process group (paste-leak fix)', () => {
+    it('uses `sh -m` with a non-exec tail when job control is on, plain `sh -c` otherwise', () => {
+      const on = buildEditorSpawn('vim', '/tmp/P.md', 'darwin', true)
+      expect(on.command).toBe('/bin/sh')
+      expect(on.args.slice(0, 2)).toEqual(['-m', '-c'])
+      // A trailing command stops sh from exec'ing the editor in place (which would skip job control)
+      expect(on.args[2]).toBe('vim "$@"; exit $?')
+      expect(on.args.slice(3)).toEqual(['vim', '/tmp/P.md'])
+      expect(on.shell).toBe(false)
+
+      const off = buildEditorSpawn('vim', '/tmp/P.md', 'linux', false)
+      expect(off.args).toEqual(['-c', 'vim "$@"', 'vim', '/tmp/P.md'])
+
+      const win = buildEditorSpawn('notepad', 'C:\\P.md', 'win32', true)
+      expect(win).toEqual({ command: 'notepad "C:\\P.md"', args: [], shell: true })
+    })
+
+    // `sh -m` only enables job control when it has a controlling terminal, so run the exact
+    // command buildEditorSpawn produces under a pty. The probe "editor" reports whether its
+    // process group owns the terminal (foreground) and whether that group is separate from the
+    // session leader's (the pty child stands in for Kreeya).
+    const PTY_PROBE = String.raw`
+import json, os, pty, sys
+plan = json.loads(sys.argv[1])
+try:
+    pid, fd = pty.fork()
+except OSError as e:
+    print("NO_PTY", e); sys.exit(0)
+if pid == 0:
+    os.execvp(plan["command"], [plan["command"]] + plan["args"])
+out = b""
+while True:
+    try:
+        d = os.read(fd, 4096)
+    except OSError:
+        break
+    if not d:
+        break
+    out += d
+os.waitpid(pid, 0)
+sys.stdout.write(out.decode(errors="replace"))
+`
+    // Prints: PROBE <editor group is foreground> <editor group differs from the session's (Kreeya's) group>
+    const PROBE_EDITOR = `python3 -c "import os; print('PROBE', int(os.tcgetpgrp(0) == os.getpgrp()), int(os.getpgrp() != os.getsid(0)))"`
+
+    it('under a real TTY, the editor runs as the foreground process group only with job control', async () => {
+      const { execFileSync } = await import('node:child_process')
+      const run = (jobControl: boolean) =>
+        execFileSync('python3', ['-c', PTY_PROBE, JSON.stringify(buildEditorSpawn(PROBE_EDITOR, '/dev/null', 'darwin', jobControl))], {
+          encoding: 'utf8',
+        })
+      const withJc = run(true)
+      if (withJc.startsWith('NO_PTY')) {
+        console.warn(`skipping pty job-control check: ${withJc.trim()}`)
+        return
+      }
+      // Foreground group == editor's own group, distinct from the session leader's group
+      expect(withJc).toMatch(/PROBE 1 1/)
+      // Without -m the editor stays in the parent's group (still foreground, but shared with Kreeya)
+      expect(run(false)).toMatch(/PROBE 1 0/)
+    })
+
+    it('passes the edited text back through the job-control shell', async () => {
+      const res = await editInExternalEditor({ env: { EDITOR: await fakeEditor(`printf 'ok' > "$1"`) }, jobControl: true })
+      expect(res).toMatchObject({ status: 'ok', text: 'ok' })
+    })
+
+    it('keeps exit codes, arguments, and signal deaths intact under job control', async () => {
+      const args = await editInExternalEditor({
+        env: { VISUAL: `${await fakeEditor(`[ "$1" = "--wait" ] || exit 9; printf 'a' > "$2"`)} --wait` },
+        jobControl: true,
+      })
+      expect(args.status).toBe('ok')
+
+      const aborted = await editInExternalEditor({
+        env: { EDITOR: await fakeEditor(`printf 'x' > "$1"; exit 3`) },
+        jobControl: true,
+      })
+      expect(aborted.status).toBe('failed')
+      if (aborted.status === 'failed') expect(aborted.message).toMatch(/exit code 3/)
+
+      const killed = await editInExternalEditor({
+        env: { EDITOR: await fakeEditor(`printf 'draft' > "$1"; kill -TERM $$`) },
+        jobControl: true,
+      })
+      expect(killed.status).toBe('failed')
+      if (killed.status === 'failed') {
+        expect(killed.message).toMatch(/SIGTERM/)
+        const kept = killed.message.match(/draft kept at (.+)$/)?.[1]
+        expect(kept).toBeTruthy()
+        if (kept) cleanup.push(path.dirname(kept))
+      }
+    })
+
+    it('guardBackgroundTty swallows SIGTTIN/SIGTTOU while installed and restores idempotently', () => {
+      const before = { ttin: process.listenerCount('SIGTTIN'), ttou: process.listenerCount('SIGTTOU') }
+      const restore = guardBackgroundTty()
+      expect(process.listenerCount('SIGTTIN')).toBe(before.ttin + 1)
+      expect(process.listenerCount('SIGTTOU')).toBe(before.ttou + 1)
+      expect(process.emit('SIGTTIN' as NodeJS.Signals)).toBe(true)
+      restore()
+      restore()
+      expect(process.listenerCount('SIGTTIN')).toBe(before.ttin)
+      expect(process.listenerCount('SIGTTOU')).toBe(before.ttou)
+    })
+
+    it('removes the TTY guard after the editor exits', async () => {
+      const before = process.listenerCount('SIGTTIN')
+      await editInExternalEditor({ env: { EDITOR: await fakeEditor(`printf 'x' > "$1"`) }, jobControl: true })
+      expect(process.listenerCount('SIGTTIN')).toBe(before)
+    })
   })
 
   it('reports empty buffers and non-zero exits without submitting', async () => {

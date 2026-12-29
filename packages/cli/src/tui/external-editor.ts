@@ -17,6 +17,11 @@ export interface ExternalEditorOptions {
   platform?: NodeJS.Platform
   /** Working directory for the editor process. */
   cwd?: string
+  /**
+   * Run the editor in its own foreground process group (`sh -m`). Defaults to true on POSIX
+   * when stdin is a TTY; tests can force it.
+   */
+  jobControl?: boolean
 }
 
 /**
@@ -148,14 +153,71 @@ export function ignoreTerminalSignals(proc: NodeJS.Process = process): () => voi
   }
 }
 
-function runEditor(editor: string, file: string, platform: NodeJS.Platform, cwd?: string) {
+const BACKGROUND_TTY_SIGNALS = ['SIGTTIN', 'SIGTTOU'] as const
+
+/**
+ * While the editor's process group owns the terminal, Kreeya is a *background* process group.
+ * Any TTY read it still makes (Bun keeps an eager reader on fd 0 even after pause()) gets
+ * SIGTTIN, and a stray tcsetattr/write gets SIGTTOU; both default to *stopping* the process,
+ * which would freeze Kreeya behind the editor. Install no-op handlers so those reads just fail
+ * (EIO) instead of stealing keystrokes or stopping us. Returns an idempotent restore function.
+ */
+export function guardBackgroundTty(proc: NodeJS.Process = process): () => void {
+  const noop = () => {}
+  const installed: (typeof BACKGROUND_TTY_SIGNALS)[number][] = []
+  for (const signal of BACKGROUND_TTY_SIGNALS) {
+    try {
+      proc.on(signal, noop)
+      installed.push(signal)
+    } catch {
+      // Signal unsupported on this platform/runtime: nothing to guard.
+    }
+  }
+  let restored = false
+  return () => {
+    if (restored) return
+    restored = true
+    for (const signal of installed) proc.removeListener(signal, noop)
+  }
+}
+
+export interface EditorSpawnPlan {
+  command: string
+  args: string[]
+  shell: boolean
+}
+
+/**
+ * Builds the editor invocation. Like git, the editor runs through the shell so `$EDITOR` can
+ * carry arguments (`code --wait`, `emacs -nw`); the file path is a positional arg, never
+ * interpolated.
+ *
+ * With `jobControl` (POSIX + stdin is a TTY), the shell runs with `-m`, so it puts the editor
+ * in its own process group and makes that the terminal's foreground group, the way an
+ * interactive shell runs `vim`. Then the kernel delivers keystrokes and pastes *only* to the
+ * editor. Without this, Kreeya and the editor share the foreground group and Bun's lingering
+ * stdin reader splits a paste with the editor; the stolen newlines came back as queued prompts.
+ * When the job ends, the shell hands the terminal back to Kreeya's group. The trailing
+ * `exit $?` keeps the shell from exec'ing the editor in place (which would skip job control)
+ * while still passing on the editor's exit status (and 128+n for signal deaths).
+ */
+export function buildEditorSpawn(
+  editor: string,
+  file: string,
+  platform: NodeJS.Platform,
+  jobControl: boolean,
+): EditorSpawnPlan {
+  if (platform === 'win32') return { command: `${editor} "${file}"`, args: [], shell: true }
+  if (jobControl) {
+    return { command: '/bin/sh', args: ['-m', '-c', `${editor} "$@"; exit $?`, editor, file], shell: false }
+  }
+  return { command: '/bin/sh', args: ['-c', `${editor} "$@"`, editor, file], shell: false }
+}
+
+function runEditor(editor: string, file: string, platform: NodeJS.Platform, cwd?: string, jobControl = false) {
   return new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>((resolve) => {
-    // Like git, run the editor through the shell so `$EDITOR` can carry arguments
-    // (`code --wait`, `emacs -nw`). The file path is passed as a positional arg, never interpolated.
-    const child =
-      platform === 'win32'
-        ? spawn(`${editor} "${file}"`, { stdio: 'inherit', shell: true, cwd })
-        : spawn('/bin/sh', ['-c', `${editor} "$@"`, editor, file], { stdio: 'inherit', cwd })
+    const plan = buildEditorSpawn(editor, file, platform, jobControl)
+    const child = spawn(plan.command, plan.args, { stdio: 'inherit', shell: plan.shell, cwd })
     child.on('error', (error) => resolve({ code: null, signal: null, error }))
     child.on('close', (code, signal) => resolve({ code, signal }))
   })
@@ -176,11 +238,14 @@ export async function editInExternalEditor(opts: ExternalEditorOptions = {}): Pr
   let keepDraft = false
   try {
     await fs.writeFile(file, opts.initialText ?? '', { encoding: 'utf8', mode: 0o600 })
+    const jobControl = opts.jobControl ?? (platform !== 'win32' && process.stdin.isTTY === true)
     const restoreSignals = ignoreTerminalSignals()
+    const restoreTtyGuard = jobControl ? guardBackgroundTty() : () => {}
     let res: Awaited<ReturnType<typeof runEditor>>
     try {
-      res = await runEditor(editor, file, platform, opts.cwd)
+      res = await runEditor(editor, file, platform, opts.cwd, jobControl)
     } finally {
+      restoreTtyGuard()
       restoreSignals()
     }
     if (res.error) {
