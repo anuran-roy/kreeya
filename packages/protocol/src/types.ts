@@ -166,8 +166,35 @@ export type SessionState = z.infer<typeof SessionStateSchema>
 export type SessionEvent =
   | { type: 'turn_start'; turn: number; generation: number; ts: string }
   | { type: 'user_message'; turn: number; text: string; ts: string }
-  | { type: 'assistant_message'; turn: number; text: string; ts: string }
-  | { type: 'tool_call'; turn: number; callId?: string; tool: string; args: unknown; ts: string }
+  | {
+      type: 'assistant_thinking'
+      turn: number
+      provider: string
+      model?: string
+      text: string
+      opaqueSignature?: string
+      reasoningDetails?: unknown[]
+      ts: string
+    }
+  | {
+      type: 'assistant_message'
+      turn: number
+      text: string
+      provider?: string
+      model?: string
+      ts: string
+    }
+  | {
+      type: 'tool_call'
+      turn: number
+      callId?: string
+      tool: string
+      args: unknown
+      provider?: string
+      model?: string
+      thoughtSignature?: string
+      ts: string
+    }
   | {
       type: 'tool_result'
       turn: number

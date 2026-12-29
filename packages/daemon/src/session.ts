@@ -1036,18 +1036,44 @@ export function reconstructHistoryFromEvents(
 
   const slice = events.slice(lastCompactionIdx + 1)
   let fallbackCallSeq = 0
+  let pendingThinking: Array<Extract<CanonicalContentBlock, { type: 'thinking' }>> = []
+  let pendingProvider: string | undefined
+  let pendingModel: string | undefined
   let i = 0
   while (i < slice.length) {
     const ev = slice[i]
     if (ev.type === 'user_message') {
+      // Clear any orphaned thinking from a prior crashed/aborted turn
+      pendingThinking = []
+      pendingProvider = undefined
+      pendingModel = undefined
       history.push({ role: 'user', content: ev.text })
+      i += 1
+      continue
+    }
+
+    if (ev.type === 'assistant_thinking') {
+      pendingThinking.push({
+        type: 'thinking',
+        text: ev.text,
+        ...(ev.opaqueSignature ? { opaqueSignature: ev.opaqueSignature } : {}),
+        ...(ev.reasoningDetails ? { reasoningDetails: ev.reasoningDetails } : {}),
+        originProvider: ev.provider,
+      })
+      pendingProvider = ev.provider
+      if (ev.model) pendingModel = ev.model
       i += 1
       continue
     }
 
     if (ev.type === 'tool_call') {
       // Group consecutive tool_call events followed by their matching tool_result events
-      const callBlocks: CanonicalContentBlock[] = []
+      const callBlocks: CanonicalContentBlock[] = [...pendingThinking]
+      let batchProvider = pendingProvider
+      let batchModel = pendingModel
+      pendingThinking = []
+      pendingProvider = undefined
+      pendingModel = undefined
       const batchIds: string[] = []
       while (i < slice.length && slice[i].type === 'tool_call') {
         const tc = slice[i] as Extract<SessionEvent, { type: 'tool_call' }>
@@ -1056,14 +1082,22 @@ export function reconstructHistoryFromEvents(
           tc.args && typeof tc.args === 'object' && !Array.isArray(tc.args)
             ? (tc.args as Record<string, unknown>)
             : {}
-        callBlocks.push({ type: 'tool_call', id: callId, name: tc.tool, input })
+        if (tc.provider) batchProvider = tc.provider
+        if (tc.model) batchModel = tc.model
+        callBlocks.push({
+          type: 'tool_call',
+          id: callId,
+          name: tc.tool,
+          input,
+          ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
+        })
         batchIds.push(callId)
         i += 1
       }
       history.push({
         role: 'assistant',
-        provider: 'kreeya',
-        model: modelId,
+        provider: batchProvider ?? 'kreeya',
+        model: batchModel ?? modelId,
         content: callBlocks,
       })
 
@@ -1086,12 +1120,21 @@ export function reconstructHistoryFromEvents(
 
     if (ev.type === 'assistant_message') {
       const cleaned = stripToolNoticeLines(ev.text)
+      const blocks: CanonicalContentBlock[] = [...pendingThinking]
+      const msgProvider = ev.provider ?? pendingProvider ?? 'kreeya'
+      const msgModel = ev.model ?? pendingModel ?? modelId
+      pendingThinking = []
+      pendingProvider = undefined
+      pendingModel = undefined
       if (cleaned) {
+        blocks.push({ type: 'text', text: cleaned })
+      }
+      if (blocks.length > 0) {
         history.push({
           role: 'assistant',
-          provider: 'kreeya',
-          model: modelId,
-          content: [{ type: 'text', text: cleaned }],
+          provider: msgProvider,
+          model: msgModel,
+          content: blocks,
         })
       }
     }
@@ -1558,6 +1601,18 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
           !turnCtx.signal.aborted
         ) {
           tokenContinuations += 1
+          for (const tb of roundThinkingBlocks) {
+            await sessionCtx.sessionStore?.appendEvent({
+              type: 'assistant_thinking',
+              turn: turnCtx.turn,
+              provider: spec.provider,
+              model: spec.id,
+              text: tb.text,
+              ...(tb.opaqueSignature ? { opaqueSignature: tb.opaqueSignature } : {}),
+              ...(tb.reasoningDetails ? { reasoningDetails: tb.reasoningDetails } : {}),
+              ts: new Date().toISOString(),
+            })
+          }
           if (roundThinkingBlocks.length > 0 || roundText) {
             const continuationBlocks: CanonicalContentBlock[] = []
             for (const tb of roundThinkingBlocks) {
@@ -1582,6 +1637,18 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
             content: 'Continue seamlessly from where your previous output was cut off.',
           })
           continue
+        }
+        for (const tb of roundThinkingBlocks) {
+          await sessionCtx.sessionStore?.appendEvent({
+            type: 'assistant_thinking',
+            turn: turnCtx.turn,
+            provider: spec.provider,
+            model: spec.id,
+            text: tb.text,
+            ...(tb.opaqueSignature ? { opaqueSignature: tb.opaqueSignature } : {}),
+            ...(tb.reasoningDetails ? { reasoningDetails: tb.reasoningDetails } : {}),
+            ts: new Date().toISOString(),
+          })
         }
         break
       }
@@ -1617,7 +1684,20 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
         model: spec.id,
       })
 
-      // Persist tool_call events once before executing so history replays real tool invocations
+      // Persist thinking and tool_call events before executing so multi-turn and post-restart
+      // replay reconstruct real reasoning blocks and signed tool invocations.
+      for (const tb of roundThinkingBlocks) {
+        await sessionCtx.sessionStore?.appendEvent({
+          type: 'assistant_thinking',
+          turn: turnCtx.turn,
+          provider: spec.provider,
+          model: spec.id,
+          text: tb.text,
+          ...(tb.opaqueSignature ? { opaqueSignature: tb.opaqueSignature } : {}),
+          ...(tb.reasoningDetails ? { reasoningDetails: tb.reasoningDetails } : {}),
+          ts: new Date().toISOString(),
+        })
+      }
       for (const tc of roundToolCalls) {
         await sessionCtx.sessionStore?.appendEvent({
           type: 'tool_call',
@@ -1625,6 +1705,9 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
           callId: tc.id,
           tool: tc.name,
           args: tc.input,
+          provider: spec.provider,
+          model: spec.id,
+          ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
           ts: new Date().toISOString(),
         })
       }
@@ -2702,6 +2785,8 @@ export class ManagedSession {
         type: 'assistant_message',
         turn,
         text: response,
+        ...(resolvedSpec?.provider ? { provider: resolvedSpec.provider } : {}),
+        model: activeModelId,
         ts: new Date().toISOString(),
       })
       if (this.state.status === 'running') {
