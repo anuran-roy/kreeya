@@ -372,7 +372,7 @@ export class NonoCliSandbox extends Service {
       return {
         code: 126,
         stdout: '',
-        stderr: `[sandbox:skills] Refused to run: ${exposed.join(', ')} is reachable in ${spec.worktreeDir}, and the sandbox cannot hide it on every OS. Repository skills are only readable via load_skill. Remove that directory from the worktree, or run this session on a Kreeya-managed worktree (the default) instead of the repository checkout.\n`,
+        stderr: `[sandbox:skills] Refused to run: ${exposed.join(', ')} is reachable in ${spec.worktreeDir}, and the sandbox cannot hide it on every OS. Repository skills are only readable via load_skill. Remove that directory from the worktree (or run /undo to clear this), or run this session on a Kreeya-managed worktree (the default) instead of the repository checkout.\n`,
         timedOut: false,
         aborted: false,
       }

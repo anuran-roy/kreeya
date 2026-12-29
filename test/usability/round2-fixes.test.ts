@@ -257,4 +257,30 @@ describe('Round 2 fixes', () => {
       expect(sandbox.probe.memoryCap).toBe('unsupported')
     }
   })
+
+  it('Item 7: skill-dir refusal message tells the user to run /undo to clear it', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-r2-item7-'))
+    cleanups.push(async () => {
+      await fs.rm(tmp, { recursive: true, force: true })
+    })
+    const wt = path.join(tmp, 'wt')
+    await fs.mkdir(path.join(wt, '.agents/skills'), { recursive: true })
+
+    const ctx = new Context()
+    const sandbox = new NonoCliSandbox(ctx)
+    const res = await sandbox.run({
+      sessionId: 'r2-item7',
+      command: 'echo hi',
+      scratchRoot: tmp,
+      worktreeDir: wt,
+      parentGitDir: path.join(tmp, '.git'),
+      allowDomains: [],
+      memoryLimitMb: 512,
+      timeoutMs: 5000,
+      maxOutputBytes: 1024,
+    })
+    expect(res.code).toBe(126)
+    expect(res.stderr).toContain('[sandbox:skills] Refused to run')
+    expect(res.stderr).toContain('run /undo to clear this')
+  })
 })
