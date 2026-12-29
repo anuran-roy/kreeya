@@ -8,7 +8,14 @@ declare module 'cordis' {
 
 export type CanonicalContentBlock =
   | { type: 'text'; text: string }
-  | { type: 'thinking'; text: string; opaqueSignature?: string; originProvider: string }
+  | {
+      type: 'thinking'
+      text: string
+      opaqueSignature?: string
+      /** Provider-specific structured reasoning blocks (e.g. OpenRouter `reasoning_details`). */
+      reasoningDetails?: unknown[]
+      originProvider: string
+    }
   | { type: 'tool_call'; id: string; name: string; input: Record<string, unknown> }
 
 export type CanonicalMessage =
@@ -28,7 +35,12 @@ export interface LlmUsage {
 export type LlmStreamEvent =
   | { type: 'text_delta'; text: string }
   | { type: 'thinking_delta'; text: string }
-  | { type: 'thinking_complete'; text: string; opaqueSignature?: string }
+  | {
+      type: 'thinking_complete'
+      text: string
+      opaqueSignature?: string
+      reasoningDetails?: unknown[]
+    }
   | { type: 'tool_call_delta'; id: string; name?: string; partialJson: string }
   | { type: 'tool_call_complete'; id: string; name: string; input: Record<string, unknown> }
   | {
