@@ -146,6 +146,7 @@ Each case executes a real hostile operation and asserts it is refused:
 ## Documentation & Development
 
 - **Full docs** (architecture, security model, configuration, slash commands, and shortcuts): [docs/overall-structure.md](docs/overall-structure.md)
+- **Developer workflow comparison** (how a normal coding harness works vs. how Kreeya works — worktrees, read-only trust, sandboxing, host-owned git): [docs/developer-workflow.md](docs/developer-workflow.md)
 - **Typecheck & tests:**
 
 ```bash
