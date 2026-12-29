@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from 'cordis'
 import { CheckpointManager, commandMatchesPrefix } from '@kreeya/daemon'
 import { KreeyaConfigSchema } from '@kreeya/protocol'
+import { SessionSkillsService } from '@kreeya/skills'
 import { SessionToolsService } from '@kreeya/tools'
 import { runHardenedGit, runHardenedWorktreeGit, WorkspaceService } from '@kreeya/workspace'
 
@@ -151,5 +152,81 @@ describe('Round 2 fixes', () => {
     for (const cmd of blocked) {
       expect(commandMatchesPrefix(cmd, 'pnpm test'), `expected "${cmd}" to be refused`).toBe(false)
     }
+  })
+
+  it('Item 4: exposes approved skill extra files read-only after load_skill without widening writes', async () => {
+    const repo = await initPnpmMonorepo()
+    // Add a committed skill with a patterns/ subdirectory (matching tui-design layout)
+    await fs.mkdir(path.join(repo, '.agents/skills/tui-design/patterns'), { recursive: true })
+    await fs.writeFile(
+      path.join(repo, '.agents/skills/tui-design/SKILL.md'),
+      '---\nname: tui-design\ndescription: TUI design patterns\n---\nSee patterns/layout.md\n',
+      'utf8',
+    )
+    await fs.writeFile(
+      path.join(repo, '.agents/skills/tui-design/patterns/layout.md'),
+      '# Layout Pattern\nUse sticky bottom scroll.\n',
+      'utf8',
+    )
+    await runHardenedGit(repo, ['add', '.agents/skills/tui-design'])
+    await runHardenedGit(repo, ['commit', '-m', 'add tui-design skill'], {
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@local',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@local',
+    })
+
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-r2-item4-home-'))
+    const ctx = new Context()
+    cleanups.push(async () => {
+      await fs.rm(home, { recursive: true, force: true })
+      await fs.rm(repo, { recursive: true, force: true })
+    })
+
+    const ws = await WorkspaceService.provision(ctx, {
+      kreeyaHome: home,
+      sessionId: 'r2-item4',
+      repoRoot: repo,
+      mode: 'root',
+    })
+    cleanups.push(async () => {
+      await ws.cleanup().catch(() => {})
+    })
+
+    const skills = new SessionSkillsService(
+      ctx,
+      () => [
+        {
+          dir: path.join(ws.paths.skillViewDir, '.agents/skills'),
+          source: 'repo-committed',
+          allowedTargetRoots: [ws.paths.skillViewDir],
+        },
+      ],
+      async () => {},
+      async () => {},
+    )
+    const tools = new SessionToolsService(ctx, {
+      readOnly: false,
+      getTurnConfig: () => KreeyaConfigSchema.parse({}),
+    })
+
+    const scan = await skills.scanAtUserTurn()
+    const tuiSkill = scan.pending.find((s) => s.id === 'tui-design')
+    expect(tuiSkill).toBeDefined()
+
+    // Before approval/load_skill, extra files in skillViewDir cannot be read
+    const patternPath = path.join(tuiSkill!.canonicalDir, 'patterns/layout.md')
+    await expect(tools.read(patternPath)).rejects.toThrow(/escapes worktree boundary/i)
+
+    // Approve and load_skill -> read_file can now read patterns/layout.md, but writes remain forbidden
+    await skills.enableByUser(tuiSkill!.id, tuiSkill!.sha256, 1)
+    const loaded = await tools.load_skill('tui-design')
+    expect(loaded).toContain('1 extra file(s) available read-only under')
+    expect(loaded).toContain('patterns/layout.md')
+
+    expect(await tools.read(patternPath)).toContain('Use sticky bottom scroll.')
+    await expect(tools.writeFile(patternPath, 'tampered')).rejects.toThrow(
+      /escapes worktree boundary/i,
+    )
   })
 })

@@ -289,7 +289,31 @@ export class SessionToolsService extends Service {
     if (!this.ctx.sessionSkills) {
       throw new Error('sessionSkills service is not mounted')
     }
-    return this.ctx.sessionSkills.readApprovedSkill(skillId)
+    const priorPin = this.ctx.sessionSkills.getApprovedPins().find((p) => p.id === skillId)
+    try {
+      const content = await this.ctx.sessionSkills.readApprovedSkill(skillId)
+      const pin = this.ctx.sessionSkills.getApprovedPins().find((p) => p.id === skillId)
+      if (pin && this.ctx.workspace) {
+        // Grant read-only access to this approved, hash-verified skill's host-owned directory
+        // (never widening the writable worktree boundary or exposing unapproved skills).
+        const realSkillDir = await fs
+          .realpath(pin.canonicalDir)
+          .catch(() => path.resolve(pin.canonicalDir))
+        if (!this.ctx.workspace.paths.extraReadPaths.includes(realSkillDir)) {
+          this.ctx.workspace.paths.extraReadPaths.push(realSkillDir)
+        }
+      }
+      return content
+    } catch (err) {
+      if (priorPin && this.ctx.workspace) {
+        const realSkillDir = await fs
+          .realpath(priorPin.canonicalDir)
+          .catch(() => path.resolve(priorPin.canonicalDir))
+        const idx = this.ctx.workspace.paths.extraReadPaths.indexOf(realSkillDir)
+        if (idx !== -1) this.ctx.workspace.paths.extraReadPaths.splice(idx, 1)
+      }
+      throw err
+    }
   }
 
   private runWtGit(cwd: string, args: string[], env?: NodeJS.ProcessEnv) {

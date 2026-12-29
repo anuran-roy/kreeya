@@ -443,7 +443,9 @@ export class SessionSkillsService extends Service {
       listSkillExtraFiles(pin.canonicalDir),
     ])
     if (extraFiles.length > 0) {
-      return `${content}\n\n[kreeya:skills] Note: ${extraFiles.length} extra file(s) in this skill directory are withheld; only SKILL.md is loaded.`
+      const preview = extraFiles.slice(0, 20).join(', ')
+      const more = extraFiles.length > 20 ? `, … (+${extraFiles.length - 20} more)` : ''
+      return `${content}\n\n[kreeya:skills] ${extraFiles.length} extra file(s) available read-only under ${pin.canonicalDir}: ${preview}${more}`
     }
     return content
   }
