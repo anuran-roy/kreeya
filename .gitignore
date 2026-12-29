@@ -5,5 +5,4 @@ dist/
 coverage/
 .scratch/
 **/*_old.md
-.kreeya/allowlist.json
 bench/
