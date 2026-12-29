@@ -37,7 +37,7 @@ describe('/agents dialog and read-only subagent progress view', () => {
     }
   })
 
-  it('sorts running subagents first, updates live, and enforces Esc-only interrupt/exit in read-only inspect mode', () => {
+  it('sorts running subagents first, updates live, and uses Esc/Backspace to exit and x to interrupt in read-only inspect mode', () => {
     const olderDone: SubagentSummary = {
       sessionId: 'sub_done1',
       parentSessionId: 'root-1',
@@ -74,16 +74,20 @@ describe('/agents dialog and read-only subagent progress view', () => {
     modal.moveSelection(1)
     expect(modal.getSelected()?.sessionId).toBe('sub_done1')
 
-    // Read-only inspect controller: first Esc interrupts running subagent, second Esc exits
+    // Read-only inspect controller: Esc always returns to parent; `x` interrupts once
     const inspect = new SubagentInspectController({
       summary: activeRun,
       output: 'Step 1',
       thinking: 'Planning...',
     })
-    expect(inspect.renderFooter(100)).toContain('Typing disabled')
-    expect(inspect.renderFooter(100)).toContain('Esc Interrupt subagent')
-    expect(inspect.handleEscape()).toBe('interrupt')
-    expect(inspect.renderFooter(100)).toContain('Interrupting sub_run1')
+    expect(inspect.renderFooter(200)).toContain('Typing disabled')
+    expect(inspect.renderFooter(200)).toContain('Esc/Backspace Back to main session')
+    expect(inspect.renderFooter(200)).toContain('x Interrupt subagent')
+    expect(inspect.handleEscape()).toBe('exit')
+    expect(inspect.interruptRequested).toBe(false)
+    expect(inspect.requestInterrupt()).toBe(true)
+    expect(inspect.renderFooter(200)).toContain('Interrupting sub_run1')
+    expect(inspect.requestInterrupt()).toBe(false)
     expect(inspect.handleEscape()).toBe('exit')
 
     // Completed subagent exits immediately on Esc
@@ -92,7 +96,8 @@ describe('/agents dialog and read-only subagent progress view', () => {
       output: 'Done.',
       thinking: '',
     })
-    expect(inspectDone.renderFooter(100)).toContain('Esc Return to main session')
+    expect(inspectDone.renderFooter(200)).toContain('Esc/Backspace Back to main session')
+    expect(inspectDone.requestInterrupt()).toBe(false)
     expect(inspectDone.handleEscape()).toBe('exit')
 
     // AutoSuggest suggests /agents

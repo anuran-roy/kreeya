@@ -2793,19 +2793,24 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       onKey: (key) => {
         if (!subagentInspectCtrl) return
         const step = Math.max(4, Math.floor((termHeight - 6) / 2))
-        if (key.name === 'escape') {
-          const action = subagentInspectCtrl.handleEscape()
-          if (action === 'interrupt') {
+        if (key.name === 'escape' || key.name === 'backspace') {
+          // Non-destructive: return to the parent view; the subagent keeps running.
+          // closeSubagentInspectView() refocuses the prompt synchronously; stop this same
+          // keypress (e.g. Backspace) from also editing the restored prompt draft.
+          ;(key as { preventDefault?: () => void }).preventDefault?.()
+          closeSubagentInspectView()
+          return
+        }
+        if (key.name === 'x' && !key.ctrl) {
+          if (subagentInspectCtrl.requestInterrupt()) {
             refreshChrome()
             void opts.client
               .interruptSubagent(
                 appState.session.sessionId,
                 subagentInspectCtrl.summary.sessionId,
-                'user pressed Esc',
+                'user pressed x in subagent view',
               )
               .catch(() => {})
-          } else {
-            closeSubagentInspectView()
           }
           return
         }

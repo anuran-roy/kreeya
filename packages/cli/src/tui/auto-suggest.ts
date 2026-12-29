@@ -31,7 +31,7 @@ const SLASH_COMMANDS: Array<{ cmd: string; description: string }> = [
   { cmd: '/approve', description: 'Approve a pending skill with SHA-256 verification' },
   { cmd: '/status', description: 'Show session, config generation, breaker, and usage' },
   { cmd: '/sessions', description: 'Open dialog of recent sessions in ~/.kreeya' },
-  { cmd: '/agents', description: 'Inspect running/completed subagents (read-only view, Esc interrupts)' },
+  { cmd: '/agents', description: 'Inspect running/completed subagents (read-only view, Esc back · x interrupts)' },
   { cmd: '/new', description: 'Start a new session in the current repository' },
   { cmd: '/resume', description: 'Resume a saved session (/resume <session-id>)' },
   { cmd: '/export', description: 'Export session transcript to Markdown (/export [path])' },
