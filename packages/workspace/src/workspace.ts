@@ -883,6 +883,7 @@ async function discoverWorkspacePackageDirs(repoRoot: string): Promise<string[]>
 async function collectHostNodeModulesPaths(repoRoot: string): Promise<Array<{ relPkg: string; realNm: string }>> {
   const results: Array<{ relPkg: string; realNm: string }> = []
   const seen = new Set<string>()
+  const canonicalRepo = await fs.realpath(repoRoot).catch(() => path.resolve(repoRoot))
   const relDirs = ['', ...(await discoverWorkspacePackageDirs(repoRoot))]
 
   for (const relPkg of relDirs) {
@@ -892,7 +893,10 @@ async function collectHostNodeModulesPaths(repoRoot: string): Promise<Array<{ re
       .then((s) => s.isDirectory())
       .catch(() => false)
     if (!hasNm) continue
-    const realNm = await fs.realpath(nm).catch(() => nm)
+    const realNm = await fs.realpath(nm).catch(() => null)
+    if (!realNm) continue
+    // Never admit a node_modules symlink that resolves outside the repository root.
+    if (realNm !== canonicalRepo && !realNm.startsWith(`${canonicalRepo}${path.sep}`)) continue
     if (seen.has(realNm)) continue
     seen.add(realNm)
     results.push({ relPkg, realNm })
@@ -984,24 +988,6 @@ export class WorkspaceService extends Service {
   constructor(ctx: Context, paths: SessionWorkspacePaths) {
     super(ctx, 'workspace')
     this.paths = paths
-  }
-
-  /** Grants read-only access to an additional host-owned directory (never writable). */
-  async grantExtraReadPath(absPath: string): Promise<string> {
-    const real = await fs.realpath(absPath).catch(() => path.resolve(absPath))
-    if (!this.paths.extraReadPaths.includes(real)) {
-      this.paths.extraReadPaths.push(real)
-    }
-    return real
-  }
-
-  /** Revokes a previously granted read-only path (e.g. when a pinned skill is revoked). */
-  async revokeExtraReadPath(absPath: string): Promise<void> {
-    const real = await fs.realpath(absPath).catch(() => path.resolve(absPath))
-    const idx = this.paths.extraReadPaths.indexOf(real)
-    if (idx !== -1) {
-      this.paths.extraReadPaths.splice(idx, 1)
-    }
   }
 
   static async provision(

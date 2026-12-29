@@ -101,6 +101,13 @@ describe('Round 2 fixes', () => {
       const entries = tree.split('\n').map((l) => l.trim()).filter(Boolean)
       expect(entries.some((e) => e === 'node_modules' || e.endsWith('/node_modules'))).toBe(false)
       expect(entries).toContain('packages/app/index.ts')
+      // Verify each tree actually captured the edited file content (not stale pre-edit HEAD)
+      const { stdout: blob } = await runHardenedWorktreeGit(
+        ws.paths.worktreeGitDir,
+        ws.paths.worktreePath,
+        ['show', `${sha}:packages/app/index.ts`],
+      )
+      expect(blob).toBe('export const app = 2\n')
     }
   })
 
@@ -143,6 +150,34 @@ describe('Round 2 fixes', () => {
     )
     await expect(tools.read(outsideFile)).rejects.toThrow(/escapes worktree boundary/i)
     await expect(tools.read('../../etc/passwd')).rejects.toThrow(/escapes worktree boundary/i)
+
+    // An escaping repo node_modules symlink pointing outside the repo must NOT be admitted
+    const escapingRepo = await initPnpmMonorepo()
+    await fs.rm(path.join(escapingRepo, 'node_modules'), { recursive: true, force: true })
+    await fs.symlink(home, path.join(escapingRepo, 'node_modules'), 'dir')
+    const ctx2 = new Context()
+    cleanups.push(async () => {
+      await fs.rm(escapingRepo, { recursive: true, force: true })
+    })
+    const ws2 = await WorkspaceService.provision(ctx2, {
+      kreeyaHome: home,
+      sessionId: 'r2-item2-escape',
+      repoRoot: escapingRepo,
+      mode: 'root',
+    })
+    cleanups.push(async () => {
+      await ws2.cleanup().catch(() => {})
+    })
+    const tools2 = new SessionToolsService(ctx2, {
+      readOnly: false,
+      getTurnConfig: () => KreeyaConfigSchema.parse({}),
+    })
+    const realHome = await fs.realpath(home)
+    expect(ws2.paths.extraReadPaths).not.toContain(realHome)
+    await expect(tools2.read(outsideFile)).rejects.toThrow(/escapes worktree boundary/i)
+    await expect(tools2.read('node_modules/outside-secret.txt')).rejects.toThrow(
+      /ENOENT|escapes worktree boundary/i,
+    )
   })
 
   it('Item 3: refuses redirections, backgrounding, and chaining in approval prefix matching', () => {
@@ -162,6 +197,9 @@ describe('Round 2 fixes', () => {
     ]
     for (const cmd of blocked) {
       expect(commandMatchesPrefix(cmd, 'pnpm test'), `expected "${cmd}" to be refused`).toBe(false)
+      expect(commandMatchesPrefix(cmd, cmd), `expected exact unsafe "${cmd}" to be refused`).toBe(
+        false,
+      )
     }
   })
 
@@ -230,29 +268,50 @@ describe('Round 2 fixes', () => {
     await expect(tools.read(patternPath)).rejects.toThrow(/escapes worktree boundary/i)
 
     // Approve and load_skill -> read_file can now read patterns/layout.md, but writes remain forbidden
+    // and skill dir is NOT added to workspace.paths.extraReadPaths (so nono shell cannot bypass load_skill)
     await skills.enableByUser(tuiSkill!.id, tuiSkill!.sha256, 1)
     const loaded = await tools.load_skill('tui-design')
     expect(loaded).toContain('1 extra file(s) available read-only under')
     expect(loaded).toContain('patterns/layout.md')
+    expect(ws.paths.extraReadPaths).not.toContain(tuiSkill!.canonicalDir)
 
     expect(await tools.read(patternPath)).toContain('Use sticky bottom scroll.')
+    const grepSkill = await tools.grep('sticky bottom', patternPath)
+    expect(grepSkill).toHaveLength(1)
     await expect(tools.writeFile(patternPath, 'tampered')).rejects.toThrow(
       /escapes worktree boundary/i,
     )
 
     // Mid-session tampering with an approved skill's extra file must be caught on the next
-    // read_file, revoking both the skill pin and the workspace read grant
+    // read_file, revoking both the skill pin and access
     await fs.writeFile(patternPath, '# Tampered\n', 'utf8')
     await expect(tools.read(patternPath)).rejects.toThrow(/SHA-256 verification/i)
     expect(skills.getApprovedPins().find((p) => p.id === 'tui-design')).toBeUndefined()
     await expect(tools.read(patternPath)).rejects.toThrow(/escapes worktree boundary/i)
   })
 
-  it('Item 5: applies rlimit fallback on Linux when cgroup --memory is unavailable and reports memoryCap accurately', () => {
+  it('Item 5: passes --memory when cgroup v2 is supported and reports unsupported deterministically otherwise', () => {
+    const linuxWithCgroup = buildNonoArgs(
+      {
+        sessionId: 'r2-mem-cg',
+        command: 'echo ok',
+        scratchRoot: '/tmp/s',
+        worktreeDir: '/tmp/s/wt',
+        parentGitDir: '/tmp/repo/.git',
+        allowDomains: [],
+        memoryLimitMb: 512,
+        timeoutMs: 5000,
+        maxOutputBytes: 1024,
+      },
+      { isLinux: true, supportsMemoryFlag: true },
+    )
+    expect(linuxWithCgroup).toContain('--memory')
+    expect(linuxWithCgroup).toContain('512M')
+
     const linuxNoCgroup = buildNonoArgs(
       {
-        sessionId: 'r2-mem',
-        command: 'ulimit -v',
+        sessionId: 'r2-mem-nocg',
+        command: 'echo ok',
         scratchRoot: '/tmp/s',
         worktreeDir: '/tmp/s/wt',
         parentGitDir: '/tmp/repo/.git',
@@ -264,15 +323,13 @@ describe('Round 2 fixes', () => {
       { isLinux: true, supportsMemoryFlag: false },
     )
     expect(linuxNoCgroup).not.toContain('--memory')
-    const wrapped = linuxNoCgroup[linuxNoCgroup.length - 1]
-    expect(wrapped).toContain('ulimit -v 524288')
+    expect(linuxNoCgroup[linuxNoCgroup.length - 1]).not.toContain('ulimit -v')
 
-    const ctx = new Context()
-    const sandbox = new NonoCliSandbox(ctx)
-    expect(['cgroup', 'rlimit', 'unsupported']).toContain(sandbox.probe.memoryCap)
-    if (process.platform === 'darwin') {
-      expect(sandbox.probe.memoryCap).toBe('unsupported')
-    }
+    const sandboxSupported = new NonoCliSandbox(new Context(), { supportsMemoryFlag: true })
+    expect(sandboxSupported.probe.memoryCap).toBe('cgroup')
+
+    const sandboxUnsupported = new NonoCliSandbox(new Context(), { supportsMemoryFlag: false })
+    expect(sandboxUnsupported.probe.memoryCap).toBe('unsupported')
   })
 
   it('Item 7: skill-dir refusal message tells the user to run /undo to clear it', async () => {

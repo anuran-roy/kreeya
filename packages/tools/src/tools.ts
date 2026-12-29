@@ -44,6 +44,7 @@ function isBlockedSkillPath(relFromWorktree: string): boolean {
 
 export class SessionToolsService extends Service {
   static readonly inject = ['execPolicy', 'sandbox', 'workspace'] as const
+  private readonly loadedSkillIds = new Set<string>()
 
   constructor(
     ctx: Context,
@@ -87,6 +88,17 @@ export class SessionToolsService extends Service {
     return roots
   }
 
+  private async resolveLoadedSkillRoots(): Promise<string[]> {
+    if (!this.ctx.sessionSkills || this.loadedSkillIds.size === 0) return []
+    const roots: string[] = []
+    for (const pin of this.ctx.sessionSkills.getApprovedPins()) {
+      if (!this.loadedSkillIds.has(pin.id)) continue
+      const real = await fs.realpath(pin.canonicalDir).catch(() => path.resolve(pin.canonicalDir))
+      roots.push(real)
+    }
+    return roots
+  }
+
   private async resolveWorktreePath(relOrAbs: string, forWrite = false): Promise<string> {
     const worktreeRoot = await fs.realpath(this.ctx.workspace.paths.worktreePath)
     const candidate = path.isAbsolute(relOrAbs)
@@ -100,30 +112,20 @@ export class SessionToolsService extends Service {
       !inWorktree &&
       !forWrite &&
       (await this.resolveExtraReadRoots()).some((root) => isInsideOrEqual(resolved, root))
-    if (!inWorktree && !inExtraRead) {
+    const inLoadedSkill =
+      !inWorktree &&
+      !inExtraRead &&
+      !forWrite &&
+      (await this.resolveLoadedSkillRoots()).some((root) => isInsideOrEqual(resolved, root))
+    if (!inWorktree && !inExtraRead && !inLoadedSkill) {
       throw new Error(`Path escapes worktree boundary: ${relOrAbs}`)
     }
 
-    // Re-verify full-directory SHA-256 on every read inside an approved skill directory
-    // (ARCHITECTURE.md §9), revoking the workspace read grant if tampering is detected.
-    if (inExtraRead && this.ctx.sessionSkills) {
-      const matchingPin = await (async () => {
-        for (const pin of this.ctx.sessionSkills!.getApprovedPins()) {
-          const canon = await fs
-            .realpath(pin.canonicalDir)
-            .catch(() => path.resolve(pin.canonicalDir))
-          if (isInsideOrEqual(resolved, canon)) return pin
-        }
-        return null
-      })()
-      if (matchingPin) {
-        try {
-          await this.ctx.sessionSkills.verifyApprovedSkillPath(resolved)
-        } catch (err) {
-          await this.ctx.workspace.revokeExtraReadPath(matchingPin.canonicalDir)
-          throw err
-        }
-      }
+    // Re-verify full-directory SHA-256 on every read inside a loaded approved skill directory
+    // (ARCHITECTURE.md §9). Skill dirs are never added to workspace.paths.extraReadPaths, so
+    // sandboxed shell commands cannot bypass load_skill, and revoked pins are rejected immediately.
+    if (inLoadedSkill && this.ctx.sessionSkills) {
+      await this.ctx.sessionSkills.verifyApprovedSkillPath(resolved)
     }
 
     // Block all file-tool access (read & write) to .kreeya/skills and .agents/skills so
@@ -265,7 +267,9 @@ export class SessionToolsService extends Service {
   async grep(pattern: string, subPath = '.'): Promise<GrepMatch[]> {
     const absDir = await this.resolveWorktreePath(subPath, false)
     const worktreeRoot = await fs.realpath(this.ctx.workspace.paths.worktreePath)
-    const allowedRoots = [worktreeRoot, ...(await this.resolveExtraReadRoots())]
+    const extraRoots = await this.resolveExtraReadRoots()
+    const skillRoots = await this.resolveLoadedSkillRoots()
+    const allowedRoots = [worktreeRoot, ...extraRoots, ...skillRoots]
     const re = new RegExp(pattern)
     const matches: GrepMatch[] = []
     const visitedDirs = new Set<string>()
@@ -273,6 +277,9 @@ export class SessionToolsService extends Service {
     const walk = async (logicalPath: string) => {
       const real = await fs.realpath(logicalPath).catch(() => null)
       if (!real || !allowedRoots.some((root) => isInsideOrEqual(real, root))) return
+      if (skillRoots.some((root) => isInsideOrEqual(real, root)) && this.ctx.sessionSkills) {
+        await this.ctx.sessionSkills.verifyApprovedSkillPath(real)
+      }
       const stat = await fs.stat(real).catch(() => null)
       if (!stat) return
       if (stat.isFile()) {
@@ -311,20 +318,12 @@ export class SessionToolsService extends Service {
     if (!this.ctx.sessionSkills) {
       throw new Error('sessionSkills service is not mounted')
     }
-    const priorPin = this.ctx.sessionSkills.getApprovedPins().find((p) => p.id === skillId)
     try {
       const content = await this.ctx.sessionSkills.readApprovedSkill(skillId)
-      const pin = this.ctx.sessionSkills.getApprovedPins().find((p) => p.id === skillId)
-      if (pin && this.ctx.workspace) {
-        // Grant read-only access via WorkspaceService seam (never widening the writable
-        // worktree boundary or exposing unapproved skills).
-        await this.ctx.workspace.grantExtraReadPath(pin.canonicalDir)
-      }
+      this.loadedSkillIds.add(skillId)
       return content
     } catch (err) {
-      if (priorPin && this.ctx.workspace) {
-        await this.ctx.workspace.revokeExtraReadPath(priorPin.canonicalDir)
-      }
+      this.loadedSkillIds.delete(skillId)
       throw err
     }
   }

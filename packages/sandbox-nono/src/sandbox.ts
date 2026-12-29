@@ -161,14 +161,11 @@ export function buildNonoArgs(
 
   // Wrap shell execution via argv inside nono so host never parses the command string.
   // Enable pipefail when supported so failed pipeline stages are never hidden.
-  // On Linux containers without delegated cgroup v2 (where nono --memory is unavailable),
-  // fall back to RLIMIT_AS (`ulimit -v`) so security.memoryLimitMb is still enforced.
+  // Note: we intentionally do NOT fall back to `ulimit -v` (RLIMIT_AS) when cgroup v2 is
+  // unavailable because Node/V8 reserves >2 GiB virtual address space and would crash; instead
+  // `probe.memoryCap` reports `'unsupported'` and the TUI status strip surfaces `mem:unsupported`.
   const shellBin = fs.existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh'
-  const rlimitPrefix =
-    opts.isLinux && !useCgroupMemory && spec.memoryLimitMb > 0
-      ? `ulimit -v ${Math.floor(spec.memoryLimitMb * 1024)} 2>/dev/null || true\n`
-      : ''
-  const wrappedCommand = `set -o pipefail 2>/dev/null || true\n${rlimitPrefix}${spec.command}`
+  const wrappedCommand = `set -o pipefail 2>/dev/null || true\n${spec.command}`
   args.push('--', '/usr/bin/env', `HOME=${spec.scratchRoot}`, shellBin, '-c', wrappedCommand)
   return args
 }
@@ -249,19 +246,6 @@ function probeNonoSupportsMemoryFlag(nonoBin: string): boolean {
   }
 }
 
-function probeRlimitVirtualMemory(): boolean {
-  if (process.platform !== 'linux') return false
-  try {
-    execFileSync('/bin/sh', ['-c', 'ulimit -v 2097152 && test "$(ulimit -v)" = "2097152"'], {
-      timeout: 2_000,
-      stdio: 'ignore',
-    })
-    return true
-  } catch {
-    return false
-  }
-}
-
 export function detectToolchainReadPaths(): string[] {
   const roots = new Set<string>()
   const home = os.homedir()
@@ -319,11 +303,7 @@ export class NonoCliSandbox extends Service {
     this.supportsMemoryFlag =
       opts.supportsMemoryFlag ??
       (this.isLinux && this.probe.installed ? probeNonoSupportsMemoryFlag(this.nonoBin) : false)
-    this.probe.memoryCap = this.supportsMemoryFlag
-      ? 'cgroup'
-      : probeRlimitVirtualMemory()
-        ? 'rlimit'
-        : 'unsupported'
+    this.probe.memoryCap = this.supportsMemoryFlag ? 'cgroup' : 'unsupported'
     this.toolchainReadPaths = detectToolchainReadPaths()
     this.profilePath = this.probe.installed ? createNoTmpNonoProfile(this.isLinux) : undefined
     this.ctx.effect(() => () => {
