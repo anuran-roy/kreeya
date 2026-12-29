@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from 'cordis'
-import { CheckpointManager } from '@kreeya/daemon'
+import { CheckpointManager, commandMatchesPrefix } from '@kreeya/daemon'
 import { KreeyaConfigSchema } from '@kreeya/protocol'
 import { SessionToolsService } from '@kreeya/tools'
 import { runHardenedGit, runHardenedWorktreeGit, WorkspaceService } from '@kreeya/workspace'
@@ -131,5 +131,25 @@ describe('Round 2 fixes', () => {
     )
     await expect(tools.read(outsideFile)).rejects.toThrow(/escapes worktree boundary/i)
     await expect(tools.read('../../etc/passwd')).rejects.toThrow(/escapes worktree boundary/i)
+  })
+
+  it('Item 3: refuses redirections, backgrounding, and chaining in approval prefix matching', () => {
+    expect(commandMatchesPrefix('pnpm test', 'pnpm test')).toBe(true)
+    expect(commandMatchesPrefix('pnpm test --watch', 'pnpm test')).toBe(true)
+
+    const blocked = [
+      'pnpm test > out.txt',
+      'pnpm test >> log.txt',
+      'pnpm test < in.txt',
+      'pnpm test 2>&1',
+      'pnpm test 2> err.txt',
+      'pnpm test &',
+      'pnpm test && rm -rf /',
+      'pnpm test ; echo pwn',
+      'pnpm test | cat',
+    ]
+    for (const cmd of blocked) {
+      expect(commandMatchesPrefix(cmd, 'pnpm test'), `expected "${cmd}" to be refused`).toBe(false)
+    }
   })
 })
