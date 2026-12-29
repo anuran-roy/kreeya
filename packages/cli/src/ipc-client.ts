@@ -4,6 +4,7 @@ import path from 'node:path'
 import {
   ApprovedSkillPin,
   DaemonPushEvent,
+  DaemonPushEventSchema,
   IpcRequest,
   IpcResponseSchema,
   PendingSkillSummary,
@@ -12,6 +13,7 @@ import {
   SessionState,
   SessionTurnResponse,
   SubagentSummary,
+  TranscriptEntry,
 } from '@kreeya/protocol'
 import { HistoryEntry } from './tui/history-navigator'
 
@@ -136,7 +138,7 @@ export class KreeyaIpcClient {
     repoRoot?: string,
   ): Promise<{
     state: SessionState
-    transcript: Array<{ role: 'user' | 'assistant'; text: string; ts?: string }>
+    transcript: TranscriptEntry[]
     tamperedSkills: string[]
   }> {
     return this.request({ op: 'resume_session', sessionId, repoRoot })
@@ -356,11 +358,11 @@ export class KreeyaIpcClient {
                 return
               }
               resolve({
-                initialSync: parsed.data as DaemonPushEvent,
+                initialSync: DaemonPushEventSchema.parse(parsed.data),
                 detach: () => socket.destroy(),
               })
             } else if ('event' in parsed) {
-              onPush(parsed as unknown as DaemonPushEvent)
+              onPush(DaemonPushEventSchema.parse(parsed))
             }
           } catch {
             // Ignore malformed push frames

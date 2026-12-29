@@ -168,7 +168,15 @@ export type SessionState = z.infer<typeof SessionStateSchema>
 export type SessionEvent =
   | { type: 'turn_start'; turn: number; generation: number; ts: string }
   | { type: 'user_message'; turn: number; text: string; ts: string }
-  | { type: 'assistant_message'; turn: number; text: string; ts: string }
+  | {
+      type: 'assistant_message'
+      turn: number
+      text: string
+      /** When the reply was persisted (turn end). */
+      ts: string
+      /** When the first assistant text delta streamed, so resume stamps match the live view. */
+      startedAt?: string
+    }
   | { type: 'tool_call'; turn: number; callId?: string; tool: string; args: unknown; ts: string }
   | {
       type: 'tool_result'

@@ -23,10 +23,12 @@ import {
 import { ExecPolicyService } from '@kreeya/policy'
 import {
   ApprovedSkillPin,
+  describeToolTarget,
   KreeyaConfig,
   SessionEvent,
   SessionState,
   SessionTurnResponse,
+  stripToolNoticeLines,
   SubagentSummary,
 } from '@kreeya/protocol'
 import { SessionStore } from '@kreeya/session-store'
@@ -63,6 +65,15 @@ export interface ToolDiffPayload {
   diff: string
   addedLines: number
   removedLines: number
+  /** When the edit landed on disk. */
+  ts: string
+}
+
+export interface ToolCallPayload {
+  tool: string
+  target?: string
+  /** Same timestamp as the persisted `tool_call` event. */
+  ts: string
 }
 
 export interface ToolResultPayload {
@@ -70,6 +81,20 @@ export interface ToolResultPayload {
   target?: string
   output: string
   isError: boolean
+  /** Same timestamp as the persisted `tool_result` event. */
+  ts: string
+}
+
+/**
+ * Live turn callbacks. Every callback carries the daemon-side time the thing happened, so
+ * the live view, resume and /export all show the same clock.
+ */
+export interface TurnStreamCallbacks {
+  /** `ts` is when this delta was produced. */
+  onStreamDelta?: (kind: 'text' | 'thinking', text: string, ts: string) => void
+  onToolCall?: (payload: ToolCallPayload) => void
+  onToolDiff?: (payload: ToolDiffPayload) => void
+  onToolResult?: (payload: ToolResultPayload) => void
 }
 
 export interface TurnContext {
@@ -88,9 +113,10 @@ export interface TurnContext {
   instructions: InstructionEntry[]
   tailNotices: string[]
   signal: AbortSignal
-  onStreamDelta?: (kind: 'text' | 'thinking', text: string) => void
-  onToolDiff?: (payload: ToolDiffPayload) => void
-  onToolResult?: (payload: ToolResultPayload) => void
+  onStreamDelta?: TurnStreamCallbacks['onStreamDelta']
+  onToolCall?: TurnStreamCallbacks['onToolCall']
+  onToolDiff?: TurnStreamCallbacks['onToolDiff']
+  onToolResult?: TurnStreamCallbacks['onToolResult']
   spawnChild?: (spec: SubagentSpec) => Promise<SubagentResult>
   messageChild?: (subagentId: string, message: string) => Promise<SubagentResult>
   applyChildChanges?: (
@@ -670,7 +696,7 @@ async function executeLlmToolCall(
         await tools.writeFile(p, content)
         const { diff, addedLines, removedLines } = buildUnifiedDiff(p, before, content)
         if (diff) {
-          onToolDiff?.({ tool: 'write_file', filePath: p, diff, addedLines, removedLines })
+          onToolDiff?.({ tool: 'write_file', filePath: p, diff, addedLines, removedLines, ts: new Date().toISOString() })
         }
         const abs = path.isAbsolute(p) ? p : path.resolve(worktreePath, p)
         return { output: `Wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${abs}`, isError: false }
@@ -690,7 +716,7 @@ async function executeLlmToolCall(
         const after = await tools.read(p)
         const { diff, addedLines, removedLines } = buildUnifiedDiff(p, before, after)
         if (diff) {
-          onToolDiff?.({ tool: 'edit_file', filePath: p, diff, addedLines, removedLines })
+          onToolDiff?.({ tool: 'edit_file', filePath: p, diff, addedLines, removedLines, ts: new Date().toISOString() })
         }
         return {
           output: diff
@@ -935,16 +961,11 @@ async function executeLlmToolCall(
 }
 
 /**
- * Strips TUI-only `> tool \`...\`: ...` status lines before feeding prior assistant
- * messages back into LLM conversation history so models never learn to mimic tool
- * calls as plain text instead of emitting real structured tool_call blocks.
+ * Strips legacy `> tool \`...\`: ...` status lines (written into assistant text by older
+ * versions) before feeding prior assistant messages back into LLM history, so models never
+ * learn to mimic tool calls as plain text. Defined in @kreeya/protocol; re-exported here.
  */
-export function stripToolNoticeLines(text: string): string {
-  return text
-    .replace(/^> tool `[^`\n]+`[^\n]*$/gm, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
-}
+export { stripToolNoticeLines }
 
 function estimateMessageTokens(msg: CanonicalMessage): number {
   if (msg.role === 'user') {
@@ -1474,9 +1495,9 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
             if (ev.type === 'text_delta') {
               roundText += ev.text
               fullReply += ev.text
-              turnCtx.onStreamDelta?.('text', ev.text)
+              turnCtx.onStreamDelta?.('text', ev.text, new Date().toISOString())
             } else if (ev.type === 'thinking_delta') {
-              turnCtx.onStreamDelta?.('thinking', ev.text)
+              turnCtx.onStreamDelta?.('thinking', ev.text, new Date().toISOString())
             } else if (ev.type === 'thinking_complete') {
               roundThinkingBlocks.push({ text: ev.text, opaqueSignature: ev.opaqueSignature })
             } else if (ev.type === 'tool_call_complete') {
@@ -1563,16 +1584,19 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
         model: spec.id,
       })
 
-      // Persist tool_call events once before executing so history replays real tool invocations
+      // Persist tool_call events once before executing so history replays real tool invocations,
+      // and surface each call as its own transcript entry stamped with the persisted time.
       for (const tc of roundToolCalls) {
+        const ts = new Date().toISOString()
         await sessionCtx.sessionStore?.appendEvent({
           type: 'tool_call',
           turn: turnCtx.turn,
           callId: tc.id,
           tool: tc.name,
           args: tc.input,
-          ts: new Date().toISOString(),
+          ts,
         })
+        turnCtx.onToolCall?.({ tool: tc.name, target: describeToolTarget(tc.name, tc.input) || undefined, ts })
       }
 
       const READ_ONLY_TOOLS = new Set([
@@ -1652,14 +1676,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
           const { tc, callSignature, prevLoop, blockedByLoop } = item
           let result = item.result
 
-          const targetPreview =
-            tc.name === 'grep_files'
-              ? `${String(tc.input.subPath ?? tc.input.path ?? '.')} · /${String(tc.input.pattern ?? '')}/`
-              : typeof tc.input.path === 'string'
-                ? tc.input.path
-                : typeof tc.input.command === 'string'
-                  ? tc.input.command
-                  : ''
+          const targetPreview = describeToolTarget(tc.name, tc.input)
 
           if (tc.name === lastToolName) {
             consecutiveSameToolCount += 1
@@ -1726,14 +1743,15 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
             }
           }
 
-          const notice = `\n> tool \`${tc.name}\`${enrichedTarget ? ` (${enrichedTarget})` : ''}: ${result.isError ? `error — ${result.output}` : 'ok'}\n\n`
-          fullReply += notice
-          turnCtx.onStreamDelta?.('text', notice)
+          // Tool calls and results are transcript entries of their own (onToolCall/onToolResult),
+          // so no `> tool ...` notice is written into the assistant text any more.
+          const resultTs = new Date().toISOString()
           turnCtx.onToolResult?.({
             tool: tc.name,
             target: enrichedTarget || undefined,
             output: result.output,
             isError: result.isError,
+            ts: resultTs,
           })
 
           messages.push({
@@ -1750,7 +1768,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
             tool: tc.name,
             ok: !result.isError,
             output: result.output,
-            ts: new Date().toISOString(),
+            ts: resultTs,
           })
         }
       }
@@ -1770,7 +1788,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     if (hitRoundLimit && !turnCtx.signal.aborted) {
       const capNotice = `\n\n[Reached ${configuredMaxToolCalls} tool calls in one turn — send "continue" to keep going, or adjust Max Tool Calls in Settings (Ctrl+,)]`
       fullReply += capNotice
-      turnCtx.onStreamDelta?.('text', capNotice)
+      turnCtx.onStreamDelta?.('text', capNotice, new Date().toISOString())
     }
 
     return fullReply || (turnCtx.signal.aborted ? '[interrupted]' : '(empty response from model)')
@@ -2335,11 +2353,7 @@ export class ManagedSession {
 
   async runTurn(
     prompt: string,
-    opts?: {
-      onStreamDelta?: (kind: 'text' | 'thinking', text: string) => void
-      onToolDiff?: (payload: ToolDiffPayload) => void
-      onToolResult?: (payload: ToolResultPayload) => void
-    },
+    opts?: TurnStreamCallbacks,
   ): Promise<SessionTurnResponse> {
     if (this.draining) {
       throw new Error(`Session ${this.sessionId} is draining; retry after reload`)
@@ -2399,6 +2413,9 @@ export class ManagedSession {
     this.activeTurnAbort = abortController
 
     const notices = this.tailNotices.splice(0)
+    // First assistant text delta of the turn: persisted as `startedAt` so a resumed reply is
+    // stamped when it began streaming, the same moment the live view showed.
+    let replyStartedAt: string | undefined
     const runPromise = this.turnHandler({
       sessionId: this.sessionId,
       rootSessionId: this.state.rootSessionId,
@@ -2415,228 +2432,15 @@ export class ManagedSession {
       instructions: this.instructions.getLoadedInstructions(),
       tailNotices: notices,
       signal: abortController.signal,
-      onStreamDelta: opts?.onStreamDelta,
+      onStreamDelta: (kind, text, ts) => {
+        if (kind === 'text' && !replyStartedAt) replyStartedAt = ts
+        opts?.onStreamDelta?.(kind, text, ts)
+      },
+      onToolCall: opts?.onToolCall,
       onToolDiff: opts?.onToolDiff,
       onToolResult: opts?.onToolResult,
-      spawnChild: async (spec) => {
-        const cleanupController = new AbortController()
-        const res = await spawnSubagent(
-          this.sessionCtx,
-          {
-            sessionId: this.sessionId,
-            rootSessionId: this.state.rootSessionId,
-            depth: this.state.depth,
-          },
-          this.turnConfigRef.current,
-          {
-            ...spec,
-            readOnlyWorktreePath:
-              spec.mode === 'readonly' ? this.workspace.paths.worktreePath : spec.readOnlyWorktreePath,
-          },
-          this.policy.createRootBreakerBridge(),
-          this.activeChildren,
-          {
-            kreeyaHome: this.kreeyaHome,
-            repoRoot: this.workspace.paths.repoRoot,
-            keepWorktree: true,
-            cleanupSignal: cleanupController.signal,
-            shouldCleanupWorktree: this.shouldCleanupSubagentWorktree,
-            onSpawn: ({
-              sessionId: childId,
-              spec: childSpec,
-              depth,
-              worktreePath: childWt,
-              worktreeGitDir: childWtGitDir,
-              baseSha: childBaseSha,
-              model: childModel,
-              abort,
-            }) => {
-              const now = new Date().toISOString()
-              const summary: SubagentSummary = {
-                sessionId: childId,
-                parentSessionId: this.sessionId,
-                rootSessionId: this.state.rootSessionId,
-                depth,
-                mode: childSpec.mode,
-                role: childSpec.role,
-                task: childSpec.task,
-                status: 'running',
-                startedAt: now,
-                updatedAt: now,
-                outputPreview: '',
-              }
-              this.subagents.set(childId, {
-                summary,
-                output: '',
-                thinking: '',
-                history: [],
-                turnCount: 1,
-                model: childModel,
-                worktreePath: childWt,
-                worktreeGitDir: childWtGitDir,
-                baseSha: childBaseSha,
-                changesApplied: false,
-                worktreeCleaned: false,
-                cleanupController,
-                abort,
-              })
-              this.notifySubagentUpdate(summary)
-            },
-            onComplete: ({ sessionId: childId, interrupted, finalOutput }) => {
-              const rec = this.subagents.get(childId)
-              if (!rec) return
-              rec.abort = undefined
-              if (!rec.output && finalOutput) {
-                rec.output = finalOutput
-              }
-              rec.summary.status = interrupted ? 'interrupted' : 'completed'
-              rec.summary.updatedAt = new Date().toISOString()
-              rec.summary.outputPreview = rec.output.replace(/\s+/g, ' ').trim().slice(-140)
-              this.notifySubagentUpdate(rec.summary)
-            },
-            runner: async (rt) => {
-              const childOutput = await defaultTurnHandler({
-                sessionId: rt.sessionId,
-                rootSessionId: this.state.rootSessionId,
-                depth: this.state.depth + 1,
-                isRepoTrusted,
-                autoApproveInSandbox: this.autoApproveInSandbox,
-                sessionCtx: rt.childCtx,
-                turn: 1,
-                prompt: rt.spec.task,
-                history: [],
-                config: rt.childConfig,
-                tools: rt.childCtx.tools,
-                activeSkills: rt.childCtx.sessionSkills?.getApprovedPins() ?? [],
-                instructions: rt.childCtx.sessionInstructions?.getLoadedInstructions() ?? [],
-                tailNotices: [],
-                signal: rt.signal,
-                onStreamDelta: (kind, text) => {
-                  const rec = this.subagents.get(rt.sessionId)
-                  if (rec) {
-                    if (kind === 'thinking') rec.thinking += text
-                    else rec.output += text
-                    rec.summary.updatedAt = new Date().toISOString()
-                    rec.summary.outputPreview = rec.output.replace(/\s+/g, ' ').trim().slice(-140)
-                  }
-                  this.notifySubagentDelta(rt.sessionId, kind, text)
-                },
-              })
-              const rec = this.subagents.get(rt.sessionId)
-              if (rec) {
-                rec.history.push({ role: 'user', content: rt.spec.task })
-                rec.history.push({
-                  role: 'assistant',
-                  provider: 'kreeya',
-                  model: rt.childConfig.preferences.model,
-                  content: [{ type: 'text', text: childOutput }],
-                })
-              }
-              return { finalOutput: childOutput }
-            },
-          },
-        )
-        const rec = this.subagents.get(res.sessionId)
-        if (rec) {
-          rec.cleanupWorktree = res.cleanupWorktree
-          rec.worktreePath = res.worktreePath
-          rec.worktreeGitDir = res.worktreeGitDir
-          rec.baseSha = res.baseSha
-        }
-        return res
-      },
-      messageChild: async (subagentId, message) => {
-        const rec = this.subagents.get(subagentId)
-        if (!rec) {
-          throw new Error(`Unknown subagent: ${subagentId}`)
-        }
-        if (rec.summary.status === 'running') {
-          throw new Error(`Subagent ${subagentId} is currently running; wait for it to finish first.`)
-        }
-        const nextTurn = rec.turnCount + 1
-        rec.turnCount = nextTurn
-        const priorHistory = [...rec.history]
-        const turnDivider = `\n\n---\n**Follow-up (turn ${nextTurn}):** ${message}\n\n`
-        rec.output += turnDivider
-        this.notifySubagentDelta(subagentId, 'text', turnDivider)
-
-        return spawnSubagent(
-          this.sessionCtx,
-          {
-            sessionId: this.sessionId,
-            rootSessionId: this.state.rootSessionId,
-            depth: this.state.depth,
-          },
-          this.turnConfigRef.current,
-          {
-            mode: rec.summary.mode,
-            role: rec.summary.role,
-            model: rec.model,
-            task: message,
-            worktreePath: rec.summary.mode === 'isolated-write' ? rec.worktreePath : undefined,
-            readOnlyWorktreePath: rec.summary.mode === 'readonly' ? rec.worktreePath : undefined,
-          },
-          this.policy.createRootBreakerBridge(),
-          this.activeChildren,
-          {
-            kreeyaHome: this.kreeyaHome,
-            repoRoot: this.workspace.paths.repoRoot,
-            existingSessionId: subagentId,
-            keepWorktree: true,
-            baseSha: rec.baseSha,
-            onSpawn: ({ abort }) => {
-              rec.abort = abort
-              rec.summary.status = 'running'
-              rec.summary.updatedAt = new Date().toISOString()
-              this.notifySubagentUpdate(rec.summary)
-            },
-            onComplete: ({ interrupted, finalOutput }) => {
-              rec.abort = undefined
-              rec.summary.status = interrupted ? 'interrupted' : 'completed'
-              rec.summary.updatedAt = new Date().toISOString()
-              if (finalOutput && !rec.output.endsWith(finalOutput)) {
-                rec.output += finalOutput
-              }
-              rec.summary.outputPreview = rec.output.replace(/\s+/g, ' ').trim().slice(-140)
-              this.notifySubagentUpdate(rec.summary)
-            },
-            runner: async (rt) => {
-              const childOutput = await defaultTurnHandler({
-                sessionId: rt.sessionId,
-                rootSessionId: this.state.rootSessionId,
-                depth: this.state.depth + 1,
-                isRepoTrusted,
-                autoApproveInSandbox: this.autoApproveInSandbox,
-                sessionCtx: rt.childCtx,
-                turn: nextTurn,
-                prompt: message,
-                history: priorHistory,
-                config: rt.childConfig,
-                tools: rt.childCtx.tools,
-                activeSkills: rt.childCtx.sessionSkills?.getApprovedPins() ?? [],
-                instructions: rt.childCtx.sessionInstructions?.getLoadedInstructions() ?? [],
-                tailNotices: [],
-                signal: rt.signal,
-                onStreamDelta: (kind, text) => {
-                  if (kind === 'thinking') rec.thinking += text
-                  else rec.output += text
-                  rec.summary.updatedAt = new Date().toISOString()
-                  rec.summary.outputPreview = rec.output.replace(/\s+/g, ' ').trim().slice(-140)
-                  this.notifySubagentDelta(subagentId, kind, text)
-                },
-              })
-              rec.history.push({ role: 'user', content: message })
-              rec.history.push({
-                role: 'assistant',
-                provider: 'kreeya',
-                model: rt.childConfig.preferences.model,
-                content: [{ type: 'text', text: childOutput }],
-              })
-              return { finalOutput: childOutput }
-            },
-          },
-        )
-      },
+      spawnChild: (spec) => this.runSubagent({ spec, isRepoTrusted }),
+      messageChild: (subagentId, message) => this.followUpSubagent(subagentId, message, isRepoTrusted),
       applyChildChanges: (subagentId, opts) => this.applySubagentChanges(subagentId, opts),
       cleanupChild: (subagentId, opts) => this.cleanupSubagent(subagentId, opts),
     })
@@ -2649,6 +2453,7 @@ export class ManagedSession {
         turn,
         text: response,
         ts: new Date().toISOString(),
+        ...(replyStartedAt ? { startedAt: replyStartedAt } : {}),
       })
       if (this.state.status === 'running') {
         this.state.status = 'idle'
@@ -2676,6 +2481,205 @@ export class ManagedSession {
       this.activeTurnAbort = null
       this.activeTurnPromise = null
     }
+  }
+
+  /**
+   * Executes one subagent turn (fresh spawn or follow-up) and maintains its SubagentRecord
+   * lifecycle (running status, streamed output/thinking, preview, history, and worktree refs).
+   */
+  private async runSubagentTurn(params: {
+    spec: SubagentSpec
+    prompt: string
+    turn: number
+    history: CanonicalMessage[]
+    isRepoTrusted: boolean
+    existing?: { id: string; rec: SubagentRecord }
+  }): Promise<SubagentResult> {
+    const cleanupController = params.existing ? undefined : new AbortController()
+    const res = await spawnSubagent(
+      this.sessionCtx,
+      {
+        sessionId: this.sessionId,
+        rootSessionId: this.state.rootSessionId,
+        depth: this.state.depth,
+      },
+      this.turnConfigRef.current,
+      params.spec,
+      this.policy.createRootBreakerBridge(),
+      this.activeChildren,
+      {
+        kreeyaHome: this.kreeyaHome,
+        repoRoot: this.workspace.paths.repoRoot,
+        existingSessionId: params.existing?.id,
+        keepWorktree: true,
+        baseSha: params.existing?.rec.baseSha,
+        cleanupSignal: cleanupController?.signal,
+        shouldCleanupWorktree: params.existing ? undefined : this.shouldCleanupSubagentWorktree,
+        onSpawn: ({
+          sessionId: childId,
+          spec: childSpec,
+          depth,
+          worktreePath: childWt,
+          worktreeGitDir: childWtGitDir,
+          baseSha: childBaseSha,
+          model: childModel,
+          abort,
+        }) => {
+          const now = new Date().toISOString()
+          if (params.existing) {
+            const rec = params.existing.rec
+            rec.abort = abort
+            rec.summary.status = 'running'
+            rec.summary.updatedAt = now
+            this.notifySubagentUpdate(rec.summary)
+            return
+          }
+          const summary: SubagentSummary = {
+            sessionId: childId,
+            parentSessionId: this.sessionId,
+            rootSessionId: this.state.rootSessionId,
+            depth,
+            mode: childSpec.mode,
+            role: childSpec.role,
+            task: childSpec.task,
+            status: 'running',
+            startedAt: now,
+            updatedAt: now,
+            outputPreview: '',
+          }
+          this.subagents.set(childId, {
+            summary,
+            output: '',
+            thinking: '',
+            history: [],
+            turnCount: 1,
+            model: childModel,
+            worktreePath: childWt,
+            worktreeGitDir: childWtGitDir,
+            baseSha: childBaseSha,
+            changesApplied: false,
+            worktreeCleaned: false,
+            cleanupController: cleanupController!,
+            abort,
+          })
+          this.notifySubagentUpdate(summary)
+        },
+        onComplete: ({ sessionId: childId, interrupted, finalOutput }) => {
+          const rec = params.existing?.rec ?? this.subagents.get(childId)
+          if (!rec) return
+          rec.abort = undefined
+          if (finalOutput && !rec.output.endsWith(finalOutput)) {
+            if (!rec.output || params.existing) rec.output += finalOutput
+          }
+          rec.summary.status = interrupted ? 'interrupted' : 'completed'
+          rec.summary.updatedAt = new Date().toISOString()
+          rec.summary.outputPreview = rec.output.replace(/\s+/g, ' ').trim().slice(-140)
+          this.notifySubagentUpdate(rec.summary)
+        },
+        runner: async (rt) => {
+          const childOutput = await defaultTurnHandler({
+            sessionId: rt.sessionId,
+            rootSessionId: this.state.rootSessionId,
+            depth: this.state.depth + 1,
+            isRepoTrusted: params.isRepoTrusted,
+            autoApproveInSandbox: this.autoApproveInSandbox,
+            sessionCtx: rt.childCtx,
+            turn: params.turn,
+            prompt: params.prompt,
+            history: params.history,
+            config: rt.childConfig,
+            tools: rt.childCtx.tools,
+            activeSkills: rt.childCtx.sessionSkills?.getApprovedPins() ?? [],
+            instructions: rt.childCtx.sessionInstructions?.getLoadedInstructions() ?? [],
+            tailNotices: [],
+            signal: rt.signal,
+            onStreamDelta: (kind, text) => {
+              const rec = params.existing?.rec ?? this.subagents.get(rt.sessionId)
+              if (rec) {
+                if (kind === 'thinking') rec.thinking += text
+                else rec.output += text
+                rec.summary.updatedAt = new Date().toISOString()
+                rec.summary.outputPreview = rec.output.replace(/\s+/g, ' ').trim().slice(-140)
+              }
+              this.notifySubagentDelta(rt.sessionId, kind, text)
+            },
+          })
+          const rec = params.existing?.rec ?? this.subagents.get(rt.sessionId)
+          if (rec) {
+            rec.history.push({ role: 'user', content: params.prompt })
+            rec.history.push({
+              role: 'assistant',
+              provider: 'kreeya',
+              model: rt.childConfig.preferences.model,
+              content: [{ type: 'text', text: childOutput }],
+            })
+          }
+          return { finalOutput: childOutput }
+        },
+      },
+    )
+    if (!params.existing) {
+      const rec = this.subagents.get(res.sessionId)
+      if (rec) {
+        rec.cleanupWorktree = res.cleanupWorktree
+        rec.worktreePath = res.worktreePath
+        rec.worktreeGitDir = res.worktreeGitDir
+        rec.baseSha = res.baseSha
+      }
+    }
+    return res
+  }
+
+  private runSubagent(params: { spec: SubagentSpec; isRepoTrusted: boolean }): Promise<SubagentResult> {
+    return this.runSubagentTurn({
+      spec: {
+        ...params.spec,
+        readOnlyWorktreePath:
+          params.spec.mode === 'readonly'
+            ? this.workspace.paths.worktreePath
+            : params.spec.readOnlyWorktreePath,
+      },
+      prompt: params.spec.task,
+      turn: 1,
+      history: [],
+      isRepoTrusted: params.isRepoTrusted,
+    })
+  }
+
+  private followUpSubagent(
+    subagentId: string,
+    message: string,
+    isRepoTrusted: boolean,
+  ): Promise<SubagentResult> {
+    const rec = this.subagents.get(subagentId)
+    if (!rec) {
+      throw new Error(`Unknown subagent: ${subagentId}`)
+    }
+    if (rec.summary.status === 'running') {
+      throw new Error(`Subagent ${subagentId} is currently running; wait for it to finish first.`)
+    }
+    const nextTurn = rec.turnCount + 1
+    rec.turnCount = nextTurn
+    const priorHistory = [...rec.history]
+    const turnDivider = `\n\n---\n**Follow-up (turn ${nextTurn}):** ${message}\n\n`
+    rec.output += turnDivider
+    this.notifySubagentDelta(subagentId, 'text', turnDivider)
+
+    return this.runSubagentTurn({
+      spec: {
+        mode: rec.summary.mode,
+        role: rec.summary.role,
+        model: rec.model,
+        task: message,
+        worktreePath: rec.summary.mode === 'isolated-write' ? rec.worktreePath : undefined,
+        readOnlyWorktreePath: rec.summary.mode === 'readonly' ? rec.worktreePath : undefined,
+      },
+      prompt: message,
+      turn: nextTurn,
+      history: priorHistory,
+      isRepoTrusted,
+      existing: { id: subagentId, rec },
+    })
   }
 
   listSubagents(): SubagentSummary[] {

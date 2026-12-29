@@ -1,5 +1,5 @@
 import { BUILTIN_MODEL_CATALOG } from '@kreeya/llm'
-import { PendingSkillSummary } from '@kreeya/protocol'
+import { findSlashCommand, PendingSkillSummary, SLASH_COMMANDS } from '@kreeya/protocol'
 import { HistoryEntry } from './history-navigator'
 import { BUILTIN_THEMES } from './theme'
 
@@ -18,36 +18,13 @@ export interface AutoSuggestContext {
   history: HistoryEntry[]
 }
 
-const SLASH_COMMANDS: Array<{ cmd: string; description: string }> = [
-  { cmd: '/edit', description: 'Compose a long multi-line prompt in $VISUAL/$EDITOR' },
-  { cmd: '/settings', description: 'Open interactive settings dialog (Ctrl+,)' },
-  { cmd: '/theme', description: 'Switch TUI theme live (/theme <name>)' },
-  { cmd: '/tokens', description: 'Toggle below-prompt token counter (/tokens on|off|toggle)' },
-  { cmd: '/timestamps', description: 'Toggle [HH:MM:SS] stamps on transcript entries' },
-  { cmd: '/models', description: 'Open searchable model picker dialog (Ctrl+M)' },
-  { cmd: '/model', description: 'Open model picker or set model (/model <provider/id>)' },
-  { cmd: '/thinking', description: 'Set thinking level (off|low|medium|high)' },
-  { cmd: '/classifier', description: 'View or set safety classifier mode (shadow|enforce|off)' },
-  { cmd: '/skills', description: 'List active and pending skills (/skills refresh)' },
-  { cmd: '/approve', description: 'Approve a pending skill with SHA-256 verification' },
-  { cmd: '/status', description: 'Show session, config generation, breaker, and usage' },
-  { cmd: '/sessions', description: 'Open dialog of recent sessions in ~/.kreeya' },
-  { cmd: '/agents', description: 'Inspect running/completed subagents (read-only view, Esc back · x interrupts)' },
-  { cmd: '/new', description: 'Start a new session in the current repository' },
-  { cmd: '/resume', description: 'Resume a saved session (/resume <session-id>)' },
-  { cmd: '/export', description: 'Export session transcript to Markdown (/export [path])' },
-  { cmd: '/diff', description: 'Show uncommitted worktree diff' },
-  { cmd: '/apply', description: 'Apply worktree changes back to the main repository' },
-  { cmd: '/undo', description: 'Restore previous turn checkpoint' },
-  { cmd: '/compact', description: 'Summarize session conversation context' },
-  { cmd: '/cost', description: 'Show token and USD usage totals' },
-  { cmd: '/trust', description: 'Trust current repository in trusted-repos.json' },
-  { cmd: '/cycle', description: 'Run opt-in coder/reviewer workflow (/cycle <verify> -- <task>)' },
-  { cmd: '/reload', description: 'Reload ~/.kreeya/config.json via ControlBus' },
-  { cmd: '/redraw', description: 'Clear and fully redraw the terminal window (Ctrl+L)' },
-  { cmd: '/help', description: 'Show available commands' },
-  { cmd: '/quit', description: 'Exit kreeya TUI' },
-]
+/** Auto-suggest entries, derived from the shared SLASH_COMMANDS catalog. */
+const SUGGESTED_COMMANDS: Array<{ cmd: string; description: string }> = SLASH_COMMANDS.filter(
+  (c) => !c.hidden,
+).map((c) => ({
+  cmd: `/${c.name}`,
+  description: c.args ? `${c.description} (/${c.name} ${c.args})` : c.description,
+}))
 
 function isSensitive(text: string): boolean {
   const t = text.trim()
@@ -136,7 +113,7 @@ export class AutoSuggestEngine {
     const spaceIdx = input.indexOf(' ')
     if (spaceIdx === -1) {
       const q = input.toLowerCase()
-      return SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q) || c.cmd.includes(q.slice(1))).map(
+      return SUGGESTED_COMMANDS.filter((c) => c.cmd.startsWith(q) || c.cmd.includes(q.slice(1))).map(
         (c) => ({
           value: c.cmd,
           label: c.cmd,
@@ -182,57 +159,16 @@ export class AutoSuggestEngine {
         }))
     }
 
-    if (cmd === '/thinking') {
-      return (['off', 'low', 'medium', 'high'] as const)
-        .filter((l) => l.startsWith(argPrefix))
-        .map((l) => ({
-          value: `/thinking ${l}`,
-          label: `/thinking ${l}`,
-          description: `Set thinking level to ${l}`,
-          kind: 'arg',
-        }))
-    }
-
-    if (cmd === '/classifier') {
-      return (['status', 'shadow', 'enforce', 'off'] as const)
-        .filter((m) => m.startsWith(argPrefix))
-        .map((m) => ({
-          value: `/classifier ${m}`,
-          label: `/classifier ${m}`,
-          description: `Classifier mode: ${m}`,
-          kind: 'arg',
-        }))
-    }
-
-    if (cmd === '/tokens') {
-      return (['on', 'off', 'toggle'] as const)
-        .filter((m) => m.startsWith(argPrefix))
-        .map((m) => ({
-          value: `/tokens ${m}`,
-          label: `/tokens ${m}`,
-          description: `Turn token counter ${m}`,
-          kind: 'arg',
-        }))
-    }
-
-    if (cmd === '/timestamps') {
-      return (['on', 'off', 'toggle'] as const)
-        .filter((m) => m.startsWith(argPrefix))
-        .map((m) => ({
-          value: `/timestamps ${m}`,
-          label: `/timestamps ${m}`,
-          description: `Turn transcript timestamps ${m}`,
-          kind: 'arg',
-        }))
-    }
-
-    if (cmd === '/skills') {
-      return ['refresh']
-        .filter((m) => m.startsWith(argPrefix))
-        .map((m) => ({
-          value: `/skills ${m}`,
-          label: `/skills ${m}`,
-          description: 'Rescan skill directories at turn boundary',
+    // Fixed-choice arguments (/thinking, /classifier, /tokens, /timestamps, /skills, ...)
+    // come straight from the catalog's argChoices, so new commands need no code here.
+    const spec = findSlashCommand(cmd)
+    if (spec?.argChoices) {
+      return spec.argChoices
+        .filter((choice) => choice.startsWith(argPrefix))
+        .map((choice) => ({
+          value: `/${spec.name} ${choice}`,
+          label: `/${spec.name} ${choice}`,
+          description: spec.description,
           kind: 'arg',
         }))
     }
