@@ -136,11 +136,20 @@ describe('Multi-provider model catalog, live loading, dropdowns, and nearest con
     }
     expect(globalJson.preferences.model).toBe('openrouter/anthropic/claude-sonnet-4')
 
-    // 2. Create <repo>/.kreeya/config.json -> 'nearest' writes to <repo>/.kreeya/config.json
+    // 2. Create <repo>/.kreeya/config.json. While the repo is untrusted, 'nearest' still writes
+    // global (untrusted repo configs strip these keys); once trusted it writes the repo config.
     const repoConfigPath = path.join(repo, '.kreeya', 'config.json')
     await fs.mkdir(path.dirname(repoConfigPath), { recursive: true })
     await fs.writeFile(repoConfigPath, '{}\n', 'utf8')
 
+    const untrustedRes = await client.configPatch(
+      'nearest',
+      { preferences: { model: 'openrouter/anthropic/claude-sonnet-4' } },
+      repo,
+    )
+    expect(untrustedRes.writtenPath).toBe(path.join(home, 'config.json'))
+
+    await client.slash('mod-1', '/trust')
     const repoRes = await client.configPatch(
       'nearest',
       { preferences: { model: 'google-vertex/gemini-2.5-pro' } },
