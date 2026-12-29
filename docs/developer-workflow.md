@@ -65,7 +65,7 @@ Read-only is also a first-class *mode*, not just a startup state. `readonly` sub
 
 ### 3. The sandbox is the only way to run a shell
 
-A normal harness runs `bash` as you. Kreeya runs every shell command through a five-stage gate and then inside a kernel-enforced `nono` sandbox:
+A normal harness runs `bash` as you. Kreeya runs every shell command through a five-stage gate: four policy checks, then the run itself inside a kernel-enforced `nono` sandbox:
 
 1. **Synchronous gate** — a latched breaker returns `deny` immediately.
 2. **Static rules** — `security.hardDeny` denies, `security.askCheckpoints` asks.
