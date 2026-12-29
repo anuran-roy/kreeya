@@ -88,6 +88,10 @@ describe('Transcript timestamps', () => {
     expect(row).toBeDefined()
     expect(row?.label).toBe('Show Timestamps')
     expect(row?.value).toBe('OFF')
+    expect(row?.hint).toContain('Space/Enter toggle')
+    // Row sits in the Appearance tab alongside the other display toggles
+    expect(ctrl.activeTab).toBe('appearance')
+    expect(rows.map((r) => r.id)).toContain('showThinking')
 
     const rendered = ctrl.renderContent(
       {

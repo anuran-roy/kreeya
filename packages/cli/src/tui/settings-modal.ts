@@ -199,7 +199,7 @@ export class SettingsModalController {
             id: 'showTimestamps',
             label: 'Show Timestamps',
             value: data.ui.showTimestamps ? 'ON' : 'OFF',
-            hint: 'Space/Enter toggle',
+            hint: 'Space/Enter toggle · ←/→ off/on',
           },
         ]
       case 'models':

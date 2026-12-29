@@ -1373,6 +1373,21 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     renderer.requestRender()
   }
 
+  /**
+   * Settings → Appearance → Show Timestamps. Persists to global config, applies locally right
+   * away (no wait for the daemon's ui_config_updated echo), and restamps the visible transcript.
+   */
+  const setShowTimestamps = async (next: boolean) => {
+    await opts.client.configPatch(
+      'global',
+      { preferences: { ui: { showTimestamps: next } } },
+      appState.session.repoRoot,
+    )
+    activeUiPrefs = { ...activeUiPrefs, showTimestamps: next }
+    modalStatusMsg = `Timestamps ${next ? 'ON' : 'OFF'}`
+    renderActiveTabTranscript()
+  }
+
   const closeSettingsModal = async (revertTheme = true) => {
     if (revertTheme && settingsCtrl) {
       const reverted = settingsCtrl.revertThemePreview()
@@ -1977,7 +1992,10 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       }
       appendToTab(tab, entry)
     } else if (ev.event === 'ui_config_updated') {
+      const prevShowTimestamps = activeUiPrefs.showTimestamps
       activeUiPrefs = UiPreferencesSchema.parse(ev.ui)
+      // Toggled via /timestamps, another client, or a config reload: restamp what's on screen.
+      if (activeUiPrefs.showTimestamps !== prevShowTimestamps) renderActiveTabTranscript()
       void resolveEffectiveTheme({
         ui: activeUiPrefs,
         cliThemeOverride: opts.cliThemeOverride,
@@ -2949,6 +2967,16 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           return
         }
 
+        if (selectedRow.id === 'showTimestamps' && (key.name === 'left' || key.name === 'right')) {
+          // ←/→ explicitly sets OFF/ON (→ = ON) so the toggle reads like a switch.
+          const next = key.name === 'right'
+          if (next !== activeUiPrefs.showTimestamps) {
+            await setShowTimestamps(next)
+          }
+          refreshChrome()
+          return
+        }
+
         if (selectedRow.id === 'maxToolCalls' && (key.name === 'left' || key.name === 'right')) {
           const next = cycleMaxToolCalls(activeMaxToolCalls, key.name === 'right' ? 1 : -1)
           await opts.client.configPatch(
@@ -3003,16 +3031,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
             activeUiPrefs = { ...activeUiPrefs, showThinking: next }
             modalStatusMsg = `Show thinking ${next ? 'ON' : 'OFF'}`
           } else if (selectedRow.id === 'showTimestamps') {
-            const next = !activeUiPrefs.showTimestamps
-            await opts.client.configPatch(
-              'global',
-              { preferences: { ui: { showTimestamps: next } } },
-              appState.session.repoRoot,
-            )
-            activeUiPrefs = { ...activeUiPrefs, showTimestamps: next }
-            modalStatusMsg = `Timestamps ${next ? 'ON' : 'OFF'}`
-            // Re-render the transcript so existing entries gain/lose their stamps immediately.
-            renderActiveTabTranscript()
+            await setShowTimestamps(!activeUiPrefs.showTimestamps)
           } else if (selectedRow.id === 'thinkingLevel') {
             const levels = ['off', 'low', 'medium', 'high'] as const
             const next = levels[(levels.indexOf(activeThinking) + 1) % levels.length]
