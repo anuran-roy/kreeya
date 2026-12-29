@@ -1456,7 +1456,11 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
       let roundText = ''
       let roundStopReason: 'stop' | 'tool_use' | 'max_tokens' | 'aborted' = 'stop'
       const roundToolCalls: Array<{ id: string; name: string; input: Record<string, unknown> }> = []
-      const roundThinkingBlocks: Array<{ text: string; opaqueSignature?: string }> = []
+      const roundThinkingBlocks: Array<{
+        text: string
+        opaqueSignature?: string
+        reasoningDetails?: unknown[]
+      }> = []
 
       let retriedOverflow = false
       while (true) {
@@ -1478,7 +1482,11 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
             } else if (ev.type === 'thinking_delta') {
               turnCtx.onStreamDelta?.('thinking', ev.text)
             } else if (ev.type === 'thinking_complete') {
-              roundThinkingBlocks.push({ text: ev.text, opaqueSignature: ev.opaqueSignature })
+              roundThinkingBlocks.push({
+                text: ev.text,
+                opaqueSignature: ev.opaqueSignature,
+                reasoningDetails: ev.reasoningDetails,
+              })
             } else if (ev.type === 'tool_call_complete') {
               roundToolCalls.push({ id: ev.id, name: ev.name, input: ev.input })
             } else if (ev.type === 'done') {
@@ -1522,10 +1530,21 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
           !turnCtx.signal.aborted
         ) {
           tokenContinuations += 1
-          if (roundText) {
+          if (roundThinkingBlocks.length > 0 || roundText) {
+            const continuationBlocks: CanonicalContentBlock[] = []
+            for (const tb of roundThinkingBlocks) {
+              continuationBlocks.push({
+                type: 'thinking',
+                text: tb.text,
+                opaqueSignature: tb.opaqueSignature,
+                reasoningDetails: tb.reasoningDetails,
+                originProvider: spec.provider,
+              })
+            }
+            if (roundText) continuationBlocks.push({ type: 'text', text: roundText })
             messages.push({
               role: 'assistant',
-              content: [{ type: 'text', text: roundText }],
+              content: continuationBlocks,
               provider: spec.provider,
               model: spec.id,
             })
@@ -1549,6 +1568,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
           type: 'thinking',
           text: tb.text,
           opaqueSignature: tb.opaqueSignature,
+          reasoningDetails: tb.reasoningDetails,
           originProvider: spec.provider,
         })
       }
