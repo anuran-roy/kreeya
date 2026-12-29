@@ -45,28 +45,8 @@ A sandbox that can't run `go build` or `cargo check` pushes the model into guess
 
 `nono` permits outbound network access unless `--block-net` is passed. `buildNonoArgs` adds `--block-net` whenever `allowDomains` is empty and omits `--allow-cwd` when `readOnlyWorktree` is true. Every child spawns with `detached: true` in its own process group so timeouts, `AbortSignal`, and `killBySession(sessionId)` reap detached grandchildren via `process.kill(-pid, 'SIGKILL')`.
 
-## API walkthrough
+## Related
 
-### Building sandbox arguments (`buildNonoArgs`)
-
-`buildNonoArgs(spec, { isLinux, supportsMemoryFlag, profilePath })` translates a `NonoShellSpec` into an `argv` array. On Linux it appends `--memory <memoryLimitMb>M` when cgroup v2 memory enforcement is supported. On macOS it relies on the host supervisor's timeout, output byte cap, and `-pid` reaping. Without cgroup v2 memory support, it adds no fallback. `ulimit -v` would crash Node, because V8 reserves more than 2 GiB of address space. `probe.memoryCap` reports `'unsupported'` instead, and the status strip shows `mem:unsupported`.
-
-### Executing and reaping commands (`NonoCliSandbox`)
-
-`NonoCliSandbox` registers as the `sandbox` Cordis service on the root context and tracks active child PIDs in `activeBySession`:
-
-```ts
-const result = await ctx.sandbox.run({
-  sessionId: 'sess_1234',
-  command: 'pnpm test',
-  scratchRoot: ws.paths.scratchRoot,
-  worktreeDir: ws.paths.worktreePath,
-  parentGitDir: ws.paths.parentGitDir,
-  allowDomains: [],
-  memoryLimitMb: 2048,
-  timeoutMs: 60_000,
-  maxOutputBytes: 128 * 1024,
-})
-```
-
-Call `killBySession(sessionId)` to terminate a single session's sandboxed processes during `critical` preemption or sub-agent disposal, or `killAllActive()` during daemon shutdown.
+- [Running sandboxed commands (APIs)](../apis/running-sandboxed-commands.md)
+- [Gating commands with ExecPolicy and the safety classifier](./gating-commands-with-exec-policy-and-classifier.md)
+- [Tracing kreeya's trust boundaries](../tracing-trust-boundaries.md)

@@ -1,6 +1,6 @@
 # Sandbox blocks
 
-Every `run_shell` and `!command` runs inside `nono`. These entries cover failures the sandbox causes on purpose, and how to tell them apart from project bugs. For why the sandbox is shaped this way, read [Confining shell commands with nono](../diving-deeper/confining-shell-commands-with-nono.md).
+Every `run_shell` and `!command` runs inside `nono`. These entries cover failures the sandbox causes on purpose, and how to tell them apart from project bugs. For why the sandbox is shaped this way, read [Confining shell commands with nono](../diving-deeper/design/confining-shell-commands-with-nono.md).
 
 ## Permission denied outside the worktree
 

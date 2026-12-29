@@ -25,7 +25,7 @@ Exports shared Zod schemas and TypeScript types (`packages/protocol/src/types.ts
     - `classifierMode: 'off' | 'shadow' | 'enforce'`. The schema default is **`'enforce'`**; `bootstrap.sh` writes `'shadow'` into the initial `~/.kreeya/config.json`.
     - `providers` (`Record<string, unknown>`, default `{}`)
     - `mcpServers` (reserved; not wired yet)
-    - `plugins` (`string[]`; only loaded if also listed in `security.allowedPlugins`; see [Loading user Cordis plugins](../diving-deeper/merging-config-and-propagating-control-signals.md#loading-user-cordis-plugins-rootservicesplugins))
+    - `plugins` (`string[]`; only loaded if also listed in `security.allowedPlugins`; see [Loading user Cordis plugins](../diving-deeper/extending/loading-cordis-plugins.md))
 - **`SkillSourceSchema`** / **`SkillSource`**: `'host-global' | 'repo-locked' | 'repo-committed' | 'worktree-untracked'`.
 - **`ApprovedSkillPinSchema`** / **`ApprovedSkillPin`**: `{ id, canonicalDir, sha256, source, approvedAtTurn, description?, extraFileCount? }`.
 - **`PendingSkillSummarySchema`** / **`PendingSkillSummary`**: `{ id, canonicalDir, sha256, source, description, extraFiles?, extraFileCount? }`.

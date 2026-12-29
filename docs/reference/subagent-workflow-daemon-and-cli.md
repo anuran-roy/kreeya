@@ -55,7 +55,7 @@ Exports `KreeyaDaemon`, `ManagedSession`, `defaultTurnHandler`, `resolveOrSynthe
 
 ### `loadConfiguredPlugins(rootCtx, config, opts?)`
 
-Loads user Cordis plugins listed in `rootServices.plugins` (`packages/daemon/src/usability/plugin-loader.ts`). `KreeyaDaemon.start()` calls it once, after the initial config load. Each rejected plugin is reported as a `control/alert` `warning`. The function returns `{ loaded, rejected, disposeAll() }`, and `disposeAll()` disposes the plugin forks in LIFO order. See [Loading user Cordis plugins](../diving-deeper/merging-config-and-propagating-control-signals.md#loading-user-cordis-plugins-rootservicesplugins) for the allowlist rules.
+Loads user Cordis plugins listed in `rootServices.plugins` (`packages/daemon/src/usability/plugin-loader.ts`). `KreeyaDaemon.start()` calls it once, after the initial config load. Each rejected plugin is reported as a `control/alert` `warning`. The function returns `{ loaded, rejected, disposeAll() }`, and `disposeAll()` disposes the plugin forks in LIFO order. See [Loading user Cordis plugins](../diving-deeper/extending/loading-cordis-plugins.md) for the allowlist rules.
 
 ### `KreeyaDaemon`
 

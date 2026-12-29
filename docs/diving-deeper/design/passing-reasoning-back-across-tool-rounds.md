@@ -49,16 +49,6 @@ A turn can take several model rounds: tool calls, then a continuation after the 
 
 Signatures are only valid for the provider that issued them. When you switch models mid-session, `sanitizeMessagesForProvider` keeps reasoning from other providers as plain text, drops its signatures and `reasoningDetails`, and removes `thoughtSignature` from their tool calls. The new provider sees the earlier reasoning without receiving a signature it would reject with a 400.
 
-## API walkthrough
+## Related
 
-### Capturing reasoning in adapters
-
-Each adapter's `stream()` yields `thinking_delta` events while reasoning streams in, then one `thinking_complete` event carrying `text`, `opaqueSignature`, and `reasoningDetails`. The daemon displays the deltas and records only the complete event.
-
-### Building the next request
-
-The turn loop in `packages/daemon/src/session.ts` collects each round's `thinking_complete` events, builds the assistant message from them plus the round's text and tool calls, and appends the tool results. Each adapter's request builder runs the history through `sanitizeMessagesForProvider` for its target provider before translating it.
-
-### Testing passback
-
-`test/usability/reasoning-passback.test.ts` covers the round trip: reasoning is captured per adapter, sent back on the next round, persisted to `events.jsonl`, and replayed after a daemon restart. It also covers dropping orphaned thinking and loading legacy events.
+- [Streaming LLM requests (APIs)](../apis/streaming-llm-requests.md)

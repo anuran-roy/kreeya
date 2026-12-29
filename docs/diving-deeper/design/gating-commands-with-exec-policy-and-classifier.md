@@ -40,21 +40,8 @@ Requiring users to launch a second daemon before running `kreeya` causes every s
 
 `rootServices.classifierMode` accepts `'off'`, `'shadow'`, or `'enforce'`. Because it lives under `rootServices`, untrusted repository configs cannot weaken it. In `shadow` mode, `ExecPolicyService` calls `kreeya-classifier`, logs `{ command, risk, category, confidence, reason, latencyMs, modelId }` to `events.jsonl`, and still returns `ask`. Switch modes at runtime with `/classifier <status|off|shadow|enforce>` or in Settings (`Ctrl+,` → `3:Security`).
 
-## API walkthrough
+## Related
 
-### Evaluating a shell request (`ExecPolicyService`)
-
-`ExecPolicyService.evaluate(req)` executes four stages in order:
-
-1. **Synchronous gate:** Returns `deny` if `latchClosedSync(reason)` has closed the gate.
-2. **Static rules:** Matches `security.hardDeny` (`deny`) and `security.askCheckpoints` (`ask`).
-3. **Circuit breaker:** Returns `ask` if `consecutiveBlocks >= maxConsecutiveBlocks` (default 3) or root `sessionBlocks >= maxSessionBlocks` (default 20).
-4. **Classifier UDS call:** Queries `classifier.sock` and respects `classifierMode`.
-
-### Connecting or replacing the classifier backend (`RiskScorer`)
-
-Three integration paths share the same JSON-over-UDS contract on `rootServices.classifierSocket`:
-
-1. **Built-in default (zero setup):** `kreeya` and `kreeyad` auto-start `HeuristicRiskScorer` when no external listener answers on `classifier.sock`.
-2. **Local OpenAI-compatible guard model (`LlamaServerScorer`):** Set `KREEYA_CLASSIFIER_URL` (for example `http://127.0.0.1:8787`), `KREEYA_CLASSIFIER_MODEL`, and optional `KREEYA_CLASSIFIER_API_KEY`. Both standalone `kreeya-classifier` and auto-started embedded classifiers pick up these variables and send strict `json_schema` scoring requests to `/v1/chat/completions`.
-3. **Custom classifier daemon:** Implement `RiskScorer` (`modelId`, `warmup()`, `score(req, signal)`, `health()`) and pass it to `startClassifierDaemon({ riskScorer })`, or run any external UDS server on `rootServices.classifierSocket` that handles `{"op":"health"}` and `ClassifierRequestSchema` payloads.
+- [Running sandboxed commands (APIs)](../apis/running-sandboxed-commands.md)
+- [Replacing the classifier backend](../extending/replacing-the-classifier-backend.md)
+- [Confining shell commands with nono](./confining-shell-commands-with-nono.md)

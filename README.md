@@ -60,7 +60,7 @@ The above choices result in some interesting quirks:
 ### No long and illegible terminal commands
 Which is good for most cases, but might backfire in case you want to use something like  `aws sts get-caller-identity ...` . You're better off doing it manually (again, my opinion)
 
-You can change this by [**changing the classifier**](docs/diving-deeper/gating-commands-with-exec-policy-and-classifier.md) though (staying true to the hacker spirit!)
+You can change this by [**changing the classifier**](docs/diving-deeper/design/gating-commands-with-exec-policy-and-classifier.md) though (staying true to the hacker spirit!)
 
 ### Worktree-based edits instead of in-place edits
 Kreeya edits everything in git worktrees, so that they are tractable. This means that instead of in-place edits, you need to get used to worktrees, which is more reliable (again, IMHO).

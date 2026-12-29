@@ -1,4 +1,4 @@
-# Extending the OpenTUI CLI and IPC client
+# Structuring the OpenTUI client
 
 ## Intent
 
@@ -76,23 +76,8 @@ Mouse text selection triggers `copyToClipboard` in `packages/cli/src/tui/clipboa
 
 `@opentui/core` allocates a Zig rendering context. Calling `renderer.destroy()` on `/quit` restores terminal state. Before that, the shutdown path detaches every tab's connection and clears its queue. On launch, `saveTerminalTitle()` pushes the user's terminal title (XTWINOPS `CSI 22;0 t`). While the renderer is running, the title is set to `kreeya` via OSC 0, using `renderer.setTerminalTitle()` so the sequence doesn't interleave with frame output. `restoreTerminalTitle()` pops the saved title only after the alternate screen has been torn down. Meanwhile, `SIGINT`/`SIGTERM` handlers in `packages/cli/src/bin.ts` stop any embedded `KreeyaDaemon` and remove its socket file before exiting.
 
-## API walkthrough
+## Related
 
-### Sending IPC requests (`KreeyaIpcClient`)
-
-```ts
-const client = new KreeyaIpcClient()
-const session = await client.createSession(process.cwd())
-const turn = await client.sendPrompt(session.sessionId, '!git status --short')
-```
-
-### Adding a slash command (`dispatchCliInput`)
-
-Start with an entry in `SLASH_COMMANDS`. That alone adds the command to `/help` and auto-suggest and sets its echo and `/export` behaviour. Then add the handler where the entry says it runs:
-
-- **`daemon`:** register it in `KreeyaDaemon`'s command registry (`reg('<name>', async (args, session) => ...)` in `packages/daemon/src/daemon.ts`), returning `{ kind: 'control', output }` for host-only commands.
-- **`client`:** add a branch in `dispatchCliInput` (`packages/cli/src/commands.ts`) returning `CommandExecutionResult` (`{ output, shouldExit?, state?, pendingSkills?, activeSkills? }`). `launchKreeyaTui` merges any returned `state`, `activeSkills`, or `pendingSkills` into `TuiAppState` and refreshes the header and sidebar immediately.
-
-For a new on/off preference, add the boolean to `UiPreferencesSchema` and an entry to `UI_TOGGLES` instead. The command, handler, and Settings row come from that entry.
-
-Commands that need the raw terminal, like `/edit`, are intercepted in the TUI's `promptInput` ENTER handler before `dispatchCliInput` runs. `/edit` calls `renderer.suspend()`, runs `editInExternalEditor()` from `packages/cli/src/tui/external-editor.ts` (temp file mode `0600`, editor resolved like git: `$VISUAL` then `$EDITOR`), then calls `renderer.resume()` and submits the edited text through the normal prompt path. `dispatchCliInput` only returns a "TUI only" message for `/edit`.
+- [Driving sessions (APIs)](../apis/driving-sessions.md)
+- [Adding slash commands and UI toggles](../extending/adding-slash-commands-and-ui-toggles.md)
+- [Isolating skills and project instructions](./isolating-skills-and-project-instructions.md)

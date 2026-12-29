@@ -44,22 +44,6 @@ Each sub-agent maintains its own `consecutiveBlocks` counter while rolling every
 4. **Severity gating:** Even if the reviewer returns `verdict: 'approve'`, any `blocker` or `major` finding triggers another coder round.
 5. **Warm coder, fresh reviewer:** Round 2+ reuses the coder's worktree to preserve incremental build caches while spawning a fresh `readonly` reviewer with `temperature: 0.1`. Reaching `maxReviewRounds` escalates with `status: 'escalated_max_rounds'` while preserving the frozen git snapshot refs.
 
-## API walkthrough
+## Related
 
-### Spawning a child session (`spawnSubagent`)
-
-```ts
-const res = await spawnSubagent(
-  parentCtx,
-  { sessionId: parentId, rootSessionId: rootId, depth: 0 },
-  frozenParentConfig,
-  { mode: 'readonly', role: 'reviewer', task: 'Audit auth changes' },
-  rootPolicy.createRootBreakerBridge(),
-  activeChildren,
-  { kreeyaHome, repoRoot, runner },
-)
-```
-
-### Invoking the opt-in workflow (`ReviewWorkflowService`)
-
-Register `new ReviewWorkflowService(rootCtx, defaultRunners)` on the daemon root context and call `session.runReviewCycle(spec)` (or send `{ op: 'run_cycle', ... }` over `kreeyad.sock`).
+- [Spawning sub-agents and review cycles (APIs)](../apis/spawning-subagents-and-review-cycles.md)

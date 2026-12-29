@@ -24,7 +24,7 @@ You, at the TUI, are trusted. The host user account is trusted.
 
 ### Splitting the harness into three processes
 
-`kreeyad` holds the keys, the config, and the session state. `kreeya-classifier` scores command risk. `nono` children run shell commands. They talk over Unix sockets in `~/.kreeya/run/` with mode `0600`. `kreeyad` itself is never sandboxed, so it can reach the provider API and write session state, but it never runs model-written code. Every model command crosses into a `nono` child first. See [Confining shell commands with nono](./confining-shell-commands-with-nono.md).
+`kreeyad` holds the keys, the config, and the session state. `kreeya-classifier` scores command risk. `nono` children run shell commands. They talk over Unix sockets in `~/.kreeya/run/` with mode `0600`. `kreeyad` itself is never sandboxed, so it can reach the provider API and write session state, but it never runs model-written code. Every model command crosses into a `nono` child first. See [Confining shell commands with nono](./design/confining-shell-commands-with-nono.md).
 
 ### Granting access from an allow-list
 
@@ -44,15 +44,15 @@ Trust unlocks:
 
 ### Letting repository config only tighten
 
-Config merges from global to repository, and the repository layer can only narrow access. `allowDomains`, `allowRead`, and `allowedPlugins` are intersected with the parent's list. `hardDeny`, `askCheckpoints`, and `blockedPaths` are combined. Timeouts, memory, output caps, and block limits take the lower value. A malicious repository can't open the network, add read paths, or raise limits by committing a config file. See [Merging configuration and propagating control signals](./merging-config-and-propagating-control-signals.md).
+Config merges from global to repository, and the repository layer can only narrow access. `allowDomains`, `allowRead`, and `allowedPlugins` are intersected with the parent's list. `hardDeny`, `askCheckpoints`, and `blockedPaths` are combined. Timeouts, memory, output caps, and block limits take the lower value. A malicious repository can't open the network, add read paths, or raise limits by committing a config file. See [Merging configuration and propagating control signals](./design/merging-config-and-propagating-control-signals.md).
 
 ### Approving commands before they run
 
-Every shell command passes `ExecPolicyService` before it reaches `nono`. `hardDeny` rules refuse, `askCheckpoints` force a prompt, and the classifier scores the rest against the sandbox envelope. A `y`/`s`/`n` dialog, which ignores keys for its first 400 ms, records your answer. Headless runs have no one to ask, so they fail closed unless the command is pre-approved. After repeated blocks, a circuit breaker sends every command to a prompt, even ones the classifier scores low-risk. See [Gating commands with ExecPolicy and the safety classifier](./gating-commands-with-exec-policy-and-classifier.md).
+Every shell command passes `ExecPolicyService` before it reaches `nono`. `hardDeny` rules refuse, `askCheckpoints` force a prompt, and the classifier scores the rest against the sandbox envelope. A `y`/`s`/`n` dialog, which ignores keys for its first 400 ms, records your answer. Headless runs have no one to ask, so they fail closed unless the command is pre-approved. After repeated blocks, a circuit breaker sends every command to a prompt, even ones the classifier scores low-risk. See [Gating commands with ExecPolicy and the safety classifier](./design/gating-commands-with-exec-policy-and-classifier.md).
 
 ### Keeping skills behind a human approval
 
-Skills are instructions the model follows, so a repository could use them to inject a prompt. A skill enters the prompt only after you `/approve` it, which pins a SHA-256 of the whole skill directory. Every read re-hashes the directory and revokes the skill if anything changed. Skill directories are kept out of the worktree, and the sandbox refuses all commands while one is reachable. See [Isolating skills and project instructions](./isolating-skills-and-project-instructions.md).
+Skills are instructions the model follows, so a repository could use them to inject a prompt. A skill enters the prompt only after you `/approve` it, which pins a SHA-256 of the whole skill directory. Every read re-hashes the directory and revokes the skill if anything changed. Skill directories are kept out of the worktree, and the sandbox refuses all commands while one is reachable. See [Isolating skills and project instructions](./design/isolating-skills-and-project-instructions.md).
 
 ### Keeping git and remotes host-owned
 
