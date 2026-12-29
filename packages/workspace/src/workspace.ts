@@ -707,7 +707,7 @@ export async function buildReadOnlyGitView(
   await fs.rm(gitViewDir, { recursive: true, force: true }).catch(() => {})
   await fs.mkdir(gitViewDir, { recursive: true, mode: 0o700 })
 
-  for (const name of ['objects', 'refs', 'packed-refs', 'HEAD']) {
+  for (const name of ['objects', 'refs', 'packed-refs', 'HEAD', 'info']) {
     const src = path.join(parentGitDir, name)
     const exists = await fs.lstat(src).then(() => true).catch(() => false)
     if (!exists) continue
@@ -886,10 +886,29 @@ async function collectHostNodeModulesPaths(repoRoot: string): Promise<Array<{ re
 }
 
 /**
+ * Ensures `node_modules` (without a trailing slash) is listed in `<gitDir>/info/exclude`.
+ * A `.gitignore` entry of `node_modules/` only matches directories, not the symlinks Kreeya
+ * creates when hydrating worktrees, which otherwise show up as untracked in `git status`.
+ */
+async function ensureNodeModulesExcluded(gitDir: string): Promise<void> {
+  const excludePath = path.join(gitDir, 'info', 'exclude')
+  await fs.mkdir(path.dirname(excludePath), { recursive: true })
+  const existing = await fs.readFile(excludePath, 'utf8').catch(() => '')
+  const lines = existing.split(/\r?\n/).map((l) => l.trim())
+  if (lines.includes('node_modules')) return
+  const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : ''
+  await fs.appendFile(excludePath, `${prefix}node_modules\n`, 'utf8')
+}
+
+/**
  * Copies ignored/local files listed in `<repoRoot>/.worktreeinclude` (e.g. `.env`, `.npmrc`)
  * into a freshly provisioned worktree, rejecting path traversal, escaping symlinks, and `.git*`.
  */
-async function hydrateWorktreeExtras(repoRoot: string, worktreePath: string): Promise<string[]> {
+async function hydrateWorktreeExtras(
+  repoRoot: string,
+  worktreePath: string,
+  parentGitDir?: string,
+): Promise<string[]> {
   const extraReadPaths: string[] = []
   const canonicalRepo = await fs.realpath(repoRoot).catch(() => path.resolve(repoRoot))
 
@@ -926,6 +945,7 @@ async function hydrateWorktreeExtras(repoRoot: string, worktreePath: string): Pr
 
   // 2. Link host repo root & workspace package node_modules into the worktree and mount each read-only in nono
   const hostNodeModules = await collectHostNodeModulesPaths(repoRoot)
+  let linkedAnyNodeModules = false
   for (const { relPkg, realNm } of hostNodeModules) {
     extraReadPaths.push(realNm)
     const wtPkgDir = relPkg ? path.join(worktreePath, relPkg) : worktreePath
@@ -935,7 +955,11 @@ async function hydrateWorktreeExtras(repoRoot: string, worktreePath: string): Pr
     const wtHasNodeModules = await fs.lstat(wtNodeModules).then(() => true).catch(() => false)
     if (!wtHasNodeModules) {
       await fs.symlink(realNm, wtNodeModules, 'dir').catch(() => {})
+      linkedAnyNodeModules = true
     }
+  }
+  if (linkedAnyNodeModules && parentGitDir) {
+    await ensureNodeModulesExcluded(parentGitDir).catch(() => {})
   }
 
   return extraReadPaths
@@ -1040,7 +1064,7 @@ export class WorkspaceService extends Service {
       extraReadPaths.push(...hostNodeModules.map((h) => h.realNm))
     } else if (opts.existingWorktreePath) {
       worktreePath = opts.existingWorktreePath
-      extraReadPaths = await hydrateWorktreeExtras(opts.repoRoot, worktreePath)
+      extraReadPaths = await hydrateWorktreeExtras(opts.repoRoot, worktreePath, parentGitDir)
       const existingBr = await runHardenedGit(worktreePath, [
         'symbolic-ref',
         '--short',
@@ -1078,7 +1102,7 @@ export class WorkspaceService extends Service {
       } else {
         await runHardenedGit(opts.repoRoot, ['worktree', 'add', '--detach', worktreePath, ref])
       }
-      extraReadPaths = await hydrateWorktreeExtras(opts.repoRoot, worktreePath)
+      extraReadPaths = await hydrateWorktreeExtras(opts.repoRoot, worktreePath, parentGitDir)
     }
 
     const { stdout: wtGitDirRaw } = await runHardenedGit(worktreePath, ['rev-parse', '--git-dir'])

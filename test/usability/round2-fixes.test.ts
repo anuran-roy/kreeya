@@ -1,0 +1,94 @@
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { Context } from 'cordis'
+import { CheckpointManager } from '@kreeya/daemon'
+import { KreeyaConfigSchema } from '@kreeya/protocol'
+import { SessionToolsService } from '@kreeya/tools'
+import { runHardenedGit, runHardenedWorktreeGit, WorkspaceService } from '@kreeya/workspace'
+
+async function initPnpmMonorepo(): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-r2-mono-'))
+  await fs.mkdir(path.join(dir, 'packages/app'), { recursive: true })
+  await fs.writeFile(path.join(dir, '.gitignore'), 'node_modules/\n', 'utf8')
+  await fs.writeFile(path.join(dir, 'pnpm-workspace.yaml'), 'packages:\n  - "packages/*"\n', 'utf8')
+  await fs.writeFile(path.join(dir, 'packages/app/index.ts'), 'export const app = 1\n', 'utf8')
+  await runHardenedGit(dir, ['init'])
+  await runHardenedGit(dir, ['add', '.'])
+  await runHardenedGit(dir, ['commit', '-m', 'init'], {
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 'test@local',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 'test@local',
+  })
+  // Host-installed dependencies (gitignored via node_modules/)
+  await fs.mkdir(path.join(dir, 'node_modules/zod'), { recursive: true })
+  await fs.writeFile(path.join(dir, 'node_modules/zod/index.d.ts'), 'export type ZodType = unknown\n', 'utf8')
+  await fs.mkdir(path.join(dir, 'packages/app/node_modules/left-pad'), { recursive: true })
+  await fs.writeFile(
+    path.join(dir, 'packages/app/node_modules/left-pad/index.js'),
+    'module.exports = (s) => s\n',
+    'utf8',
+  )
+  return dir
+}
+
+describe('Round 2 fixes', () => {
+  const cleanups: Array<() => Promise<void>> = []
+
+  afterEach(async () => {
+    for (const fn of cleanups.splice(0).reverse()) {
+      await fn()
+    }
+  })
+
+  it('Item 1: excludes nested node_modules symlinks from checkpoint, snapshot, and commit trees with clean git status', async () => {
+    const repo = await initPnpmMonorepo()
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-r2-home-'))
+    const ctx = new Context()
+    cleanups.push(async () => {
+      await fs.rm(home, { recursive: true, force: true })
+      await fs.rm(repo, { recursive: true, force: true })
+    })
+
+    const ws = await WorkspaceService.provision(ctx, {
+      kreeyaHome: home,
+      sessionId: 'r2-item1',
+      repoRoot: repo,
+      mode: 'root',
+    })
+    cleanups.push(async () => {
+      await ws.cleanup().catch(() => {})
+    })
+
+    const tools = new SessionToolsService(ctx, {
+      readOnly: false,
+      getTurnConfig: () => KreeyaConfigSchema.parse({}),
+    })
+    const checkpoints = new CheckpointManager('r2-item1', ws.paths.worktreePath, ws.paths.worktreeGitDir)
+
+    // Clean git status before any edits despite hydrated node_modules symlinks
+    expect((await tools.gitStatus()).trim()).toBe('')
+
+    await fs.writeFile(path.join(ws.paths.worktreePath, 'packages/app/index.ts'), 'export const app = 2\n', 'utf8')
+
+    const cp = await checkpoints.createCheckpoint(1)
+    const snapSha = await tools.gitSnapshotCommit(ws.paths.worktreePath, 'refs/kreeya/snapshots/r2-1')
+    const commit = await tools.gitCommit('update app')
+
+    // Clean git status after commit
+    expect((await tools.gitStatus()).trim()).toBe('')
+
+    for (const sha of [cp.sha, snapSha, commit.sha]) {
+      const { stdout: tree } = await runHardenedWorktreeGit(
+        ws.paths.worktreeGitDir,
+        ws.paths.worktreePath,
+        ['ls-tree', '-r', '--name-only', sha],
+      )
+      const entries = tree.split('\n').map((l) => l.trim()).filter(Boolean)
+      expect(entries.some((e) => e === 'node_modules' || e.endsWith('/node_modules'))).toBe(false)
+      expect(entries).toContain('packages/app/index.ts')
+    }
+  })
+})

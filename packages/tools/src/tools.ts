@@ -291,12 +291,28 @@ export class SessionToolsService extends Service {
     return stdout
   }
 
+  private async unstageNodeModules(cwd: string): Promise<void> {
+    await this.runWtGit(cwd, ['reset', '-q', '--', 'node_modules']).catch(() => {})
+    try {
+      const { stdout: staged } = await this.runWtGit(cwd, ['diff', '--cached', '--name-only'])
+      const nmPaths = staged
+        .split('\n')
+        .map((s) => s.trim())
+        .filter((p) => p === 'node_modules' || p.endsWith('/node_modules'))
+      if (nmPaths.length > 0) {
+        await this.runWtGit(cwd, ['reset', '-q', '--', ...nmPaths]).catch(() => {})
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
   async gitSnapshotCommit(worktreePath: string, refName: string): Promise<string> {
     if (this.opts.readOnly) {
       throw new Error('Mutating git tools are stripped in readonly mode')
     }
     await this.runWtGit(worktreePath, ['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS])
-    await this.runWtGit(worktreePath, ['reset', '-q', '--', 'node_modules']).catch(() => {})
+    await this.unstageNodeModules(worktreePath)
     const { stdout: treeSha } = await this.runWtGit(worktreePath, ['write-tree'])
     const { stdout: parentSha } = await this.runWtGit(worktreePath, ['rev-parse', 'HEAD'])
     const { stdout: commitSha } = await this.runWtGit(
@@ -322,20 +338,7 @@ export class SessionToolsService extends Service {
       throw new Error('Mutating git tools are stripped in readonly mode')
     }
     await this.runWtGit(cwd, ['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS])
-    await this.runWtGit(cwd, ['reset', '-q', '--', 'node_modules']).catch(() => {})
-    // Also unstage any symlinked workspace package node_modules
-    try {
-      const { stdout: staged } = await this.runWtGit(cwd, ['diff', '--cached', '--name-only'])
-      const nmPaths = staged
-        .split('\n')
-        .map((s) => s.trim())
-        .filter((p) => p === 'node_modules' || p.endsWith('/node_modules'))
-      if (nmPaths.length > 0) {
-        await this.runWtGit(cwd, ['reset', '-q', '--', ...nmPaths]).catch(() => {})
-      }
-    } catch {
-      // Ignore
-    }
+    await this.unstageNodeModules(cwd)
 
     // Use the user's configured git name and email from the host repo/global config
     const repoRoot = this.ctx.workspace.paths.repoRoot
