@@ -410,8 +410,13 @@ export function detectToolchainReadPaths(): string[] {
 
 const SYSTEM_PREFIXES = new Set(['/', '/usr', '/usr/local', '/bin', '/sbin'])
 
-/** C headers that cgo, cc-based build scripts and native extensions compile against. */
-export const SYSTEM_HEADER_DIRS = ['/usr/include', '/usr/local/include'] as const
+/** C headers and GCC/linker helper dirs (collect2, cc1) that cgo, cargo, and native builds need. */
+export const SYSTEM_HEADER_DIRS = [
+  '/usr/include',
+  '/usr/local/include',
+  '/usr/libexec/gcc',
+  '/usr/lib/gcc',
+] as const
 
 /**
  * Language toolchains the sandboxed shell may read and execute (never write), granted only in a
