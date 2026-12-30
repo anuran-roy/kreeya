@@ -170,6 +170,7 @@ export function formatHeaderSummary(
     nonoInstalled?: boolean
     nonoVersion?: string
     memoryCap?: 'cgroup' | 'rss-watchdog' | 'unsupported'
+    trusted?: boolean
     classifierMode?: string
   },
 ): string {
@@ -188,6 +189,7 @@ export function formatHeaderSummary(
       : opts?.memoryCap === 'unsupported'
         ? ['mem:unsupported']
         : []),
+    opts?.trusted ? 'trusted' : 'untrusted',
     `cls:${opts?.classifierMode ?? DEFAULT_CLASSIFIER_MODE}`,
   ]
   if (pendingCount > 0) {
@@ -265,6 +267,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let activeNonoInstalled: boolean | undefined = undefined
   let activeNonoVersion: string | undefined = undefined
   let activeMemoryCap: 'cgroup' | 'rss-watchdog' | 'unsupported' | undefined = undefined
+  let activeTrusted = false
 
   let activeTheme: KreeyaTheme = await resolveEffectiveTheme({
     ui: activeUiPrefs,
@@ -410,7 +413,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       appState.session,
       appState.activeSkills.length,
       appState.pendingSkills.length,
-      { netBlocked: activeNetBlocked, classifierMode: activeClassifierMode },
+      { netBlocked: activeNetBlocked, trusted: activeTrusted, classifierMode: activeClassifierMode },
     ),
     fg: activeTheme.colors.accent,
   })
@@ -950,6 +953,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       nonoInstalled: activeNonoInstalled,
       nonoVersion: activeNonoVersion,
       memoryCap: activeMemoryCap,
+      trusted: activeTrusted,
       classifierMode: activeClassifierMode,
       activeSkillsCount: appState.activeSkills.length,
       pendingSkillsCount: appState.pendingSkills.length,
@@ -1788,6 +1792,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     activeNonoInstalled = ev.securitySummary.nonoInstalled
     activeNonoVersion = ev.securitySummary.nonoVersion
     activeMemoryCap = ev.securitySummary.memoryCap
+    if (typeof ev.securitySummary.trusted === 'boolean') {
+      activeTrusted = ev.securitySummary.trusted
+    }
     if (
       ev.securitySummary.classifierMode === 'off' ||
       ev.securitySummary.classifierMode === 'shadow' ||

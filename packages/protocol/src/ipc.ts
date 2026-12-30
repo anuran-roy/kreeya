@@ -198,6 +198,7 @@ export const DaemonPushEventSchema = z.discriminatedUnion('event', [
       nonoInstalled: z.boolean().optional(),
       nonoVersion: z.string().optional(),
       memoryCap: z.enum(['cgroup', 'rss-watchdog', 'unsupported']).optional(),
+      trusted: z.boolean().optional(),
       classifierMode: z.string(),
       consecutiveBlocks: z.number(),
       sessionBlocks: z.number(),

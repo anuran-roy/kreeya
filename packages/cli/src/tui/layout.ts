@@ -158,6 +158,7 @@ export function formatResponsiveTopBar(params: {
   nonoInstalled?: boolean
   nonoVersion?: string
   memoryCap?: 'cgroup' | 'rss-watchdog' | 'unsupported'
+  trusted?: boolean
   classifierMode?: string
   activeSkillsCount: number
   pendingSkillsCount: number
@@ -193,6 +194,7 @@ export function formatResponsiveTopBar(params: {
     } else if (params.memoryCap === 'unsupported') {
       rightParts.push('mem:unsupported')
     }
+    rightParts.push(params.trusted ? 'trusted' : 'untrusted')
     rightParts.push(`cls:${params.classifierMode ?? DEFAULT_CLASSIFIER_MODE}`)
   }
 

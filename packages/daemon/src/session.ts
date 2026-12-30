@@ -2416,6 +2416,10 @@ export class ManagedSession {
    * the user must explicitly run `/trust` for this session and base commit.
    */
   async isEffectiveTrusted(): Promise<boolean> {
+    return this.isEffectiveTrustedSync()
+  }
+
+  isEffectiveTrustedSync(): boolean {
     if (this.ephemeralTrust) {
       return true
     }
@@ -2423,7 +2427,7 @@ export class ManagedSession {
       return this.state.trustedCommit === this.workspace.paths.baseSha
     }
     return this.sessionCtx.config
-      ? this.sessionCtx.config.isTrustedRepo(this.workspace.paths.repoRoot)
+      ? this.sessionCtx.config.isTrustedRepoSync(this.workspace.paths.repoRoot)
       : false
   }
 
