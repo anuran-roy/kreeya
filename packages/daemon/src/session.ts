@@ -739,7 +739,8 @@ async function executeLlmToolCall(
         )
         const shown = matches
           .slice(0, 100)
-          .map((m) => `${m.file}:${m.line}: ${m.text}`)
+          // Cut long lines (minified or generated files): 100 uncut matches once made a 17 MB request
+          .map((m) => `${m.file}:${m.line}: ${m.text.length > 300 ? `${m.text.slice(0, 300)}… [line cut at 300 chars]` : m.text}`)
           .join('\n')
         const text =
           matches.length > 100
