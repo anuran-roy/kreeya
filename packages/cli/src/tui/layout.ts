@@ -154,7 +154,7 @@ export function formatResponsiveTopBar(params: {
   netBlocked: boolean
   nonoInstalled?: boolean
   nonoVersion?: string
-  memoryCap?: 'cgroup' | 'rlimit' | 'unsupported'
+  memoryCap?: 'cgroup' | 'rss-watchdog' | 'unsupported'
   classifierMode: string
   activeSkillsCount: number
   pendingSkillsCount: number
@@ -185,7 +185,9 @@ export function formatResponsiveTopBar(params: {
       const ver = params.nonoVersion ? `v${params.nonoVersion}:` : ''
       rightParts.push(`nono:${ver}${params.netBlocked ? 'net-off' : 'net-allow'}`)
     }
-    if (params.memoryCap === 'unsupported') {
+    if (params.memoryCap === 'rss-watchdog') {
+      rightParts.push('mem:watchdog')
+    } else if (params.memoryCap === 'unsupported') {
       rightParts.push('mem:unsupported')
     }
     rightParts.push(`cls:${params.classifierMode}`)

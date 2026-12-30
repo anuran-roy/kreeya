@@ -168,7 +168,7 @@ export function formatHeaderSummary(
     netBlocked?: boolean
     nonoInstalled?: boolean
     nonoVersion?: string
-    memoryCap?: 'cgroup' | 'rlimit' | 'unsupported'
+    memoryCap?: 'cgroup' | 'rss-watchdog' | 'unsupported'
     classifierMode?: string
   },
 ): string {
@@ -182,7 +182,11 @@ export function formatHeaderSummary(
     'kreeya',
     `session:${state.sessionId}`,
     sandboxBadge,
-    ...(opts?.memoryCap === 'unsupported' ? ['mem:unsupported'] : []),
+    ...(opts?.memoryCap === 'rss-watchdog'
+      ? ['mem:watchdog']
+      : opts?.memoryCap === 'unsupported'
+        ? ['mem:unsupported']
+        : []),
     `cls:${opts?.classifierMode ?? 'enforce'}`,
   ]
   if (pendingCount > 0) {
@@ -259,7 +263,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let activeNetBlocked = false
   let activeNonoInstalled: boolean | undefined = undefined
   let activeNonoVersion: string | undefined = undefined
-  let activeMemoryCap: 'cgroup' | 'rlimit' | 'unsupported' | undefined = undefined
+  let activeMemoryCap: 'cgroup' | 'rss-watchdog' | 'unsupported' | undefined = undefined
 
   let activeTheme: KreeyaTheme = await resolveEffectiveTheme({
     ui: activeUiPrefs,

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto'
-import { ChildProcess, execFileSync, spawn } from 'node:child_process'
+import { ChildProcess, execFile, execFileSync, spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -45,11 +45,17 @@ export interface ExecResult {
   stderr: string
   timedOut: boolean
   aborted: boolean
+  /** True when the host-side RSS watchdog killed the process tree for exceeding memoryLimitMb. */
+  memoryExceeded?: boolean
 }
 
 export interface NonoCliSandboxOptions {
   nonoBin?: string
   supportsMemoryFlag?: boolean
+  /** Override `ps` binary path for the host-side RSS watchdog (default: `'ps'`). */
+  psBin?: string
+  /** Override polling interval in ms for the host-side RSS watchdog (default: `250`). */
+  rssPollIntervalMs?: number
 }
 
 function createNoTmpNonoProfile(isLinux: boolean): string {
@@ -167,9 +173,20 @@ export function buildNonoArgs(
 
   // Wrap shell execution via argv inside nono so host never parses the command string.
   // Enable pipefail when supported so failed pipeline stages are never hidden.
-  // Note: we intentionally do NOT fall back to `ulimit -v` (RLIMIT_AS) when cgroup v2 is
-  // unavailable because Node/V8 reserves >2 GiB virtual address space and would crash; instead
-  // `probe.memoryCap` reports `'unsupported'` and the TUI status strip surfaces `mem:unsupported`.
+  //
+  // Why we do NOT fall back to `ulimit` / `rlimit` when cgroup v2 is unavailable (macOS or
+  // Linux containers without a delegated cgroup v2 subtree):
+  //   - `RLIMIT_RSS` (`ulimit -m`) is ignored by macOS (XNU) and modern Linux kernels.
+  //   - `RLIMIT_DATA` (`ulimit -d`) does not cover `mmap()` allocations used by V8, Rust, Go,
+  //     and modern allocators.
+  //   - `RLIMIT_AS` (`ulimit -v`) caps virtual address space rather than resident memory and
+  //     crashes Node/V8 and Go runtimes that reserve >2 GiB of virtual address space upfront.
+  //   - macOS's `memorystatus_control` (jetsam) requires private entitlements unavailable to
+  //     unprivileged user processes.
+  //
+  // Instead, `NonoCliSandbox.run()` enforces `memoryLimitMb` via a host-side RSS watchdog that
+  // polls the child process tree's aggregate RSS and SIGKILLs the process group if it exceeds
+  // the limit (`probe.memoryCap === 'rss-watchdog'`, surfaced as `mem:watchdog` in the TUI).
   const shellBin = fs.existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh'
   const wrappedCommand = `set -o pipefail 2>/dev/null || true\n${spec.command}`
   args.push('--', '/usr/bin/env', `HOME=${spec.scratchRoot}`, shellBin, '-c', wrappedCommand)
@@ -197,13 +214,114 @@ export function reachableSkillDirs(worktreeDir: string): string[] {
   return found
 }
 
-export type MemoryCapBackend = 'cgroup' | 'rlimit' | 'unsupported'
+/**
+ * Active memory enforcement backend for sandboxed shell commands:
+ * - `'cgroup'`: Kernel-enforced Linux cgroup v2 limit via `nono --memory`.
+ * - `'rss-watchdog'`: Host-side polling watchdog summing aggregate RSS across the child process
+ *   tree (used on macOS, where `nono --memory` is unavailable, and on Linux containers without
+ *   a delegated cgroup v2 subtree). This is a soft cap: a rapid allocation spike can briefly
+ *   overshoot between poll ticks before the process group is reaped with SIGKILL.
+ * - `'unsupported'`: Neither cgroup v2 nor `ps` is available; only wall-clock timeout and output
+ *   byte caps apply.
+ */
+export type MemoryCapBackend = 'cgroup' | 'rss-watchdog' | 'unsupported'
 
 export interface NonoProbeResult {
   installed: boolean
   version?: string
   binary: string
   memoryCap?: MemoryCapBackend
+}
+
+/**
+ * Parses POSIX `ps -eo pid=,ppid=,pgid=,rss=` output and returns the aggregate resident memory
+ * (in KiB) and PIDs belonging to `rootPid`'s process tree. Takes the union of:
+ *   1. All processes with `pgid === rootPid` (catches children reparented to PID 1).
+ *   2. All descendants reachable from `rootPid` via `ppid` (catches grandchildren that call
+ *      `setsid()` to leave the original process group).
+ */
+export function parseProcessTreeRssKb(
+  psOutput: string,
+  rootPid: number,
+): { totalRssKb: number; pids: number[] } {
+  const byPid = new Map<number, { ppid: number; pgid: number; rssKb: number }>()
+  const childrenByPpid = new Map<number, number[]>()
+
+  for (const line of psOutput.split('\n')) {
+    const parts = line.trim().split(/\s+/)
+    if (parts.length < 4) continue
+    const pid = Number.parseInt(parts[0], 10)
+    const ppid = Number.parseInt(parts[1], 10)
+    const pgid = Number.parseInt(parts[2], 10)
+    const rssKb = Number.parseInt(parts[3], 10)
+    if (!Number.isFinite(pid) || !Number.isFinite(ppid) || !Number.isFinite(pgid) || !Number.isFinite(rssKb)) {
+      continue
+    }
+    byPid.set(pid, { ppid, pgid, rssKb })
+    let list = childrenByPpid.get(ppid)
+    if (!list) {
+      list = []
+      childrenByPpid.set(ppid, list)
+    }
+    list.push(pid)
+  }
+
+  const matched = new Set<number>()
+  const queue: number[] = []
+  const enqueue = (pid: number) => {
+    if (matched.has(pid)) return
+    matched.add(pid)
+    queue.push(pid)
+  }
+
+  if (byPid.has(rootPid)) enqueue(rootPid)
+  for (const [pid, info] of byPid) {
+    if (info.pgid === rootPid) enqueue(pid)
+  }
+  while (queue.length > 0) {
+    const cur = queue.shift()!
+    for (const childPid of childrenByPpid.get(cur) ?? []) {
+      enqueue(childPid)
+    }
+  }
+
+  let totalRssKb = 0
+  for (const pid of matched) {
+    totalRssKb += byPid.get(pid)?.rssKb ?? 0
+  }
+  return { totalRssKb, pids: [...matched] }
+}
+
+function probePsAvailable(psBin: string): boolean {
+  try {
+    execFileSync(psBin, ['-eo', 'pid=,ppid=,pgid=,rss='], {
+      timeout: 2_000,
+      stdio: 'ignore',
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+function measureProcessTreeRssKb(
+  rootPid: number,
+  psBin: string,
+): Promise<{ totalRssKb: number; pids: number[] } | null> {
+  return new Promise((resolve) => {
+    execFile(
+      psBin,
+      ['-eo', 'pid=,ppid=,pgid=,rss='],
+      { encoding: 'utf8', timeout: 2_000, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err) {
+          resolve(null)
+          return
+        }
+        resolve(parseProcessTreeRssKb(stdout, rootPid))
+      },
+    )
+  })
 }
 
 export function probeNonoBinary(nonoBin = 'nono'): NonoProbeResult {
@@ -386,6 +504,8 @@ export class NonoCliSandbox extends Service {
   private readonly isLinux = process.platform === 'linux'
   private readonly activeBySession = new Map<string, Set<number>>()
   private readonly nonoBin: string
+  private readonly psBin: string
+  private readonly rssPollIntervalMs: number
   private readonly supportsMemoryFlag: boolean
   private readonly toolchainReadPaths: string[]
   private readonly languageToolchainPaths: string[]
@@ -398,11 +518,17 @@ export class NonoCliSandbox extends Service {
       throw new Error(`kreeya supports Linux and macOS only (got ${process.platform})`)
     }
     this.nonoBin = opts.nonoBin ?? 'nono'
+    this.psBin = opts.psBin ?? 'ps'
+    this.rssPollIntervalMs = Math.max(25, opts.rssPollIntervalMs ?? 250)
     this.probe = probeNonoBinary(this.nonoBin)
     this.supportsMemoryFlag =
       opts.supportsMemoryFlag ??
       (this.isLinux && this.probe.installed ? probeNonoSupportsMemoryFlag(this.nonoBin) : false)
-    this.probe.memoryCap = this.supportsMemoryFlag ? 'cgroup' : 'unsupported'
+    this.probe.memoryCap = this.supportsMemoryFlag
+      ? 'cgroup'
+      : probePsAvailable(this.psBin)
+        ? 'rss-watchdog'
+        : 'unsupported'
     this.toolchainReadPaths = detectToolchainReadPaths()
     this.languageToolchainPaths = detectLanguageToolchainPaths()
     this.profilePath = this.probe.installed ? createNoTmpNonoProfile(this.isLinux) : undefined
@@ -526,11 +652,21 @@ export class NonoCliSandbox extends Service {
       let stderr = ''
       let timedOut = false
       let aborted = false
+      let memoryExceeded = false
+      let finished = false
+      let rssTimer: NodeJS.Timeout | undefined
 
-      const reap = () => {
+      const reap = (extraPids: number[] = []) => {
         if (child.pid) {
           try {
             process.kill(-child.pid, 'SIGKILL')
+          } catch {
+            // Process already exited
+          }
+        }
+        for (const pid of extraPids) {
+          try {
+            process.kill(pid, 'SIGKILL')
           } catch {
             // Process already exited
           }
@@ -560,8 +696,37 @@ export class NonoCliSandbox extends Service {
         reap()
       }, spec.timeoutMs)
 
+      // Host-side RSS watchdog fallback when Linux cgroup v2 (`nono --memory`) is unavailable.
+      // Polls aggregate resident memory across the child's process group and descendant tree;
+      // uses chained setTimeout (not setInterval) so slow `ps` invocations never pile up.
+      const useRssWatchdog =
+        this.probe.memoryCap === 'rss-watchdog' && spec.memoryLimitMb > 0 && Boolean(child.pid)
+      const limitKb = spec.memoryLimitMb * 1024
+      const scheduleRssPoll = () => {
+        if (!useRssWatchdog || finished || timedOut || aborted || memoryExceeded || !child.pid) {
+          return
+        }
+        rssTimer = setTimeout(async () => {
+          if (finished || timedOut || aborted || memoryExceeded || !child.pid) return
+          const sample = await measureProcessTreeRssKb(child.pid, this.psBin)
+          if (finished || timedOut || aborted || memoryExceeded) return
+          if (sample && sample.totalRssKb > limitKb) {
+            memoryExceeded = true
+            const rssMb = Math.round(sample.totalRssKb / 1024)
+            stderr += `\n[sandbox:memory] Process tree killed: resident memory (${rssMb} MiB) exceeded security.memoryLimitMb (${spec.memoryLimitMb} MiB) [rss-watchdog]\n`
+            reap(sample.pids)
+            return
+          }
+          scheduleRssPoll()
+        }, this.rssPollIntervalMs)
+        rssTimer.unref?.()
+      }
+      scheduleRssPoll()
+
       const cleanup = () => {
+        finished = true
         clearTimeout(timer)
+        if (rssTimer) clearTimeout(rssTimer)
         spec.signal?.removeEventListener('abort', onAbort)
         if (child.pid) {
           const set = this.activeBySession.get(spec.sessionId)
@@ -577,7 +742,14 @@ export class NonoCliSandbox extends Service {
 
       child.on('close', (code) => {
         cleanup()
-        resolve({ code, stdout, stderr, timedOut, aborted })
+        resolve({
+          code,
+          stdout,
+          stderr,
+          timedOut,
+          aborted,
+          ...(memoryExceeded ? { memoryExceeded: true } : {}),
+        })
       })
     })
   }

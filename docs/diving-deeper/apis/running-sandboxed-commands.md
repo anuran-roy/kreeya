@@ -15,7 +15,7 @@ A shell request passes two services in order. `ExecPolicyService` decides whethe
 
 ## Building sandbox arguments (`buildNonoArgs`)
 
-`buildNonoArgs(spec, { isLinux, supportsMemoryFlag, profilePath })` translates a `NonoShellSpec` into an `argv` array. On Linux it appends `--memory <memoryLimitMb>M` when cgroup v2 memory enforcement is supported. On macOS it relies on the host supervisor's timeout, output byte cap, and `-pid` reaping. Without cgroup v2 memory support, it adds no fallback. `ulimit -v` would crash Node, because V8 reserves more than 2 GiB of address space. `probe.memoryCap` reports `'unsupported'` instead, and the status strip shows `mem:unsupported`.
+`buildNonoArgs(spec, { isLinux, supportsMemoryFlag, profilePath })` translates a `NonoShellSpec` into an `argv` array. On Linux it appends `--memory <memoryLimitMb>M` when cgroup v2 memory enforcement is supported (`probe.memoryCap === 'cgroup'`). On macOS and Linux containers without cgroup v2 memory delegation, `buildNonoArgs` adds no `ulimit` fallback—`RLIMIT_RSS` is ignored by XNU and modern Linux, `RLIMIT_DATA` misses `mmap()`, and `RLIMIT_AS` (`ulimit -v`) crashes Node/V8 because V8 reserves more than 2 GiB of virtual address space. Instead, `NonoCliSandbox.run()` enforces `memoryLimitMb` via a host-side RSS watchdog (`probe.memoryCap === 'rss-watchdog'`, shown as `mem:watchdog` in the status strip) that polls aggregate resident memory across the process tree and `SIGKILL`s it with `memoryExceeded: true` if it exceeds the cap. If neither cgroup v2 nor `ps` is available, `probe.memoryCap` reports `'unsupported'` (`mem:unsupported`).
 
 ## Executing and reaping commands (`NonoCliSandbox`)
 
