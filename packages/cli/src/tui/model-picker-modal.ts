@@ -51,13 +51,18 @@ export class ModelPickerController {
   readonly openedFromSettings: boolean
 
   private entries: ModelPickerEntry[]
+  private configuredProviders = new Set<string>()
 
   constructor(opts: {
     activeModel?: string
     openedFromSettings?: boolean
     initialModels?: ModelPickerEntry[]
+    configuredProviders?: readonly string[]
   } = {}) {
     this.openedFromSettings = Boolean(opts.openedFromSettings)
+    if (opts.configuredProviders) {
+      this.configuredProviders = new Set(opts.configuredProviders)
+    }
     this.entries =
       opts.initialModels ??
       BUILTIN_MODEL_CATALOG.map((m) => toEntry(m, 'builtin'))
@@ -66,6 +71,11 @@ export class ModelPickerController {
       const idx = this.getFilteredEntries().findIndex((e) => e.id === opts.activeModel)
       if (idx >= 0) this.selectedIndex = idx
     }
+  }
+
+  setConfiguredProviders(providers: readonly string[]) {
+    this.configuredProviders = new Set(providers)
+    this.clampSelection()
   }
 
   replaceProviderModels(
@@ -109,13 +119,38 @@ export class ModelPickerController {
         : this.entries.filter((e) => e.provider === this.providerFilter)
 
     const q = this.query.trim().toLowerCase()
-    if (!q) return byProvider
+    const matched = !q
+      ? byProvider
+      : (() => {
+          const tokens = q.split(/\s+/).filter(Boolean)
+          return byProvider.filter((e) => {
+            const haystack = `${e.id} ${e.providerLabel} ${e.shortName}`.toLowerCase()
+            return tokens.every((tok) => haystack.includes(tok))
+          })
+        })()
 
-    const tokens = q.split(/\s+/).filter(Boolean)
-    return byProvider.filter((e) => {
-      const haystack = `${e.id} ${e.providerLabel} ${e.shortName}`.toLowerCase()
-      return tokens.every((tok) => haystack.includes(tok))
-    })
+    // Rank providers the user already holds a key for first, then prefer direct provider
+    // models (e.g. openai/gpt-4.1) over aggregator-prefixed mirrors (openrouter/openai/gpt-4.1).
+    return matched
+      .map((entry, idx) => ({ entry, idx }))
+      .sort((a, b) => {
+        const aConfigured = this.configuredProviders.has(a.entry.provider) ? 0 : 1
+        const bConfigured = this.configuredProviders.has(b.entry.provider) ? 0 : 1
+        if (aConfigured !== bConfigured) return aConfigured - bConfigured
+
+        if (q) {
+          const aExact = a.entry.shortName.toLowerCase() === q ? 0 : 1
+          const bExact = b.entry.shortName.toLowerCase() === q ? 0 : 1
+          if (aExact !== bExact) return aExact - bExact
+        }
+
+        const aDirect = a.entry.shortName.includes('/') ? 1 : 0
+        const bDirect = b.entry.shortName.includes('/') ? 1 : 0
+        if (aDirect !== bDirect) return aDirect - bDirect
+
+        return a.idx - b.idx
+      })
+      .map((item) => item.entry)
   }
 
   private clampSelection() {
@@ -153,7 +188,7 @@ export class ModelPickerController {
     const width = Math.max(44, params.innerWidth ?? 70)
     const maxRows = Math.max(4, params.maxVisibleRows ?? 10)
     const rule = '─'.repeat(Math.min(width, 96))
-    const configuredSet = new Set(params.configuredProviders ?? [])
+    const configuredSet = new Set(params.configuredProviders ?? [...this.configuredProviders])
 
     const pills = truncateToWidth(
       PROVIDER_FILTERS.map((f) => {
@@ -175,17 +210,18 @@ export class ModelPickerController {
     if (filtered.length === 0) {
       rows.push('  (no models match your search — press Backspace or Tab to change provider)')
     } else {
-      const providerCol = 16
-      const nameCol = Math.max(20, width - providerCol - 20)
+      const labelCol = Math.max(28, width - 26)
       for (let i = 0; i < visibleSlice.length; i++) {
         const entry = visibleSlice[i]
         const absIdx = this.scrollOffset + i
         const pointer = absIdx === this.selectedIndex ? '▸' : ' '
-        const activeMark = entry.id === params.activeModel ? '✓ ' : '  '
+        const activeMark = entry.id === params.activeModel ? '✓' : ' '
+        const keyMark = configuredSet.has(entry.provider) ? '★' : ' '
         const ctxTag = `${formatCompactCount(entry.contextWindow)} ctx`
         const liveTag = entry.source === 'live' ? ' · live' : ''
         const thinkTag = entry.supportsThinking ? ' · think' : ''
-        const line = `${pointer} ${activeMark}${padEndToWidth(entry.providerLabel, providerCol)} ${padEndToWidth(entry.shortName, nameCol)} ${ctxTag}${thinkTag}${liveTag}`
+        // Put provider first in the row label (`<provider>/<model>`) so the owning provider is never hidden.
+        const line = `${pointer} ${activeMark}${keyMark} ${padEndToWidth(entry.id, labelCol)} ${ctxTag}${thinkTag}${liveTag}`
         rows.push(truncateToWidth(line, width))
       }
     }

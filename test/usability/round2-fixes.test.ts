@@ -3,7 +3,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from 'cordis'
-import { CheckpointManager, commandMatchesPrefix } from '@kreeya/daemon'
+import {
+  ApprovalBrokerService,
+  CheckpointManager,
+  commandMatchesPrefix,
+  loadProjectAllowlist,
+  saveProjectAllowlistRule,
+} from '@kreeya/daemon'
 import { KreeyaConfigSchema } from '@kreeya/protocol'
 import { buildNonoArgs, NonoCliSandbox, parseProcessTreeRssKb } from '@kreeya/sandbox-nono'
 import { SessionSkillsService } from '@kreeya/skills'
@@ -379,6 +385,44 @@ describe('Round 2 fixes', () => {
     expect(res.timedOut).toBe(false)
     expect(res.stderr).toContain('[sandbox:memory]')
     expect(res.stderr).toContain('[rss-watchdog]')
+  })
+
+  it('Item 6: honours committed .kreeya/allowlist.json only in trusted repos and does not gitignore it', async () => {
+    const repo = await initPnpmMonorepo()
+    cleanups.push(async () => {
+      await fs.rm(repo, { recursive: true, force: true })
+    })
+
+    saveProjectAllowlistRule(repo, 'run_shell', 'pnpm test')
+    const rules = loadProjectAllowlist(repo)
+    expect(rules).toEqual([{ tool: 'run_shell', prefix: 'pnpm test' }])
+
+    const ctx = new Context()
+    const broker = new ApprovalBrokerService(ctx)
+    // Untrusted repo: allowlist must be ignored
+    expect(
+      broker.hasSessionGrant('s1', 'run_shell', 'pnpm test --watch', {
+        repoRoot: repo,
+        isRepoTrusted: false,
+      }),
+    ).toBe(false)
+    // Trusted repo: matching prefix is honoured, redirected/chained payload is still refused
+    expect(
+      broker.hasSessionGrant('s1', 'run_shell', 'pnpm test --watch', {
+        repoRoot: repo,
+        isRepoTrusted: true,
+      }),
+    ).toBe(true)
+    expect(
+      broker.hasSessionGrant('s1', 'run_shell', 'pnpm test > out.txt', {
+        repoRoot: repo,
+        isRepoTrusted: true,
+      }),
+    ).toBe(false)
+
+    // Kreeya's own .gitignore must not ignore .kreeya/allowlist.json
+    const gitignore = await fs.readFile(path.resolve(process.cwd(), '.gitignore'), 'utf8')
+    expect(gitignore.split(/\r?\n/).map((l) => l.trim())).not.toContain('.kreeya/allowlist.json')
   })
 
   it('Item 7: skill-dir refusal message tells the user to run /undo to clear it', async () => {

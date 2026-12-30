@@ -331,6 +331,7 @@ export class KreeyaDaemon {
         nonoInstalled: this.sandbox.probe.installed,
         nonoVersion: this.sandbox.probe.version,
         memoryCap: this.sandbox.probe.memoryCap,
+        trusted: session.isEffectiveTrustedSync(),
         classifierMode: snap.config.rootServices.classifierMode,
         consecutiveBlocks: state.breaker.consecutiveBlocks,
         sessionBlocks: state.breaker.sessionBlocks,
@@ -957,6 +958,7 @@ export class KreeyaDaemon {
     reg('trust', async (_args, session) => {
       if (session.workspace.paths.isForeignBranch) {
         const sha = await session.trustForSession()
+        this.pushToSessionClients(session.sessionId, this.buildUiStateSync(session))
         return {
           kind: 'control',
           output: `Trusted session ${session.sessionId} for branch "${session.workspace.paths.baseBranch ?? 'detached'}" at commit ${sha.slice(0, 8)} (session-scoped only; repo path trust unchanged).`,
@@ -964,6 +966,7 @@ export class KreeyaDaemon {
       }
       const hash = await this.config.trustRepo(session.workspace.paths.repoRoot)
       await this.reloadConfig(session.workspace.paths.repoRoot)
+      this.pushToSessionClients(session.sessionId, this.buildUiStateSync(session))
       return { kind: 'control', output: `Trusted repo ${session.workspace.paths.repoRoot} (${hash.slice(0, 12)}).` }
     })
 

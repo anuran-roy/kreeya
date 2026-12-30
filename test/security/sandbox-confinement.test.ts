@@ -151,18 +151,17 @@ describe('NonoCliSandbox security confinement & orphan reaping', () => {
 
       const pidRaw = await fs.readFile(pidFile, 'utf8').catch(() => '')
       const pid = Number.parseInt(pidRaw.trim(), 10)
-      if (!Number.isNaN(pid)) {
-        // Give OS a brief tick to finalize zombie reaping
-        await new Promise((r) => setTimeout(r, 150))
-        let alive = false
-        try {
-          process.kill(pid, 0)
-          alive = true
-        } catch {
-          alive = false
-        }
-        expect(alive).toBe(false)
+      expect(Number.isNaN(pid)).toBe(false)
+      // Give OS a brief tick to finalize zombie reaping
+      await new Promise((r) => setTimeout(r, 150))
+      let alive = false
+      try {
+        process.kill(pid, 0)
+        alive = true
+      } catch {
+        alive = false
       }
+      expect(alive).toBe(false)
     } finally {
       await ws.cleanup()
     }

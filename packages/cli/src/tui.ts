@@ -43,6 +43,7 @@ import { formatSkillBackupNotice } from './tui/skill-backups'
 import { HistoryEntry, PromptHistoryNavigator } from './tui/history-navigator'
 import {
   ApprovalModalData,
+  DEFAULT_CLASSIFIER_MODE,
   formatResponsiveFooterBar,
   formatResponsiveTopBar,
   formatUsdCost,
@@ -169,6 +170,7 @@ export function formatHeaderSummary(
     nonoInstalled?: boolean
     nonoVersion?: string
     memoryCap?: 'cgroup' | 'rss-watchdog' | 'unsupported'
+    trusted?: boolean
     classifierMode?: string
   },
 ): string {
@@ -187,7 +189,8 @@ export function formatHeaderSummary(
       : opts?.memoryCap === 'unsupported'
         ? ['mem:unsupported']
         : []),
-    `cls:${opts?.classifierMode ?? 'enforce'}`,
+    opts?.trusted ? 'trusted' : 'untrusted',
+    `cls:${opts?.classifierMode ?? DEFAULT_CLASSIFIER_MODE}`,
   ]
   if (pendingCount > 0) {
     parts.push(`${pendingCount} skill${pendingCount === 1 ? '' : 's'} pending`)
@@ -259,11 +262,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let activeModel = 'default'
   let activeThinking: 'off' | 'low' | 'medium' | 'high' = 'off'
   let activeMaxToolCalls = 200
-  let activeClassifierMode: 'off' | 'shadow' | 'enforce' = 'enforce'
+  let activeClassifierMode: 'off' | 'shadow' | 'enforce' = DEFAULT_CLASSIFIER_MODE
   let activeNetBlocked = false
   let activeNonoInstalled: boolean | undefined = undefined
   let activeNonoVersion: string | undefined = undefined
   let activeMemoryCap: 'cgroup' | 'rss-watchdog' | 'unsupported' | undefined = undefined
+  let activeTrusted = false
 
   let activeTheme: KreeyaTheme = await resolveEffectiveTheme({
     ui: activeUiPrefs,
@@ -409,7 +413,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       appState.session,
       appState.activeSkills.length,
       appState.pendingSkills.length,
-      { netBlocked: activeNetBlocked, classifierMode: activeClassifierMode },
+      { netBlocked: activeNetBlocked, trusted: activeTrusted, classifierMode: activeClassifierMode },
     ),
     fg: activeTheme.colors.accent,
   })
@@ -949,6 +953,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       nonoInstalled: activeNonoInstalled,
       nonoVersion: activeNonoVersion,
       memoryCap: activeMemoryCap,
+      trusted: activeTrusted,
       classifierMode: activeClassifierMode,
       activeSkillsCount: appState.activeSkills.length,
       pendingSkillsCount: appState.pendingSkills.length,
@@ -1151,12 +1156,14 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let modelPickerOpenedAt = 0
   let apiKeyOpenedAt = 0
   let sessionsOpenedAt = 0
+  let pendingPromptAfterModelSetup: { tab: TuiTabRuntime; text: string } | null = null
 
   const openModelPickerModal = (fromSettings: boolean) => {
     modelPickerOpenedAt = Date.now()
     modelPickerCtrl = new ModelPickerController({
       activeModel,
       openedFromSettings: fromSettings,
+      configuredProviders,
     })
     modelSearchInput.value = ''
     suggestBox.visible = false
@@ -1170,20 +1177,50 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     })
     refreshChrome()
     renderer.requestRender()
-    // Automatically fetch full live /models catalogs in the background on open
+    // Refresh configured providers and fetch live /models catalogs in the background
+    void opts.client
+      .authStatus()
+      .then((status) => {
+        configuredProviders = status.configuredProviders
+        modelPickerCtrl?.setConfiguredProviders(configuredProviders)
+        refreshChrome()
+        renderer.requestRender()
+      })
+      .catch(() => {})
     void loadLiveModelsIntoPicker(undefined)
   }
 
-  const closeModelPickerModal = () => {
+  const closeModelPickerModal = (opts?: { completed?: boolean }) => {
     const returnToSettings = Boolean(modelPickerCtrl?.openedFromSettings && settingsModalBox.visible)
     modelPickerCtrl = null
     modelPickerBox.visible = false
     modelSearchInput.blur()
+    if (!opts?.completed && pendingPromptAfterModelSetup && activeModel === 'default' && !apiKeyModalBox.visible) {
+      // User cancelled setup before choosing a model: restore their typed prompt so it is never lost.
+      const restored = pendingPromptAfterModelSetup.text
+      pendingPromptAfterModelSetup = null
+      promptInput.value = restored
+      tabs.setDraft(restored)
+    }
     if (!returnToSettings) {
       promptInput.focus()
     }
     refreshChrome()
     renderer.requestRender()
+  }
+
+  const runPendingPromptAfterModelSetup = () => {
+    const pending = pendingPromptAfterModelSetup
+    if (!pending || activeModel === 'default') return
+    pendingPromptAfterModelSetup = null
+    if (!tabs.has(pending.tab)) return
+    if (pending.tab.busy) {
+      pending.tab.queue.push(pending.text)
+      renderLoaderFrame()
+      refreshChrome()
+      return
+    }
+    void executePrompt(pending.tab, pending.text)
   }
 
   const hideQuestionModal = () => {
@@ -1346,8 +1383,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     await persistSelectedModel(pendingModelId, configScope)
     closeApiKeyModal()
     if (modelPickerBox.visible) {
-      closeModelPickerModal()
+      closeModelPickerModal({ completed: true })
     }
+    runPendingPromptAfterModelSetup()
   }
 
   const commitModelPickerSelection = async () => {
@@ -1369,7 +1407,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     }
 
     await persistSelectedModel(entry.id, scope)
-    closeModelPickerModal()
+    closeModelPickerModal({ completed: true })
+    runPendingPromptAfterModelSetup()
   }
 
   const openSettingsModal = () => {
@@ -1753,6 +1792,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     activeNonoInstalled = ev.securitySummary.nonoInstalled
     activeNonoVersion = ev.securitySummary.nonoVersion
     activeMemoryCap = ev.securitySummary.memoryCap
+    if (typeof ev.securitySummary.trusted === 'boolean') {
+      activeTrusted = ev.securitySummary.trusted
+    }
     if (
       ev.securitySummary.classifierMode === 'off' ||
       ev.securitySummary.classifierMode === 'shadow' ||
@@ -3490,9 +3532,15 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       shutdownTui()
       return
     }
-    // First-run UX: if no model is selected yet and user types a chat prompt, open Model Picker
+    // First-run UX: if no model is selected yet and user types a chat prompt, hold the prompt
+    // across the Model Picker / API Key modals and run it automatically once setup completes
+    // (or restore it into the input buffer if the user cancels with Esc).
     if (activeModel === 'default' && !text.startsWith('/') && !text.startsWith('!')) {
-      appendTranscript('system', 'Select a provider & model first (opening /models)...')
+      pendingPromptAfterModelSetup = { tab: tabs.active, text }
+      appendTranscript(
+        'system',
+        'Select a provider & model first (opening /models)... Your prompt will run automatically once configured.',
+      )
       openModelPickerModal(false)
       return
     }
