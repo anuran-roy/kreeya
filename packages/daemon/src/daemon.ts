@@ -1450,6 +1450,13 @@ export class KreeyaDaemon {
           return { ok: true, data: res }
         }
 
+        case 'btw_ask': {
+          const s = this.sessions.get(req.sessionId)
+          if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
+          const res = await s.askBtw(req.question, req.history)
+          return { ok: true, data: res }
+        }
+
         case 'interrupt_turn': {
           const s = this.sessions.get(req.sessionId)
           if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }

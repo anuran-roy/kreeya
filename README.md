@@ -116,7 +116,7 @@ kreeya prune
 
 Inside the TUI:
 - Press **`Ctrl+M`** (or `/models`) to pick a provider/model - if an API key is missing, a prompt opens to store it host-only in `~/.kreeya/auth.json` (mode `0600`).
-- Press **`Ctrl+,`** for Settings, **`Ctrl+O`** to toggle thinking & full diffs, **`@`** to reference workspace files, and **`/`** for commands (`/edit` for long multi-line prompts in `$EDITOR`, `/sessions`, `/new`, `/diff`, `/undo`, `/commit`, `/push`, `/apply`, `/approve`, `/export`, `/help`).
+- Press **`Ctrl+,`** for Settings, **`Ctrl+O`** to toggle thinking & full diffs, **`@`** to reference workspace files, and **`/`** for commands (`/edit` for long multi-line prompts in `$EDITOR`, `/btw` for a side question in a right-side panel, `/sessions`, `/new`, `/diff`, `/undo`, `/commit`, `/push`, `/apply`, `/approve`, `/export`, `/help`).
 - Run several sessions side by side in tabs: **`Ctrl+T`** opens a new tab (up to 9). **`Alt+N`/`Alt+P`** switch between tabs, **`Alt+1`–`Alt+9`** jumps to one, and **`Alt+W`** closes the current tab. Every tab is its own session with its own branch and worktree, and new tabs start from the same `--branch` as the window. Closing a tab interrupts its turn and denies anything still waiting for approval.
 
 To uninstall runtime files and symlinks while keeping `~/.kreeya/sessions/` and your source checkout:

@@ -43,6 +43,7 @@ import { formatSkillBackupNotice } from './tui/skill-backups'
 import { HistoryEntry, PromptHistoryNavigator } from './tui/history-navigator'
 import {
   ApprovalModalData,
+  computeBtwPanelWidth,
   formatResponsiveFooterBar,
   formatResponsiveTopBar,
   formatUsdCost,
@@ -394,6 +395,20 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     backgroundColor: activeTheme.colors.bg,
   })
 
+  // Main workspace + optional `/btw` side panel share the content row.
+  const contentRow = new BoxRenderable(renderer, {
+    id: 'kreeya-content-row',
+    width: '100%',
+    flexGrow: 1,
+    flexDirection: 'row',
+  })
+  const mainColumn = new BoxRenderable(renderer, {
+    id: 'kreeya-main-column',
+    flexGrow: 1,
+    height: '100%',
+    flexDirection: 'column',
+  })
+
   // 1-line compact top status strip
   const topBar = new BoxRenderable(renderer, {
     id: 'kreeya-top-bar',
@@ -543,6 +558,61 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     fg: activeTheme.colors.textMuted,
   })
   footerBar.add(footerText)
+
+  // Right-side `/btw` side-question panel (hidden until /btw opens it)
+  const btwPanelBox = new BoxRenderable(renderer, {
+    id: 'kreeya-btw-panel',
+    width: computeBtwPanelWidth(termWidth),
+    height: '100%',
+    flexShrink: 0,
+    flexDirection: 'column',
+    border: true,
+    borderStyle: 'rounded',
+    borderColor: activeTheme.colors.border,
+    backgroundColor: activeTheme.colors.surface,
+    title: 'btw (Esc close · Ctrl+B focus)',
+    visible: false,
+  })
+  const btwScrollBox = new ScrollBoxRenderable(renderer, {
+    id: 'kreeya-btw-scroll',
+    flexGrow: 1,
+    width: '100%',
+    scrollY: true,
+    scrollX: false,
+    stickyScroll: true,
+    stickyStart: 'bottom',
+    paddingLeft: 1,
+    paddingRight: 1,
+    paddingTop: 1,
+  })
+  const btwTranscriptText = new TextRenderable(renderer, {
+    id: 'kreeya-btw-transcript',
+    width: '100%',
+    flexShrink: 0,
+    content: '',
+    fg: activeTheme.colors.text,
+  })
+  btwScrollBox.add(btwTranscriptText)
+  const btwInputBox = new BoxRenderable(renderer, {
+    id: 'kreeya-btw-input-box',
+    height: 3,
+    width: '100%',
+    border: true,
+    borderStyle: 'rounded',
+    borderColor: activeTheme.colors.borderFocused,
+    backgroundColor: activeTheme.colors.surface,
+    paddingLeft: 1,
+    paddingRight: 1,
+  })
+  const btwInput = new InputRenderable(renderer, {
+    id: 'kreeya-btw-input',
+    width: '100%',
+    maxLength: MAX_PROMPT_INPUT_LENGTH,
+    placeholder: 'Ask a side question about this chat...',
+  })
+  btwInputBox.add(btwInput)
+  btwPanelBox.add(btwScrollBox)
+  btwPanelBox.add(btwInputBox)
 
   // Centered interactive Settings Dialog overlay (hidden by default)
   const settingsModalBox = new BoxRenderable(renderer, {
@@ -891,14 +961,17 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   })
   transcriptBox.add(welcomeEntry)
 
-  rootContainer.add(topBar)
-  rootContainer.add(tabBar)
-  rootContainer.add(transcriptBox)
-  rootContainer.add(subagentInspectBox)
-  rootContainer.add(loaderBar)
-  rootContainer.add(suggestBox)
-  rootContainer.add(inputBox)
-  rootContainer.add(footerBar)
+  mainColumn.add(topBar)
+  mainColumn.add(tabBar)
+  mainColumn.add(transcriptBox)
+  mainColumn.add(subagentInspectBox)
+  mainColumn.add(loaderBar)
+  mainColumn.add(suggestBox)
+  mainColumn.add(inputBox)
+  mainColumn.add(footerBar)
+  contentRow.add(mainColumn)
+  contentRow.add(btwPanelBox)
+  rootContainer.add(contentRow)
   rootContainer.add(settingsModalBox)
   rootContainer.add(modelPickerBox)
   rootContainer.add(sessionsModalBox)
@@ -941,6 +1014,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       tooSmallText.content = renderTooSmallScreen(termWidth, termHeight)
       return
     }
+
+    btwPanelBox.width = computeBtwPanelWidth(termWidth)
+    btwPanelBox.borderColor = btwFocused ? activeTheme.colors.accent : activeTheme.colors.border
+    btwInputBox.borderColor = btwFocused
+      ? activeTheme.colors.borderFocused
+      : activeTheme.colors.border
 
     headerText.content = formatResponsiveTopBar({
       sessionId: appState.session.sessionId,
@@ -1047,7 +1126,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       autoSuggest.isOpen &&
       !settingsModalBox.visible &&
       !agentsModalBox.visible &&
-      !subagentInspectBox.visible
+      !subagentInspectBox.visible &&
+      !(btwPanelBox.visible && btwFocused)
     renderer.requestRender()
   }
 
@@ -1095,6 +1175,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     subagentInspectHeaderText.fg = theme.colors.warning
     subagentThinkingNode.fg = theme.colors.thinkingText
     subagentOutputNode.syntaxStyle = activeSyntaxStyle
+    btwPanelBox.borderColor = btwFocused ? theme.colors.accent : theme.colors.border
+    btwPanelBox.backgroundColor = theme.colors.surface
+    btwTranscriptText.fg = theme.colors.text
+    btwInputBox.borderColor = btwFocused ? theme.colors.borderFocused : theme.colors.border
+    btwInputBox.backgroundColor = theme.colors.surface
     apiKeyModalBox.borderColor = theme.colors.warning
     apiKeyModalBox.backgroundColor = theme.colors.surface
     apiKeyInputBox.borderColor = theme.colors.borderFocused
@@ -1162,6 +1247,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     suggestBox.visible = false
     modelPickerBox.visible = true
     promptInput.blur()
+    blurBtwForModal()
     setImmediate(() => {
       if (modelPickerBox.visible && !apiKeyModalBox.visible) {
         modelSearchInput.focus()
@@ -1209,6 +1295,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     questionModalBox.visible = true
     suggestBox.visible = false
     promptInput.blur()
+    blurBtwForModal()
     if (ctrl.otherInputActive) {
       setImmediate(() => {
         if (questionModalBox.visible && questionCtrl?.otherInputActive) {
@@ -1288,6 +1375,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     apiKeyModalBox.visible = true
     modelSearchInput.blur()
     promptInput.blur()
+    blurBtwForModal()
     setImmediate(() => {
       if (apiKeyModalBox.visible) {
         apiKeyInput.focus()
@@ -1378,6 +1466,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     suggestBox.visible = false
     settingsModalBox.visible = true
     promptInput.blur()
+    blurBtwForModal()
     refreshChrome()
     renderer.requestRender()
   }
@@ -1839,6 +1928,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       if (questionModalBox.visible) hideQuestionModal()
       suggestBox.visible = false
       promptInput.blur()
+      blurBtwForModal()
     } else {
       showNextQuestionForActiveTab()
       if (!questionModalBox.visible) focusPromptDeferred()
@@ -2193,6 +2283,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     const isOnScreen = tab === tabs.active
     if (isOnScreen) {
       opts.onSessionChange?.(nextState.sessionId)
+      if (btwPanelBox.visible) closeBtwPanel({ focusPrompt: false })
       clearRenderedTranscript()
     }
     tab.transcript = []
@@ -2235,6 +2326,146 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     )
   }
 
+  // ── /btw side-question panel ────────────────────────────────────────────────
+  interface BtwExchange {
+    question: string
+    answer: string
+    error?: boolean
+  }
+  let btwOpen = false
+  let btwFocused = false
+  let btwBusy = false
+  let btwPendingQuestion: string | null = null
+  let btwExchanges: BtwExchange[] = []
+  let btwEpoch = 0
+
+  const renderBtwPanel = () => {
+    const lines: string[] = []
+    if (btwExchanges.length === 0 && !btwPendingQuestion) {
+      lines.push('Ask a side question about the main chat.')
+      lines.push('Answers use only this conversation as context.')
+    }
+    for (const ex of btwExchanges) {
+      lines.push(`❯ ${ex.question}`)
+      lines.push(ex.error ? `✗ ${ex.answer}` : ex.answer)
+      lines.push('')
+    }
+    if (btwPendingQuestion) {
+      lines.push(`❯ ${btwPendingQuestion}`)
+      lines.push('⋯ thinking…')
+    }
+    btwTranscriptText.content = lines.join('\n').trimEnd()
+    btwPanelBox.title = btwBusy
+      ? 'btw · thinking… (Esc close · Ctrl+B focus)'
+      : 'btw (Esc close · Ctrl+B focus)'
+    renderer.requestRender()
+  }
+
+  const closeBtwPanel = (opts2?: { focusPrompt?: boolean }) => {
+    btwEpoch += 1
+    btwOpen = false
+    btwFocused = false
+    btwBusy = false
+    btwPendingQuestion = null
+    btwExchanges = []
+    btwPanelBox.visible = false
+    btwInput.value = ''
+    btwInput.blur()
+    renderBtwPanel()
+    if (opts2?.focusPrompt !== false) promptInput.focus()
+    refreshChrome()
+    renderer.requestRender()
+  }
+
+  const blurBtwForModal = () => {
+    if (!btwFocused) return
+    btwFocused = false
+    btwInput.blur()
+  }
+
+  const toggleBtwFocus = () => {
+    if (!btwOpen) return
+    if (btwFocused) {
+      btwFocused = false
+      btwInput.blur()
+      promptInput.focus()
+    } else {
+      btwFocused = true
+      promptInput.blur()
+      btwInput.focus()
+    }
+    refreshChrome()
+    renderer.requestRender()
+  }
+
+  const askBtwQuestion = async (question: string) => {
+    const trimmed = question.trim()
+    if (!trimmed || btwBusy) return
+    const tab = tabs.active
+    const epoch = tab.epoch
+    const sessionId = tab.session.sessionId
+    const requestEpoch = ++btwEpoch
+    const history = btwExchanges.flatMap((ex) =>
+      ex.error
+        ? []
+        : [
+            { role: 'user' as const, text: ex.question },
+            { role: 'assistant' as const, text: ex.answer },
+          ],
+    )
+    btwBusy = true
+    btwPendingQuestion = trimmed
+    renderBtwPanel()
+    refreshChrome()
+    try {
+      const res = await opts.client.askBtw(sessionId, trimmed, history)
+      if (requestEpoch !== btwEpoch || !btwOpen || !tabs.has(tab) || tab.epoch !== epoch) return
+      btwExchanges.push({ question: trimmed, answer: res.answer })
+    } catch (err) {
+      if (requestEpoch !== btwEpoch || !btwOpen || !tabs.has(tab) || tab.epoch !== epoch) return
+      btwExchanges.push({ question: trimmed, answer: (err as Error).message, error: true })
+    } finally {
+      if (requestEpoch === btwEpoch && btwOpen) {
+        btwBusy = false
+        btwPendingQuestion = null
+        renderBtwPanel()
+        refreshChrome()
+      }
+    }
+  }
+
+  const openBtwPanel = async (question: string) => {
+    if (!btwOpen) {
+      btwOpen = true
+      btwExchanges = []
+      btwPendingQuestion = null
+      btwBusy = false
+      btwPanelBox.visible = true
+    }
+    btwFocused = true
+    promptInput.blur()
+    btwInput.focus()
+    renderBtwPanel()
+    refreshChrome()
+    renderer.requestRender()
+    if (question) {
+      if (btwBusy) {
+        // Keep the draft so it can be sent once the in-flight answer lands.
+        btwInput.value = question
+      } else {
+        await askBtwQuestion(question)
+      }
+    }
+  }
+
+  btwInput.on(InputRenderableEvents.ENTER, (submitted: string) => {
+    if (!btwOpen || !isFrontmostLayer('btwPanel')) return
+    const question = (submitted ?? btwInput.value).trim()
+    if (!question || btwBusy) return
+    btwInput.value = ''
+    void askBtwQuestion(question)
+  })
+
   /** Closes the per-session subagent views; they always belong to the tab being left. */
   const closeSessionScopedViews = () => {
     if (agentsModalBox.visible) {
@@ -2247,6 +2478,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       transcriptBox.visible = true
       inputBox.visible = true
     }
+    if (btwPanelBox.visible) closeBtwPanel({ focusPrompt: false })
   }
 
   /**
@@ -2419,6 +2651,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     agentsModalBox.visible = true
     suggestBox.visible = false
     promptInput.blur()
+    blurBtwForModal()
     refreshChrome()
     renderer.requestRender()
   }
@@ -2437,6 +2670,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       suggestBox.visible = false
       inputBox.visible = false
       promptInput.blur()
+      blurBtwForModal()
       subagentInspectBox.visible = true
 
       subagentThinkingNode.content = detail.thinking
@@ -2501,6 +2735,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     sessionsModalBox.visible = true
     suggestBox.visible = false
     promptInput.blur()
+    blurBtwForModal()
     setImmediate(() => {
       if (sessionsModalBox.visible) {
         sessionsSearchInput.focus()
@@ -2678,6 +2913,10 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           openModelPickerModal(false)
           return
         }
+        if (key.ctrl && key.name === 'b' && btwOpen) {
+          toggleBtwFocus()
+          return
+        }
         if (key.ctrl && key.name === 'l') {
           await redrawTerminal()
           return
@@ -2706,6 +2945,10 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
             )
             .catch(() => {})
           renderer.requestRender()
+          return
+        }
+        if (key.name === 'escape' && btwOpen) {
+          closeBtwPanel()
           return
         }
         if (key.name === 'escape' && isBusy()) {
@@ -2763,6 +3006,36 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           autoSuggest.dismiss()
           suggestBox.visible = false
           renderer.requestRender()
+        }
+      },
+    },
+    {
+      id: 'btwPanel',
+      zIndex: 15,
+      visible: btwPanelBox.visible && btwFocused,
+      onKey: async (key) => {
+        if (key.name === 'escape') {
+          closeBtwPanel()
+          return
+        }
+        if (key.ctrl && key.name === 'b') {
+          toggleBtwFocus()
+          return
+        }
+        if (key.ctrl && key.name === 'l') {
+          await redrawTerminal()
+          return
+        }
+        const step = Math.max(4, Math.floor((termHeight - 6) / 2))
+        if (key.name === 'pageup' || (key.ctrl && key.name === 'u')) {
+          btwScrollBox.scrollBy(-step)
+          renderer.requestRender()
+          return
+        }
+        if (key.name === 'pagedown' || (key.ctrl && key.name === 'd')) {
+          btwScrollBox.scrollBy(step)
+          renderer.requestRender()
+          return
         }
       },
     },
@@ -3248,7 +3521,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     if (front.id === 'approval' || front.id === 'question') {
       return Boolean(questionCtrl?.otherInputActive)
     }
-    return front.id !== 'mainWorkspace' && front.id !== 'suggest'
+    return front.id !== 'mainWorkspace' && front.id !== 'suggest' && front.id !== 'btwPanel'
   }
 
   type TuiKeyPress = UiKeyEvent & {
@@ -3465,6 +3738,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   })
 
   async function submitPrompt(text: string) {
+    const btwMatch = /^\/btw(?:\s+([\s\S]*))?$/.exec(text)
+    if (btwMatch) {
+      await openBtwPanel(btwMatch[1]?.trim() ?? '')
+      return
+    }
+
     if (!text.startsWith('/login ') && !/sk-[a-zA-Z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}/.test(text)) {
       const activeTab = tabs.active
       const entry: HistoryEntry = {

@@ -58,7 +58,7 @@ kreeya
 - **Tab bar:** A one-line strip of open session tabs with shortcut hints. Only shown when more than one tab is open (see [Working with multiple sessions (tabs)](#working-with-multiple-sessions-tabs)).
 - **Transcript pane:** Streams interleaved thinking blocks (toggleable with `Ctrl+O`), markdown responses, each tool call as its own entry, and colored unified diffs from `edit_file` and `write_file`. Every entry carries a local `[HH:MM:SS]` stamp. Turn stamps off or on with `/timestamps [on|off|toggle]` or in Settings → Appearance. A resumed session shows the same entries and stamps it showed live.
 - **Inline loader and auto-suggest popup:** Shows turn progress and completes slash commands, `@file` paths, and prompt history.
-- **Prompt box:** Accepts prompts, `@file` mentions, `!cmd` shell requests, and host slash commands (`/settings`, `/models`, `/sessions`, `/agents`, `/apply`, `/undo`, `/compact`).
+- **Prompt box:** Accepts prompts, `@file` mentions, `!cmd` shell requests, and host slash commands (`/settings`, `/models`, `/sessions`, `/agents`, `/btw`, `/apply`, `/undo`, `/compact`). `/btw <question>` opens a right-side panel that answers from the main chat transcript only; `Esc` closes it and `Ctrl+B` toggles focus between the panel and the main prompt.
 - **Footer bar:** Shows the active model, toggleable token/USD counter, and keybinding hints.
 
 Selecting text in the terminal copies it automatically to the system clipboard via OSC 52 and native OS clipboard tools. While `kreeya` is running, the terminal title is set to `kreeya`. Your previous title is restored on exit in terminals that support a title stack.

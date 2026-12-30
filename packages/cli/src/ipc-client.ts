@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   ApprovedSkillPin,
+  BtwAnswerResponse,
   DaemonPushEvent,
   DaemonPushEventSchema,
   IpcRequest,
@@ -142,6 +143,14 @@ export class KreeyaIpcClient {
     tamperedSkills: string[]
   }> {
     return this.request({ op: 'resume_session', sessionId, repoRoot })
+  }
+
+  askBtw(
+    sessionId: string,
+    question: string,
+    history: Array<{ role: 'user' | 'assistant'; text: string }> = [],
+  ): Promise<BtwAnswerResponse> {
+    return this.request({ op: 'btw_ask', sessionId, question, history }, 0)
   }
 
   sendPrompt(sessionId: string, prompt: string, timeoutMs = 0): Promise<SessionTurnResponse> {

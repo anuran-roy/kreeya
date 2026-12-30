@@ -70,6 +70,19 @@ export const IpcRequestSchema = z.discriminatedUnion('op', [
     prompt: z.string(),
   }),
   z.object({
+    op: z.literal('btw_ask'),
+    sessionId: z.string(),
+    question: z.string().min(1),
+    history: z
+      .array(
+        z.object({
+          role: z.enum(['user', 'assistant']),
+          text: z.string(),
+        }),
+      )
+      .default([]),
+  }),
+  z.object({
     op: z.literal('interrupt_turn'),
     sessionId: z.string(),
     reason: z.string().optional(),
@@ -351,6 +364,10 @@ export interface SessionTurnResponse {
   activeSkills: z.infer<typeof ApprovedSkillPinSchema>[]
   instructionUpdates: number
   state: z.infer<typeof SessionStateSchema>
+}
+
+export interface BtwAnswerResponse {
+  answer: string
 }
 
 export interface ReviewCycleIpcResult {

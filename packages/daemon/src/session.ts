@@ -24,12 +24,14 @@ import { ExecPolicyService } from '@kreeya/policy'
 import {
   ApprovedSkillPin,
   describeToolTarget,
+  isControlOnlySlashCommand,
   KreeyaConfig,
   SessionEvent,
   SessionState,
   SessionTurnResponse,
   stripToolNoticeLines,
   SubagentSummary,
+  transcriptFromEvents,
 } from '@kreeya/protocol'
 import { SessionStore } from '@kreeya/session-store'
 import { DiscoveredSkill, SessionSkillsService, SkillRootSpec } from '@kreeya/skills'
@@ -1164,6 +1166,91 @@ export function reconstructHistoryFromEvents(
   }
 
   return trimHistoryToTokenBudget(history, tokenBudget)
+}
+
+/** Character budget for the main-chat transcript embedded in a `/btw` side-question prompt. */
+export const BTW_CONTEXT_CHAR_BUDGET = 48_000
+/** Per-tool-result cap so one huge command output cannot crowd out the rest of the chat. */
+export const BTW_TOOL_OUTPUT_CHAR_LIMIT = 1_500
+
+/**
+ * Scales the `/btw` transcript budget to the selected model's context window so a small-context
+ * model is not blown up by the fixed 48k-character cap. Assumes ~3 characters per token and
+ * reserves roughly half the window for the system prompt, btw history, and the answer.
+ */
+export function btwContextCharBudget(contextWindow: number): number {
+  if (!Number.isFinite(contextWindow) || contextWindow <= 0) return BTW_CONTEXT_CHAR_BUDGET
+  const scaled = Math.floor(contextWindow * 0.5 * 3)
+  return Math.max(2_000, Math.min(BTW_CONTEXT_CHAR_BUDGET, scaled))
+}
+
+/**
+ * Builds the main-chat context for `/btw` from persisted session events. Only the main chat
+ * transcript is included (no filesystem, tools, skills, or other sessions), and the oldest
+ * entries are dropped first when the transcript exceeds the character budget.
+ */
+export function buildBtwMainChatContext(
+  events: readonly SessionEvent[],
+  opts: { charBudget?: number } = {},
+): string {
+  const budget = opts.charBudget ?? BTW_CONTEXT_CHAR_BUDGET
+  const entries = transcriptFromEvents(events, { skipTurn: isControlOnlySlashCommand })
+  const blocks: string[] = []
+  for (const entry of entries) {
+    switch (entry.role) {
+      case 'user':
+        blocks.push(`User: ${entry.text}`)
+        break
+      case 'assistant':
+        blocks.push(`Assistant: ${entry.text}`)
+        break
+      case 'tool_call':
+        blocks.push(`Tool call: ${entry.tool}${entry.target ? ` (${entry.target})` : ''}`)
+        break
+      case 'tool_result': {
+        const output =
+          entry.output.length > BTW_TOOL_OUTPUT_CHAR_LIMIT
+            ? `${entry.output.slice(0, BTW_TOOL_OUTPUT_CHAR_LIMIT)}… [truncated]`
+            : entry.output
+        blocks.push(`Tool result (${entry.tool}${entry.isError ? ', error' : ''}): ${output}`)
+        break
+      }
+      case 'diff':
+        blocks.push(`Diff: ${entry.filePath} (+${entry.addedLines} -${entry.removedLines})`)
+        break
+      default:
+        break
+    }
+  }
+  if (blocks.length === 0) return '(The main chat is empty.)'
+
+  const kept: string[] = []
+  let used = 0
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const block = blocks[i]
+    const cost = block.length + 2
+    if (kept.length > 0 && used + cost > budget) break
+    kept.push(block)
+    used += cost
+  }
+  kept.reverse()
+  const omitted = blocks.length - kept.length
+  return omitted > 0
+    ? `[${omitted} earlier main-chat entries omitted to fit the context budget]\n\n${kept.join('\n\n')}`
+    : kept.join('\n\n')
+}
+
+/** System prompt for `/btw`: the main chat transcript is the only source of facts. */
+export function buildBtwSystemPrompt(mainChatContext: string): string {
+  return [
+    'You are answering a "by the way" side question about the main conversation.',
+    'Use ONLY the main chat transcript below as context. Do not call tools, do not inspect files, and do not use any other source of information.',
+    'If the answer is not present in the transcript, say so plainly and briefly.',
+    '',
+    '--- MAIN CHAT TRANSCRIPT ---',
+    mainChatContext,
+    '--- END MAIN CHAT TRANSCRIPT ---',
+  ].join('\n')
 }
 
 export function trimHistoryToTokenBudget(
@@ -2887,6 +2974,60 @@ export class ManagedSession {
     this.state.updatedAt = new Date().toISOString()
     await this.store.writeStateAtomic(this.getState())
     return true
+  }
+
+  /**
+   * Answers a `/btw` side question using only the main chat transcript as context. This is
+   * deliberately isolated from the main turn: no tools, no event log writes, no turn state,
+   * and no usage-ledger mutation.
+   */
+  async askBtw(
+    question: string,
+    history: ReadonlyArray<{ role: 'user' | 'assistant'; text: string }> = [],
+  ): Promise<{ answer: string }> {
+    const trimmed = question.trim()
+    if (!trimmed) throw new Error('Usage: /btw <question>')
+    const config = this.turnConfigRef.current
+    const spec = resolveOrSynthesizeModelSpec(
+      this.sessionCtx,
+      config.preferences.model,
+      config,
+    )
+    if (!spec) {
+      throw new Error(
+        'No LLM model selected yet — press Ctrl+M (or type /models) to pick a provider & model.',
+      )
+    }
+    const events = await this.store.readEvents()
+    const mainChatContext = buildBtwMainChatContext(events, {
+      charBudget: btwContextCharBudget(spec.contextWindow),
+    })
+    const messages: CanonicalMessage[] = [
+      ...history.map((turn): CanonicalMessage =>
+        turn.role === 'user'
+          ? { role: 'user', content: turn.text }
+          : {
+              role: 'assistant',
+              content: [{ type: 'text', text: turn.text }],
+              provider: spec.provider,
+              model: spec.id,
+            },
+      ),
+      { role: 'user', content: trimmed },
+    ]
+    let answer = ''
+    for await (const ev of this.sessionCtx.llm.stream({
+      model: spec,
+      systemPrefix: buildBtwSystemPrompt(mainChatContext),
+      messages,
+      tools: [],
+      temperature: config.preferences.temperature,
+      thinkingLevel: 'off',
+      signal: new AbortController().signal,
+    })) {
+      if (ev.type === 'text_delta') answer += ev.text
+    }
+    return { answer: answer.trim() || '(no answer)' }
   }
 
   async runShell(
