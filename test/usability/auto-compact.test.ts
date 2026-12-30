@@ -58,8 +58,9 @@ describe('auto-compaction at 150k input tokens', () => {
           return
         }
         mainCall += 1
-        if (mainCall <= 3) {
-          const pattern = ['*.md', '*.txt', '*.json'][mainCall - 1]
+        if (mainCall <= 6) {
+          // Rounds 3-5 carry ~15k-token arguments: together past the ~37k tail budget, yet all must be kept
+          const pattern = ['*.md', '*.txt', '*.json', '*.ts', '*.js', '*.yml'][mainCall - 1] + (mainCall >= 3 && mainCall <= 5 ? 'x'.repeat(60_000) : '')
           reply(
             {
               content: '',
@@ -72,8 +73,8 @@ describe('auto-compaction at 150k input tokens', () => {
               ],
             },
             'tool_calls',
-            // Round 3 reports a context past the threshold
-            mainCall === 3 ? bigTokens : 10,
+            // Round 5 reports a context past the threshold, so compaction runs before round 6
+            mainCall === 5 ? bigTokens : 10,
           )
           return
         }
@@ -111,19 +112,28 @@ describe('auto-compaction at 150k input tokens', () => {
     return { turn, bodies }
   }
 
-  it('compacts once the reported context passes 150k and keeps the task prompt verbatim', async () => {
+  it('compacts past 150k into task, summary, then the last 3 rounds, and keeps the prefix stable after', async () => {
     const { turn, bodies } = await runTurn(160_000)
     expect(turn.response).toContain('DONE')
-    const summaries = bodies.filter((b) => JSON.stringify(b.messages[0]?.content ?? '').includes('Summarize the earlier'))
-    expect(summaries).toHaveLength(1)
-    const last = JSON.stringify(bodies[bodies.length - 1].messages)
-    expect(last).toContain('In-turn context compacted')
-    expect(last).toContain('SUMMARY_OK')
-    expect(last).toContain(TASK)
+    const isSummary = (b: ChatBody) => JSON.stringify(b.messages[0]?.content ?? '').includes('Summarize the earlier')
+    expect(bodies.filter(isSummary)).toHaveLength(1)
+    const main = bodies.filter((b) => !isSummary(b))
+    const afterCompaction = JSON.stringify(main[5].messages)
+    // Task first, then the summary, then rounds 3-5 verbatim; rounds 1-2 are only in the summary
+    const at = (s: string) => afterCompaction.indexOf(s)
+    expect(at(TASK)).toBeGreaterThan(-1)
+    expect(at('SUMMARY_OK')).toBeGreaterThan(at(TASK))
+    expect(at('tc_3')).toBeGreaterThan(at('SUMMARY_OK'))
+    expect(at('tc_5')).toBeGreaterThan(at('tc_3'))
+    expect(afterCompaction).not.toContain('tc_1')
+    expect(afterCompaction).not.toContain('tc_2')
+    // The next request only appends, so everything before it is a cacheable prefix
+    const next = main[6].messages
+    expect(next.slice(0, main[5].messages.length)).toEqual(main[5].messages)
   })
 
   it('does not compact below the threshold, even on a 1M-token model', async () => {
-    const { turn, bodies } = await runTurn(140_000)
+    const { turn, bodies } = await runTurn(100_000)
     expect(turn.response).toContain('DONE')
     expect(bodies.some((b) => JSON.stringify(b.messages[0]?.content ?? '').includes('Summarize the earlier'))).toBe(false)
   })

@@ -1556,17 +1556,20 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
       ? lastUsage.inputTokens + estimateTotalTokens(messages.slice(lastUsage.messageCount))
       : estimateTotalTokens(messages)
 
-  const compactMessagesOnOverflow = async (): Promise<boolean> => {
+  // Result: [turn prompt][summary][last minRounds rounds, plus older ones within the tail budget]; later rounds only append, so the prefix stays cached
+  const compactMessagesOnOverflow = async (minRounds = 3): Promise<boolean> => {
     if (messages.length <= 2) return false
     const targetTailTokens = Math.max(2_000, Math.floor(proactiveBudgetTokens * 0.25))
     const maxKeep = Math.max(2, Math.floor(messages.length / 2))
     let keepCount = 0
     let tailTokens = 0
+    let roundsKept = 0
     for (let i = messages.length - 1; i >= 1; i--) {
       const t = estimateMsgTokens(messages[i])
-      if (keepCount >= 2 && (keepCount >= maxKeep || tailTokens + t > targetTailTokens)) break
+      if (keepCount >= 2 && roundsKept >= minRounds && (keepCount >= maxKeep || tailTokens + t > targetTailTokens)) break
       tailTokens += t
       keepCount += 1
+      if (messages[i].role === 'assistant') roundsKept += 1
     }
     // Never leave orphaned tool_result at the start of keepTail without its preceding assistant tool_call
     while (keepCount < messages.length - 1 && messages[messages.length - keepCount]?.role === 'tool_result') {
@@ -1576,6 +1579,8 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     if (splitIdx <= 0) return false
     const dropped = messages.slice(0, splitIdx)
     const keepTail = messages.slice(splitIdx)
+    // Nothing but the task prompt to drop: no rounds to summarize
+    if (!dropped.some((m) => m.role === 'assistant')) return false
 
     const maxTranscriptChars = Math.max(8_000, Math.floor(spec.contextWindow * 0.5) * 4)
     let transcript = dropped.map(formatMessageForSummary).join('\n\n')
@@ -1716,7 +1721,8 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
             !retriedOverflow &&
             !roundText &&
             roundToolCalls.length === 0 &&
-            (await compactMessagesOnOverflow())
+            // The provider rejected the size: keep only the latest round so the retry fits
+            (await compactMessagesOnOverflow(1))
           ) {
             retriedOverflow = true
             continue
