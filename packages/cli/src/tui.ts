@@ -1158,6 +1158,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     modelPickerCtrl = new ModelPickerController({
       activeModel,
       openedFromSettings: fromSettings,
+      configuredProviders,
     })
     modelSearchInput.value = ''
     suggestBox.visible = false
@@ -1171,7 +1172,16 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     })
     refreshChrome()
     renderer.requestRender()
-    // Automatically fetch full live /models catalogs in the background on open
+    // Refresh configured providers and fetch live /models catalogs in the background
+    void opts.client
+      .authStatus()
+      .then((status) => {
+        configuredProviders = status.configuredProviders
+        modelPickerCtrl?.setConfiguredProviders(configuredProviders)
+        refreshChrome()
+        renderer.requestRender()
+      })
+      .catch(() => {})
     void loadLiveModelsIntoPicker(undefined)
   }
 
