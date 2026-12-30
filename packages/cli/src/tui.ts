@@ -43,6 +43,7 @@ import { formatSkillBackupNotice } from './tui/skill-backups'
 import { HistoryEntry, PromptHistoryNavigator } from './tui/history-navigator'
 import {
   ApprovalModalData,
+  DEFAULT_CLASSIFIER_MODE,
   formatResponsiveFooterBar,
   formatResponsiveTopBar,
   formatUsdCost,
@@ -187,7 +188,7 @@ export function formatHeaderSummary(
       : opts?.memoryCap === 'unsupported'
         ? ['mem:unsupported']
         : []),
-    `cls:${opts?.classifierMode ?? 'enforce'}`,
+    `cls:${opts?.classifierMode ?? DEFAULT_CLASSIFIER_MODE}`,
   ]
   if (pendingCount > 0) {
     parts.push(`${pendingCount} skill${pendingCount === 1 ? '' : 's'} pending`)
@@ -259,7 +260,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let activeModel = 'default'
   let activeThinking: 'off' | 'low' | 'medium' | 'high' = 'off'
   let activeMaxToolCalls = 200
-  let activeClassifierMode: 'off' | 'shadow' | 'enforce' = 'enforce'
+  let activeClassifierMode: 'off' | 'shadow' | 'enforce' = DEFAULT_CLASSIFIER_MODE
   let activeNetBlocked = false
   let activeNonoInstalled: boolean | undefined = undefined
   let activeNonoVersion: string | undefined = undefined

@@ -148,6 +148,9 @@ export function formatCompactCount(n: number): string {
  * Responsive 1-line top bar with symbol-paired accessible status indicators.
  * Gracefully drops secondary badges on narrow terminals and truncates cleanly to `width`.
  */
+/** Default classifier mode written by bootstrap.sh and used by all chrome badges until ui_state_sync arrives. */
+export const DEFAULT_CLASSIFIER_MODE = 'shadow' as const
+
 export function formatResponsiveTopBar(params: {
   sessionId: string
   status: string
@@ -155,7 +158,7 @@ export function formatResponsiveTopBar(params: {
   nonoInstalled?: boolean
   nonoVersion?: string
   memoryCap?: 'cgroup' | 'rss-watchdog' | 'unsupported'
-  classifierMode: string
+  classifierMode?: string
   activeSkillsCount: number
   pendingSkillsCount: number
   busy: boolean
@@ -190,7 +193,7 @@ export function formatResponsiveTopBar(params: {
     } else if (params.memoryCap === 'unsupported') {
       rightParts.push('mem:unsupported')
     }
-    rightParts.push(`cls:${params.classifierMode}`)
+    rightParts.push(`cls:${params.classifierMode ?? DEFAULT_CLASSIFIER_MODE}`)
   }
 
   const left = leftParts.join(' · ')
