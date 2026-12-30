@@ -589,14 +589,16 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     paddingRight: 1,
     paddingTop: 1,
   })
-  const btwTranscriptText = new TextRenderable(renderer, {
+  const btwTranscriptMarkdown = createStreamingMarkdownRenderable({
+    renderer,
     id: 'kreeya-btw-transcript',
-    width: '100%',
-    flexShrink: 0,
     content: '',
-    fg: activeTheme.colors.text,
+    streaming: false,
+    theme: activeTheme,
+    syntaxStyle: activeSyntaxStyle,
   })
-  btwScrollBox.add(btwTranscriptText)
+  btwTranscriptMarkdown.fg = activeTheme.colors.text
+  btwScrollBox.add(btwTranscriptMarkdown)
   const btwInputBox = new BoxRenderable(renderer, {
     id: 'kreeya-btw-input-box',
     height: 3,
@@ -1182,7 +1184,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     subagentOutputNode.syntaxStyle = activeSyntaxStyle
     btwPanelBox.borderColor = btwFocused ? theme.colors.accent : theme.colors.border
     btwPanelBox.backgroundColor = theme.colors.surface
-    btwTranscriptText.fg = theme.colors.text
+    btwTranscriptMarkdown.syntaxStyle = activeSyntaxStyle
+    btwTranscriptMarkdown.fg = theme.colors.text
     btwInputBox.borderColor = btwFocused ? theme.colors.borderFocused : theme.colors.border
     btwInputBox.backgroundColor = theme.colors.surface
     apiKeyModalBox.borderColor = theme.colors.warning
@@ -2382,21 +2385,24 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   let btwEpoch = 0
 
   const renderBtwPanel = () => {
-    const lines: string[] = []
+    const parts: string[] = []
     if (btwExchanges.length === 0 && !btwPendingQuestion) {
-      lines.push('Ask a side question about the main chat.')
-      lines.push('Answers use only this conversation as context.')
+      parts.push('Ask a side question about the main chat.')
+      parts.push('')
+      parts.push('Answers use only this conversation as context.')
     }
     for (const ex of btwExchanges) {
-      lines.push(`❯ ${ex.question}`)
-      lines.push(ex.error ? `✗ ${ex.answer}` : ex.answer)
-      lines.push('')
+      parts.push(`**❯ ${ex.question}**`)
+      parts.push('')
+      parts.push(ex.error ? `✗ ${ex.answer}` : ex.answer)
+      parts.push('')
     }
     if (btwPendingQuestion) {
-      lines.push(`❯ ${btwPendingQuestion}`)
-      lines.push('⋯ thinking…')
+      parts.push(`**❯ ${btwPendingQuestion}**`)
+      parts.push('')
+      parts.push('_⋯ thinking…_')
     }
-    btwTranscriptText.content = lines.join('\n').trimEnd()
+    btwTranscriptMarkdown.content = parts.join('\n').trimEnd()
     btwPanelBox.title = btwBusy
       ? 'btw · thinking… (Esc close · Ctrl+B focus)'
       : 'btw (Esc close · Ctrl+B focus)'
