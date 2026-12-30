@@ -656,7 +656,23 @@ export class NonoCliSandbox extends Service {
       let finished = false
       let rssTimer: NodeJS.Timeout | undefined
 
-      const reap = (extraPids: number[] = []) => {
+      const collectTreePids = (): number[] => {
+        if (!child.pid) return []
+        try {
+          const out = execFileSync(this.psBin, ['-eo', 'pid=,ppid=,pgid=,rss='], {
+            encoding: 'utf8',
+            timeout: 1_000,
+          })
+          return parseProcessTreeRssKb(out, child.pid).pids
+        } catch {
+          return []
+        }
+      }
+
+      const reap = (extraPids?: number[]) => {
+        // Snapshot descendant PIDs before killing the group leader so grandchildren that called
+        // setsid()/setpgid() cannot escape by reparenting to PID 1 after the leader exits.
+        const pidsToKill = extraPids ?? collectTreePids()
         if (child.pid) {
           try {
             process.kill(-child.pid, 'SIGKILL')
@@ -664,7 +680,7 @@ export class NonoCliSandbox extends Service {
             // Process already exited
           }
         }
-        for (const pid of extraPids) {
+        for (const pid of pidsToKill) {
           try {
             process.kill(pid, 'SIGKILL')
           } catch {
