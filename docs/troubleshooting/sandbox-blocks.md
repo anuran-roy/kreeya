@@ -58,10 +58,10 @@ The list replaces the default, so repeat the registries you still want. Allowed 
 
 **Fix.** Install `nono` 0.74.0 or newer from [nono.sh](https://nono.sh) (`brew install nono`), then rerun `./bootstrap.sh`. Bootstrap checks for the right binary and prints install steps when it finds the wrong one.
 
-## mem:unsupported in the status strip
+## mem:watchdog or mem:unsupported in the status strip
 
-**Symptom.** The status strip shows `mem:unsupported`.
+**Symptom.** The status strip shows `mem:watchdog` (or `mem:unsupported`).
 
-**Cause.** The memory cap needs `nono --memory` and cgroup v2, which only Linux offers. macOS and Linux hosts without cgroup v2 memory delegation report `unsupported`. Kreeya adds no `ulimit -v` fallback, because it would crash Node.
+**Cause.** Kernel-enforced memory caps (`nono --memory`) require Linux cgroup v2 with a delegated memory subtree. macOS (Seatbelt) and Linux containers without cgroup v2 delegation do not support `nono --memory`, and `ulimit`/`rlimit` cannot safely replace it (`RLIMIT_RSS` is ignored by XNU and modern Linux, `RLIMIT_DATA` misses `mmap()`, and `RLIMIT_AS` crashes Node/V8 and Go). Kreeya therefore falls back to a host-side RSS watchdog (`mem:watchdog`) that polls aggregate process-tree RSS every 250 ms and kills the process group with `SIGKILL` if it exceeds `security.memoryLimitMb`. `mem:unsupported` appears only if neither cgroup v2 nor `ps` is available.
 
-**Fix.** None needed for local use. Commands still have wall-clock timeouts, output byte caps, and process-group reaping. On a Linux host that should enforce the cap, enable cgroup v2 memory delegation for your user.
+**Fix.** None needed for local use—`mem:watchdog` actively enforces `security.memoryLimitMb` (as a soft polling cap alongside wall-clock timeouts, output byte caps, and process-group reaping). On a Linux host that needs hard kernel-level cgroup enforcement, enable cgroup v2 memory delegation for your user.

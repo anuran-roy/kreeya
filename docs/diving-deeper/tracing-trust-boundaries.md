@@ -62,7 +62,7 @@ The model works in its own worktree on `kreeya/<session-id>`. Commits run on the
 
 - **Allowed domains are tunnels, not filters.** `nono --allow-domain` uses CONNECT without HTTP method filtering. Any allowed domain can receive data as well as serve it. A model with shell access can upload worktree content to an allowed registry.
 - **Toolchains are readable in trusted workspaces.** Anything under a toolchain prefix or `security.allowRead`, including package caches, is visible to model commands.
-- **No memory cap on macOS.** Commands are bounded by wall-clock timeout, output size, and process-group reaping. Linux hosts without cgroup v2 memory delegation behave the same and show `mem:unsupported`.
+- **Soft memory cap on macOS and cgroup-less Linux containers.** `nono --memory` requires Linux cgroup v2 memory delegation. On macOS and containers without it, Kreeya enforces `security.memoryLimitMb` through a host-side RSS watchdog (`mem:watchdog` in the status strip) that polls aggregate process-tree RSS every 250 ms and kills the process group on overshoot. Because it is polling-based (and `ulimit`/`rlimit` cannot safely cap RSS for V8/Go/Rust), a sudden allocation spike can briefly exceed the limit between ticks.
 - **Not multi-tenant.** `nono` is a workstation sandbox. It isolates model commands from your account, not one hostile tenant from another.
 - **The classifier is advisory in `shadow` mode.** `bootstrap.sh` writes `shadow`, which logs verdicts and still asks you. `enforce` lets low-risk commands run unasked.
 - **Read-only file tools see the worktree.** An untrusted session can read every file in the repository, including secrets committed to it.

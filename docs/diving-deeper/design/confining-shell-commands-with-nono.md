@@ -45,6 +45,21 @@ A sandbox that can't run `go build` or `cargo check` pushes the model into guess
 
 `nono` permits outbound network access unless `--block-net` is passed. `buildNonoArgs` adds `--block-net` whenever `allowDomains` is empty and omits `--allow-cwd` when `readOnlyWorktree` is true. Every child spawns with `detached: true` in its own process group so timeouts, `AbortSignal`, and `killBySession(sessionId)` reap detached grandchildren via `process.kill(-pid, 'SIGKILL')`.
 
+### Enforcing memory limits across Linux and macOS
+
+`nono --memory` enforces resident memory limits via Linux cgroup v2, which is unavailable on macOS and in Linux containers that lack a delegated cgroup v2 subtree (including standard CI runners).
+
+Kreeya intentionally does **not** fall back to `ulimit` / `rlimit` on either OS:
+
+- **`RLIMIT_RSS` (`ulimit -m`)** is ignored for enforcement by macOS (XNU) and modern Linux kernels.
+- **`RLIMIT_DATA` (`ulimit -d`)** does not cover `mmap()` allocations, which V8, Go, Rust, and modern allocators rely on.
+- **`RLIMIT_AS` (`ulimit -v`)** caps virtual address space rather than resident memory and crashes Node/V8 and Go runtimes that reserve more than 2 GiB of virtual address space upfront.
+- **macOS jetsam (`memorystatus_control`)** requires private entitlements unavailable to unprivileged user processes.
+
+When cgroup v2 memory enforcement is unavailable, `NonoCliSandbox` falls back to a **host-side RSS watchdog** (`probe.memoryCap === 'rss-watchdog'`, shown as `mem:watchdog` in the status strip). Every 250 ms while a command runs, the host samples POSIX `ps -eo pid=,ppid=,pgid=,rss=` asynchronously, sums resident memory across the union of `pgid === child.pid` and `ppid` descendants, and sends `SIGKILL` to the process group and any detached descendants if aggregate RSS exceeds `security.memoryLimitMb`.
+
+**Trade-off:** The RSS watchdog is a soft, polling-based user-space cap rather than a hard kernel wall—a rapid allocation spike can briefly overshoot between poll intervals before the process tree is killed. It still catches runaway builds, test loops, and memory leaks on both macOS and cgroup-less Linux containers without breaking Node/V8 or Go. If `ps` itself is unavailable, `probe.memoryCap` reports `'unsupported'` (`mem:unsupported`).
+
 ## Related
 
 - [Running sandboxed commands (APIs)](../apis/running-sandboxed-commands.md)

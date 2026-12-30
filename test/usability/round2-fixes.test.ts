@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from 'cordis'
 import { CheckpointManager, commandMatchesPrefix } from '@kreeya/daemon'
 import { KreeyaConfigSchema } from '@kreeya/protocol'
-import { buildNonoArgs, NonoCliSandbox } from '@kreeya/sandbox-nono'
+import { buildNonoArgs, NonoCliSandbox, parseProcessTreeRssKb } from '@kreeya/sandbox-nono'
 import { SessionSkillsService } from '@kreeya/skills'
 import { SessionToolsService } from '@kreeya/tools'
 import { runHardenedGit, runHardenedWorktreeGit, WorkspaceService } from '@kreeya/workspace'
@@ -290,7 +290,7 @@ describe('Round 2 fixes', () => {
     await expect(tools.read(patternPath)).rejects.toThrow(/escapes worktree boundary/i)
   })
 
-  it('Item 5: passes --memory when cgroup v2 is supported and reports unsupported deterministically otherwise', () => {
+  it('Item 5: passes --memory when cgroup v2 is supported and falls back to host-side RSS watchdog otherwise', async () => {
     const linuxWithCgroup = buildNonoArgs(
       {
         sessionId: 'r2-mem-cg',
@@ -325,11 +325,60 @@ describe('Round 2 fixes', () => {
     expect(linuxNoCgroup).not.toContain('--memory')
     expect(linuxNoCgroup[linuxNoCgroup.length - 1]).not.toContain('ulimit -v')
 
+    // Unit test for process-tree RSS aggregation (union of pgid and ppid descendants)
+    const fakePs = [
+      '  100    1  100  10240', // root nono process
+      '  101  100  100  20480', // child in same pgid
+      '  102  101  102  30720', // grandchild that called setsid() (different pgid, descendant via ppid)
+      '  103    1  100   5120', // reparented to PID 1, still in pgid 100
+      '  999    1  999 999999', // unrelated process
+    ].join('\n')
+    const parsed = parseProcessTreeRssKb(fakePs, 100)
+    expect(parsed.totalRssKb).toBe(10240 + 20480 + 30720 + 5120)
+    expect(parsed.pids.sort((a, b) => a - b)).toEqual([100, 101, 102, 103])
+
     const sandboxSupported = new NonoCliSandbox(new Context(), { supportsMemoryFlag: true })
     expect(sandboxSupported.probe.memoryCap).toBe('cgroup')
 
-    const sandboxUnsupported = new NonoCliSandbox(new Context(), { supportsMemoryFlag: false })
+    const sandboxWatchdog = new NonoCliSandbox(new Context(), {
+      supportsMemoryFlag: false,
+      rssPollIntervalMs: 50,
+    })
+    expect(sandboxWatchdog.probe.memoryCap).toBe('rss-watchdog')
+
+    const sandboxUnsupported = new NonoCliSandbox(new Context(), {
+      supportsMemoryFlag: false,
+      psBin: '/nonexistent/ps-binary',
+    })
     expect(sandboxUnsupported.probe.memoryCap).toBe('unsupported')
+
+    // Live sandbox test: RSS watchdog kills a sandboxed process that exceeds memoryLimitMb
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-r2-item5-rss-'))
+    cleanups.push(async () => {
+      await fs.rm(tmp, { recursive: true, force: true })
+    })
+    const wt = path.join(tmp, 'wt')
+    const gitDir = path.join(tmp, '.git')
+    await fs.mkdir(wt, { recursive: true })
+    await fs.mkdir(path.join(gitDir, 'objects'), { recursive: true })
+    await fs.mkdir(path.join(gitDir, 'refs'), { recursive: true })
+    await fs.writeFile(path.join(gitDir, 'HEAD'), 'ref: refs/heads/main\n', 'utf8')
+
+    const res = await sandboxWatchdog.run({
+      sessionId: 'r2-item5-rss',
+      command: `${JSON.stringify(process.execPath)} -e "const b = Buffer.alloc(128 * 1024 * 1024, 1); setTimeout(() => console.log(b.length), 10000)"`,
+      scratchRoot: tmp,
+      worktreeDir: wt,
+      parentGitDir: gitDir,
+      allowDomains: [],
+      memoryLimitMb: 64,
+      timeoutMs: 10_000,
+      maxOutputBytes: 4096,
+    })
+    expect(res.memoryExceeded).toBe(true)
+    expect(res.timedOut).toBe(false)
+    expect(res.stderr).toContain('[sandbox:memory]')
+    expect(res.stderr).toContain('[rss-watchdog]')
   })
 
   it('Item 7: skill-dir refusal message tells the user to run /undo to clear it', async () => {
