@@ -106,12 +106,25 @@ export class ConfigService extends Service {
   }
 
   async isTrustedRepo(repoRoot: string): Promise<boolean> {
+    return this.isTrustedRepoSync(repoRoot)
+  }
+
+  isTrustedRepoSync(repoRoot: string): boolean {
     const registryPath = path.join(this.opts.kreeyaHome, 'trusted-repos.json')
-    const raw = await fsp.readFile(registryPath, 'utf8').catch(() => null)
-    if (!raw) return false
+    let raw: string
+    try {
+      raw = fs.readFileSync(registryPath, 'utf8')
+    } catch {
+      return false
+    }
     try {
       const parsed = JSON.parse(raw) as unknown
-      const realRepo = await fsp.realpath(repoRoot).catch(() => repoRoot)
+      let realRepo = repoRoot
+      try {
+        realRepo = fs.realpathSync(repoRoot)
+      } catch {
+        // Use repoRoot as-is
+      }
       const repoHash = crypto.createHash('sha256').update(realRepo).digest('hex')
       if (Array.isArray(parsed)) {
         return parsed.includes(realRepo) || parsed.includes(repoHash)

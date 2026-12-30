@@ -56,7 +56,7 @@ The list replaces the default, so repeat the registries you still want. Allowed 
 
 **Cause.** The daemon can't find the `nono` sandbox on its `PATH`, or it found the unrelated `nono-cli` npm package.
 
-**Fix.** Install `nono` 0.74.0 or newer from [nono.sh](https://nono.sh) (`brew install nono`), then rerun `./bootstrap.sh`. Bootstrap checks for the right binary and prints install steps when it finds the wrong one.
+**Fix.** Install `nono` 0.74.0 or newer from [nono.sh](https://nono.sh) — on **Linux**: `curl -fsSL https://nono.sh/install.sh | sh`; on **macOS**: `brew install nono` (or `curl -fsSL https://nono.sh/install.sh | sh`) — then rerun `./bootstrap.sh`. Bootstrap checks for the right binary and prints install steps for your OS when it finds the wrong one.
 
 ## mem:watchdog or mem:unsupported in the status strip
 

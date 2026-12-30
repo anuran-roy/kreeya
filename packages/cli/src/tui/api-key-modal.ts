@@ -1,13 +1,40 @@
 import { SUPPORTED_PROVIDERS, SupportedProviderId } from '@kreeya/llm'
 import { truncateToWidth } from './layout'
 
-const PROVIDER_ENV_HINTS: Record<SupportedProviderId, { envVar: string; keyHint: string }> = {
-  openrouter: { envVar: 'OPENROUTER_API_KEY', keyHint: 'sk-or-v1-...' },
-  openai: { envVar: 'OPENAI_API_KEY', keyHint: 'sk-proj-...' },
-  anthropic: { envVar: 'ANTHROPIC_API_KEY', keyHint: 'sk-ant-...' },
-  'google-studio': { envVar: 'GEMINI_API_KEY', keyHint: 'AIza...' },
-  'google-vertex': { envVar: 'GOOGLE_VERTEX_ACCESS_TOKEN', keyHint: 'ya29.... (or gcloud auth print-access-token)' },
-  bedrock: { envVar: 'AWS_BEARER_TOKEN_BEDROCK', keyHint: 'ABSK... (Amazon Bedrock API Key; region via AWS_REGION)' },
+const PROVIDER_ENV_HINTS: Record<
+  SupportedProviderId,
+  { envVar: string; keyHint: string; keyUrl: string }
+> = {
+  openrouter: {
+    envVar: 'OPENROUTER_API_KEY',
+    keyHint: 'sk-or-v1-...',
+    keyUrl: 'https://openrouter.ai/keys',
+  },
+  openai: {
+    envVar: 'OPENAI_API_KEY',
+    keyHint: 'sk-proj-...',
+    keyUrl: 'https://platform.openai.com/api-keys',
+  },
+  anthropic: {
+    envVar: 'ANTHROPIC_API_KEY',
+    keyHint: 'sk-ant-...',
+    keyUrl: 'https://console.anthropic.com/settings/keys',
+  },
+  'google-studio': {
+    envVar: 'GEMINI_API_KEY',
+    keyHint: 'AIza...',
+    keyUrl: 'https://aistudio.google.com/apikey',
+  },
+  'google-vertex': {
+    envVar: 'GOOGLE_VERTEX_ACCESS_TOKEN',
+    keyHint: 'ya29.... (or gcloud auth print-access-token)',
+    keyUrl: 'https://console.cloud.google.com/vertex-ai',
+  },
+  bedrock: {
+    envVar: 'AWS_BEARER_TOKEN_BEDROCK',
+    keyHint: 'ABSK... (Amazon Bedrock API Key; region via AWS_REGION)',
+    keyUrl: 'https://console.aws.amazon.com/bedrock',
+  },
 }
 
 export interface ApiKeyModalState {
@@ -37,8 +64,14 @@ export class ApiKeyModalController {
     this.configScope = opts.configScope
   }
 
-  get envHint(): { envVar: string; keyHint: string } {
-    return PROVIDER_ENV_HINTS[this.provider] ?? { envVar: 'API_KEY', keyHint: '...' }
+  get envHint(): { envVar: string; keyHint: string; keyUrl: string } {
+    return (
+      PROVIDER_ENV_HINTS[this.provider] ?? {
+        envVar: 'API_KEY',
+        keyHint: '...',
+        keyUrl: 'https://openrouter.ai/keys',
+      }
+    )
   }
 
   validateKey(rawKey: string): { ok: true; token: string } | { ok: false; error: string } {
@@ -64,6 +97,7 @@ export class ApiKeyModalController {
       rule,
       truncateToWidth(`Model:   ${this.pendingModelId}`, width),
       truncateToWidth(`No API key found in ~/.kreeya/auth.json or $${hint.envVar}.`, width),
+      truncateToWidth(`Get key: ${hint.keyUrl}`, width),
       truncateToWidth(`Format:  ${hint.keyHint}`, width),
       truncateToWidth(`Storage: ~/.kreeya/auth.json (mode 0600, host-only, hidden from nono)`, width),
     ]

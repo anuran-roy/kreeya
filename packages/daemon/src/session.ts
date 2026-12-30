@@ -1405,7 +1405,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     return [
       `[kreeya turn ${turnCtx.turn} | model=${modelName}]`,
       `Received: ${trimmed}`,
-      `No LLM model selected yet — press Ctrl+M (or type /models) to pick a provider & model.`,
+      `No LLM model selected yet — press Ctrl+M (/models) in the TUI, or run \`kreeya --prompt "/model <provider>/<id>"\` (or pass \`--model <provider>/<id>\`).`,
       `Active skills: ${activeSkills.map((s) => s.id).join(', ') || 'none'}`,
       `Loaded instructions: ${instructions.length}`,
     ].join('\n')
@@ -2503,6 +2503,10 @@ export class ManagedSession {
    * the user must explicitly run `/trust` for this session and base commit.
    */
   async isEffectiveTrusted(): Promise<boolean> {
+    return this.isEffectiveTrustedSync()
+  }
+
+  isEffectiveTrustedSync(): boolean {
     if (this.ephemeralTrust) {
       return true
     }
@@ -2510,7 +2514,7 @@ export class ManagedSession {
       return this.state.trustedCommit === this.workspace.paths.baseSha
     }
     return this.sessionCtx.config
-      ? this.sessionCtx.config.isTrustedRepo(this.workspace.paths.repoRoot)
+      ? this.sessionCtx.config.isTrustedRepoSync(this.workspace.paths.repoRoot)
       : false
   }
 
