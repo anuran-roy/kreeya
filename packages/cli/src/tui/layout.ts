@@ -3,6 +3,14 @@ import { TokenUsageSummary } from '../tui'
 export const MIN_TERMINAL_WIDTH = 60
 export const MIN_TERMINAL_HEIGHT = 14
 export const MAX_CONTENT_WIDTH = 120
+/** `/btw` side panel takes at most this fraction of the terminal width. */
+export const BTW_PANEL_MAX_WIDTH_RATIO = 0.35
+
+/** Width in cells of the `/btw` side panel: up to 35% of the window, never more. */
+export function computeBtwPanelWidth(termWidth: number): number {
+  if (!Number.isFinite(termWidth) || termWidth <= 0) return 0
+  return Math.max(1, Math.floor(termWidth * BTW_PANEL_MAX_WIDTH_RATIO))
+}
 
 export interface UiKeyEvent {
   name?: string

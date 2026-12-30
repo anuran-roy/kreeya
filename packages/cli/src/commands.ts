@@ -76,6 +76,11 @@ export async function dispatchCliInput(
     return { output: '/edit is only available in the interactive TUI.' }
   }
 
+  // The TUI intercepts /btw to open its right-side panel. Headless/queued input has no panel.
+  if (input === '/btw' || input.startsWith('/btw ') || input.startsWith('/btw\n')) {
+    return { output: '/btw is only available in the interactive TUI.' }
+  }
+
   if (input === '/status') {
     const state = await client.getSession(sessionId)
     const lines = [
