@@ -60,3 +60,33 @@ jobs:
           GIT_AUTHOR_EMAIL: ci@local
           GIT_COMMITTER_NAME: ci
           GIT_COMMITTER_EMAIL: ci@local
+
+  smoke:
+    name: smoke (clean install -> first mock turn)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install bun and nono using documented Linux commands
+        shell: bash
+        run: |
+          curl -fsSL https://bun.sh/install | bash
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+          curl -fsSL https://nono.sh/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Bootstrap from scratch and complete a mock turn
+        shell: bash
+        run: |
+          export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
+          ./bootstrap.sh
+          which kreeya
+          node scripts/ci-smoke.mjs
