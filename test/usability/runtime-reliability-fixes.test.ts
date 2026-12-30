@@ -434,7 +434,8 @@ describe('Runtime reliability fixes: non-interactive approvals, retries, edit un
     await fs.writeFile(path.join(repo, 'big.txt'), 'A'.repeat(70_000), 'utf8')
     await fs.writeFile(
       path.join(repo, 'many.txt'),
-      Array.from({ length: 120 }, (_, i) => `MATCH_LINE_${i}`).join('\n') + '\n',
+      // Line 0 is minified-file sized: grep must cut it, not send it whole
+      Array.from({ length: 120 }, (_, i) => `MATCH_LINE_${i}` + (i === 0 ? 'x'.repeat(100_000) : '')).join('\n') + '\n',
       'utf8',
     )
     await runHardenedGit(repo, ['add', '.'])
@@ -568,6 +569,8 @@ describe('Runtime reliability fixes: non-interactive approvals, retries, edit un
     // 1. Explicit truncation notices on read_file (64k) and grep_files (100 matches) + live tool_result push events
     expect(turn1BigOutput).toContain('[truncated: showed first 64,000 of 70,000 chars]')
     expect(turn1GrepOutput).toContain('[truncated: showed first 100 of 120 matches')
+    expect(turn1GrepOutput).toContain('… [line cut at 300 chars]')
+    expect(turn1GrepOutput.length).toBeLessThan(10_000)
     expect(pushedToolResults.some((r) => r.tool === 'read_file' && r.output.includes('AAAA'))).toBe(true)
     expect(pushedToolResults.some((r) => r.tool === 'grep_files' && r.output.includes('MATCH_LINE_0'))).toBe(true)
 
