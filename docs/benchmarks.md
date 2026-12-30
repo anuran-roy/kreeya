@@ -15,15 +15,18 @@ The confidence intervals overlap almost completely. The gap is three trials out 
 
 ### By language
 
-| Language | Kreeya | OpenCode |
-|---|---|---|
-| Go | 87 / 102 | 87 / 102 |
-| Python | 72 / 102 | 75 / 102 |
-| TypeScript | 68 / 105 | 73 / 105 |
-| JavaScript | 14 / 15 | 14 / 15 |
-| Rust | 12 / 15 | 7 / 15 |
+DeepSWE's 113 tasks span five languages. Each task ran 3 times per agent.
 
-Kreeya ties on Go and JavaScript, leads on Rust, and trails a little on Python and TypeScript.
+| Language | Tasks | Trials | Kreeya solved | Kreeya rate | OpenCode solved | OpenCode rate | Difference |
+|---|---|---|---|---|---|---|---|
+| Go | 34 | 102 | 87 | 85.3% | 87 | 85.3% | tie |
+| Python | 34 | 102 | 72 | 70.6% | 75 | 73.5% | −2.9 pts |
+| TypeScript | 35 | 105 | 68 | 64.8% | 73 | 69.5% | −4.8 pts |
+| JavaScript | 5 | 15 | 14 | 93.3% | 14 | 93.3% | tie |
+| Rust | 5 | 15 | 12 | 80.0% | 7 | 46.7% | +33.3 pts |
+| **All** | **113** | **339** | **253** | **74.6%** | **256** | **75.5%** | −0.9 pts |
+
+Kreeya ties on Go and JavaScript, leads on Rust, and trails a little on Python and TypeScript. JavaScript and Rust have only 5 tasks each, so treat their rates as rough.
 
 ## How the test was run
 
