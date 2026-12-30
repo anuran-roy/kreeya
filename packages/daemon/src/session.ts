@@ -1478,6 +1478,8 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     ...turnCtx.history,
     { role: 'user', content: expandedUserPrompt },
   ]
+  // Kept verbatim through compaction: the summary only sees 1,200 chars of it
+  const turnPrompt = messages[messages.length - 1]
   const configuredMaxToolCalls = config.preferences.maxToolCalls ?? 200
   const maxToolRounds = configuredMaxToolCalls === -1 ? Number.POSITIVE_INFINITY : configuredMaxToolCalls
   const warnBeforeCapRounds = Number.isFinite(maxToolRounds)
@@ -1544,9 +1546,19 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     return `ASSISTANT: ${parts.join(' | ')}`
   }
 
+  // Compact at 150k input tokens, or 85% of a smaller window: on 1M-token models every round past 150k resends the whole history
+  const AUTO_COMPACT_TOKENS = 150_000
+  const proactiveBudgetTokens = Math.max(8_000, Math.min(AUTO_COMPACT_TOKENS, Math.floor(spec.contextWindow * 0.85)))
+  // The provider's reported input tokens for the last request, plus an estimate for messages added since
+  let lastUsage: { inputTokens: number; messageCount: number } | null = null
+  const contextTokens = (): number =>
+    lastUsage && lastUsage.inputTokens > 0
+      ? lastUsage.inputTokens + estimateTotalTokens(messages.slice(lastUsage.messageCount))
+      : estimateTotalTokens(messages)
+
   const compactMessagesOnOverflow = async (): Promise<boolean> => {
     if (messages.length <= 2) return false
-    const targetTailTokens = Math.max(2_000, Math.floor(spec.contextWindow * 0.25))
+    const targetTailTokens = Math.max(2_000, Math.floor(proactiveBudgetTokens * 0.25))
     const maxKeep = Math.max(2, Math.floor(messages.length / 2))
     let keepCount = 0
     let tailTokens = 0
@@ -1613,6 +1625,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     messages.splice(
       0,
       messages.length,
+      ...(dropped.includes(turnPrompt) ? [turnPrompt] : []),
       {
         role: 'user',
         content: `[In-turn context compacted (${dropped.length} earlier messages summarized)]\n${summary}`,
@@ -1620,15 +1633,14 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
       ...restoredSkillMessages,
       ...keepTail,
     )
+    lastUsage = null
     return true
   }
-
-  const proactiveBudgetTokens = Math.max(8_000, Math.floor(spec.contextWindow * 0.85))
 
   let fullReply = ''
   try {
     for (let round = 0; round < maxToolRounds; round++) {
-      if (messages.length > 4 && estimateTotalTokens(messages) > proactiveBudgetTokens) {
+      if (messages.length > 4 && contextTokens() > proactiveBudgetTokens) {
         await compactMessagesOnOverflow()
       }
       let roundText = ''
@@ -1679,6 +1691,8 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
               })
             } else if (ev.type === 'done') {
               roundStopReason = ev.stopReason
+              // messages is unchanged while streaming, so its length is what this request sent
+              lastUsage = { inputTokens: ev.usage.inputTokens, messageCount: messages.length }
               const costUsd = estimateUsageCostUsd(spec, ev.usage)
               sessionCtx.usageLedger?.record(turnCtx.rootSessionId, {
                 ...ev.usage,
