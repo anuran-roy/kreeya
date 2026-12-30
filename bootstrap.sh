@@ -26,16 +26,29 @@ command -v pnpm >/dev/null 2>&1 || fail "pnpm is required. Install via corepack 
 
 MIN_NONO_VERSION="0.74.0"
 
+nono_install_hint() {
+  if [[ "$OS" == "Linux" ]]; then
+    printf '%s' "curl -fsSL https://nono.sh/install.sh | sh"
+  else
+    printf '%s' "brew install nono (or: curl -fsSL https://nono.sh/install.sh | sh)"
+  fi
+}
+
 verify_nono() {
+  local install_cmd
+  install_cmd="$(nono_install_hint)"
+
   if ! command -v nono >/dev/null 2>&1; then
     fail "'nono' capability-based sandbox (>= ${MIN_NONO_VERSION}) is required on PATH.
-Install the real nono sandbox from https://nono.sh (e.g. 'brew install nono' on macOS/Linuxbrew).
+Install the real nono sandbox from https://nono.sh:
+  ${install_cmd}
 NOTE: Do NOT install the unrelated npm package 'nono-cli' — it is a different tool."
   fi
 
   if ! nono run --help 2>/dev/null | grep -q -- '--block-net'; then
     fail "The 'nono' binary at $(command -v nono) is NOT the capability-based sandbox from https://nono.sh (it lacks 'nono run --block-net').
-If you installed the unrelated npm package 'nono-cli', uninstall it and install the real nono (>= ${MIN_NONO_VERSION}) from https://nono.sh (e.g. 'brew install nono')."
+If you installed the unrelated npm package 'nono-cli', uninstall it and install the real nono (>= ${MIN_NONO_VERSION}) from https://nono.sh:
+  ${install_cmd}"
   fi
 
   local ver
