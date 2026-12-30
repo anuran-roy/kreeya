@@ -4,7 +4,11 @@ This guide takes you from a fresh clone to running `kreeya`, executing a kernel-
 
 ## Bootstrapping your workstation
 
-`kreeya` targets Linux and macOS. It requires `git`, `pnpm`, `bun` (for the `@opentui/core` terminal renderer), and the **`nono` capability-based OS sandbox** (`>= 0.74.0`) from [nono.sh](https://nono.sh) (install via `brew install nono` on macOS/Linuxbrew or from [nono.sh](https://nono.sh)).
+`kreeya` targets Linux and macOS. It requires `git`, `pnpm`, `bun` (for the `@opentui/core` terminal renderer), and the **`nono` capability-based OS sandbox** (`>= 0.74.0`) from [nono.sh](https://nono.sh):
+
+- **Install `bun`:** `curl -fsSL https://bun.sh/install | bash` (then `export PATH="$HOME/.bun/bin:$PATH"`)
+- **Install `nono` on Linux:** `curl -fsSL https://nono.sh/install.sh | sh` (then `export PATH="$HOME/.local/bin:$PATH"` if needed)
+- **Install `nono` on macOS:** `brew install nono` (or `curl -fsSL https://nono.sh/install.sh | sh`)
 
 > **Note:** `nono` is the OS-enforced capability sandbox at [nono.sh](https://nono.sh) — **not** the unrelated `nono-cli` package on npm. `bootstrap.sh` verifies that `nono` supports `nono run --block-net` and fails with install instructions if it is missing or the wrong binary is on `PATH`.
 
@@ -99,7 +103,9 @@ A headless run has no one to answer an approval prompt, so a command that needs 
 
 ## Connecting a model on first run
 
-`bootstrap.sh` writes `preferences.model: "default"`, which names no model. Your first chat prompt opens the model picker (`/models`, `Ctrl+M`) instead of starting a turn. If the chosen provider has no stored key, the picker asks for one and saves it to `~/.kreeya/auth.json` with mode `0600`. That file sits under `blockedPaths`, so sandboxed commands can't read it.
+Running a turn requires an API key from a supported LLM provider account (such as [OpenRouter](https://openrouter.ai/keys), [OpenAI](https://platform.openai.com/api-keys), [Anthropic](https://console.anthropic.com/settings/keys), or [Google AI Studio](https://aistudio.google.com/apikey)).
+
+`bootstrap.sh` writes `preferences.model: "default"`, which names no model. Your first chat prompt opens the model picker (`/models`, `Ctrl+M`) and holds your prompt until you finish setup. If the chosen provider has no stored key, the key modal prints the provider's key URL, accepts your key, saves it to `~/.kreeya/auth.json` with mode `0600`, and runs your prompt. `~/.kreeya/auth.json` sits under `blockedPaths`, so sandboxed commands can't read it.
 
 To store a key without the picker, use `/login` or export the provider's variable before launching. A key saved with `/login` takes precedence over the environment. Lines that start with `/login` never enter prompt history.
 
@@ -111,7 +117,13 @@ To store a key without the picker, use `/login` or export the provider's variabl
 export OPENROUTER_API_KEY=...   # also ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, AWS_BEARER_TOKEN_BEDROCK
 ```
 
-`/model <provider>/<id>` switches models and saves the choice to `config.json`. Headless `--prompt` runs use that saved model. A model id missing from Kreeya's catalog still works, but it gets a 128k context window and a 16,384-token output cap. A reasoning model can spend that whole cap thinking and end the turn without an edit. Set the model's published limits in `~/.kreeya/config.json`:
+`/model <provider>/<id>` switches models and saves the choice to `config.json`. To configure a model headlessly without opening the TUI, run:
+
+```bash
+kreeya --prompt "/model openai/gpt-4.1"
+```
+
+Headless `--prompt` runs use that saved model (or pass `--model <provider>/<id>` for a single run). A model id missing from Kreeya's catalog still works, but it gets a 128k context window and a 16,384-token output cap. A reasoning model can spend that whole cap thinking and end the turn without an edit. Set the model's published limits in `~/.kreeya/config.json`:
 
 ```json
 {

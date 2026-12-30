@@ -1,9 +1,12 @@
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { Context } from 'cordis'
 import { afterEach, describe, expect, it } from 'vitest'
 import { formatSandboxRules } from '@kreeya/daemon'
-import { buildNonoArgs, detectLanguageToolchainPaths } from '@kreeya/sandbox-nono'
+import { buildNonoArgs, detectLanguageToolchainPaths, NonoCliSandbox } from '@kreeya/sandbox-nono'
+import { runHardenedGit, WorkspaceService } from '@kreeya/workspace'
 
 const tmpDirs: string[] = []
 afterEach(() => {
@@ -91,4 +94,105 @@ describe('sandbox language toolchains', () => {
     expect(withDomains).toContain('Permission denied')
     expect(formatSandboxRules([])).toContain('Network: blocked')
   })
+
+  it('builds a real Go and a real Rust project inside nono when trustedWorkspace is true', async () => {
+    const hasBin = (name: string) => {
+      try {
+        execFileSync('/usr/bin/which', [name], { stdio: 'ignore' })
+        return true
+      } catch {
+        return false
+      }
+    }
+    const hasGo = hasBin('go')
+    const hasCargo = hasBin('cargo')
+    expect(hasGo || hasCargo).toBe(true)
+
+    // Provision a real worktree via WorkspaceService (placed under .scratch, outside macOS /var/folders)
+    const scratchBase = path.join(process.cwd(), '.scratch')
+    fs.mkdirSync(scratchBase, { recursive: true })
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(scratchBase, 'kreeya-toolchain-live-')))
+    tmpDirs.push(root)
+    const repo = path.join(root, 'repo')
+    const home = path.join(root, 'home')
+    fs.mkdirSync(path.join(repo, 'go-app'), { recursive: true })
+    fs.mkdirSync(path.join(repo, 'rust-app', 'src'), { recursive: true })
+
+    fs.writeFileSync(path.join(repo, 'go-app', 'go.mod'), 'module example.com/smoke\n\ngo 1.21\n', 'utf8')
+    fs.writeFileSync(
+      path.join(repo, 'go-app', 'main.go'),
+      'package main\nimport "fmt"\nfunc main() { fmt.Println("go-nono-ok") }\n',
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(repo, 'rust-app', 'Cargo.toml'),
+      '[package]\nname = "smoke"\nversion = "0.1.0"\nedition = "2021"\n',
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(repo, 'rust-app', 'src', 'main.rs'),
+      'fn main() { println!("rust-nono-ok"); }\n',
+      'utf8',
+    )
+
+    await runHardenedGit(repo, ['init'])
+    await runHardenedGit(repo, ['add', '.'])
+    await runHardenedGit(repo, ['commit', '-m', 'init'], {
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@local',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@local',
+    })
+
+    const ctx = new Context()
+    const ws = await WorkspaceService.provision(ctx, {
+      kreeyaHome: home,
+      sessionId: 'tc-live',
+      repoRoot: repo,
+      mode: 'root',
+    })
+    const sandbox = new NonoCliSandbox(ctx)
+
+    try {
+      if (hasGo) {
+        const goRes = await sandbox.run({
+          sessionId: 'tc-go',
+          command: 'cd go-app && go build -o ./smoke . && ./smoke',
+          scratchRoot: ws.paths.scratchRoot,
+          worktreeDir: ws.paths.worktreePath,
+          parentGitDir: ws.paths.parentGitDir,
+          worktreeGitDir: ws.paths.worktreeGitDir,
+          gitViewDir: ws.paths.gitViewDir,
+          trustedWorkspace: true,
+          allowDomains: [],
+          memoryLimitMb: 2048,
+          timeoutMs: 30_000,
+          maxOutputBytes: 64 * 1024,
+        })
+        expect(goRes.code, `go build failed: ${goRes.stderr}`).toBe(0)
+        expect(goRes.stdout.trim()).toBe('go-nono-ok')
+      }
+
+      if (hasCargo) {
+        const rustRes = await sandbox.run({
+          sessionId: 'tc-rust',
+          command: 'cd rust-app && cargo run --offline --quiet',
+          scratchRoot: ws.paths.scratchRoot,
+          worktreeDir: ws.paths.worktreePath,
+          parentGitDir: ws.paths.parentGitDir,
+          worktreeGitDir: ws.paths.worktreeGitDir,
+          gitViewDir: ws.paths.gitViewDir,
+          trustedWorkspace: true,
+          allowDomains: [],
+          memoryLimitMb: 2048,
+          timeoutMs: 30_000,
+          maxOutputBytes: 64 * 1024,
+        })
+        expect(rustRes.code, `cargo run failed: ${rustRes.stderr}`).toBe(0)
+        expect(rustRes.stdout.trim()).toBe('rust-nono-ok')
+      }
+    } finally {
+      await ws.cleanup().catch(() => {})
+    }
+  }, 60_000)
 })
