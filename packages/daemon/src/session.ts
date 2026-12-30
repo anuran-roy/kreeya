@@ -1318,7 +1318,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     return [
       `[kreeya turn ${turnCtx.turn} | model=${modelName}]`,
       `Received: ${trimmed}`,
-      `No LLM model selected yet — press Ctrl+M (or type /models) to pick a provider & model.`,
+      `No LLM model selected yet — press Ctrl+M (/models) in the TUI, or run \`kreeya --prompt "/model <provider>/<id>"\` (or pass \`--model <provider>/<id>\`).`,
       `Active skills: ${activeSkills.map((s) => s.id).join(', ') || 'none'}`,
       `Loaded instructions: ${instructions.length}`,
     ].join('\n')

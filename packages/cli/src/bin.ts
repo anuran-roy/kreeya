@@ -18,6 +18,7 @@ export interface CliArgs {
   sessionId?: string
   resumeSessionId?: string
   prompt?: string
+  model?: string
   trust: boolean
   yesInSandbox: boolean
   apply: boolean
@@ -41,6 +42,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   let sessionId: string | undefined
   let resumeSessionId: string | undefined
   let prompt: string | undefined
+  let model: string | undefined
   let trust = false
   let yesInSandbox = false
   let apply = false
@@ -74,6 +76,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
       sessionId = argv[++i]
     } else if ((arg === '-p' || arg === '--prompt') && argv[i + 1]) {
       prompt = argv[++i]
+    } else if ((arg === '-m' || arg === '--model') && argv[i + 1]) {
+      model = argv[++i]
     } else if (arg === '--trust') {
       trust = true
     } else if (arg === '--yes-in-sandbox') {
@@ -96,6 +100,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     sessionId,
     resumeSessionId,
     prompt,
+    model,
     trust,
     yesInSandbox,
     apply,
@@ -155,6 +160,7 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
         'Options:',
         '  -r, --resume <id>     Resume a previous session by ID (restores transcript & state)',
         '  -p, --prompt <text>   Run a single prompt or slash command non-interactively',
+        '  -m, --model <id>      Select provider/model (e.g. openai/gpt-4.1) before running',
         '  --trust               (--prompt only) Trust this repo for this run only (saves nothing)',
         '  --yes-in-sandbox      (--prompt only) Skip approval prompts; keeps nono sandbox & hardDeny',
         '  --apply               (--prompt only) Apply worktree changes to repo when turn ends',
@@ -280,6 +286,15 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<vo
     }
 
     activeSessionId = session.sessionId
+
+    if (args.model) {
+      const modelRes = await client.slash(session.sessionId, `/model ${args.model}`)
+      if (modelRes.output && isFailedPromptOutput(modelRes.output)) {
+        process.stdout.write(`${modelRes.output}\n`)
+        process.exitCode = 1
+        return
+      }
+    }
 
     if (args.prompt) {
       const res = await dispatchCliInput(client, session.sessionId, args.prompt)
