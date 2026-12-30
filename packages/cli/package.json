@@ -17,6 +17,6 @@
     "@kreeya/llm": "workspace:*",
     "@kreeya/protocol": "workspace:*",
     "@opentui/core": "0.9.19",
-    "zod": "3.24.4"
+    "zod": "4.6.6"
   }
 }
