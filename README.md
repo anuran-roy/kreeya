@@ -87,9 +87,10 @@ Kreeya works with Nono - an agent sandbox, and as such, has relatively limited c
 
 - **OS:** Linux (kernel 5.13+, Landlock + seccomp + cgroup v2) or macOS 10.15+ (Seatbelt). Windows is not supported.
 
-- **Runtime:** `bun`, `pnpm` >= 10, `git`, and **`nono` >= 0.74.0** — the capability-based OS sandbox from [nono.sh](https://nono.sh) (**not** the unrelated `nono-cli` package on npm):
-  - **Linux:** `curl -fsSL https://nono.sh/install.sh | sh`
-  - **macOS:** `brew install nono` (or `curl -fsSL https://nono.sh/install.sh | sh`)
+- **Runtime:** `git`, `pnpm` >= 10, `bun`, and **`nono` >= 0.74.0** — the capability-based OS sandbox from [nono.sh](https://nono.sh) (**not** the unrelated `nono-cli` package on npm):
+  - **Install `bun`:** `curl -fsSL https://bun.sh/install | bash` (then `export PATH="$HOME/.bun/bin:$PATH"`)
+  - **Install `nono` (Linux):** `curl -fsSL https://nono.sh/install.sh | sh` (then `export PATH="$HOME/.local/bin:$PATH"` if needed)
+  - **Install `nono` (macOS):** `brew install nono` (or `curl -fsSL https://nono.sh/install.sh | sh`)
 
 - **Terminal:** UTF-8 TTY, minimum **60×14** cells.
 

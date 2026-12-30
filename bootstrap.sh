@@ -21,7 +21,16 @@ fi
 
 # 2. Check prerequisites (bun, pnpm, git, nono)
 command -v git >/dev/null 2>&1 || fail "git is required"
-command -v bun >/dev/null 2>&1 || fail "bun is required for OpenTUI (@opentui/core). Install from https://bun.sh"
+
+if ! command -v bun >/dev/null 2>&1; then
+  if [[ -x "$HOME/.bun/bin/bun" ]]; then
+    fail "bun is installed at ~/.bun/bin but not on PATH. Run:
+  export PATH=\"\$HOME/.bun/bin:\$PATH\""
+  fi
+  fail "bun is required for OpenTUI (@opentui/core). Install with:
+  curl -fsSL https://bun.sh/install | bash"
+fi
+
 command -v pnpm >/dev/null 2>&1 || fail "pnpm is required. Install via corepack enable or https://pnpm.io"
 
 MIN_NONO_VERSION="0.74.0"
@@ -39,6 +48,15 @@ verify_nono() {
   install_cmd="$(nono_install_hint)"
 
   if ! command -v nono >/dev/null 2>&1; then
+    local known_nono_dirs=("$HOME/.local/bin" "$HOME/.cargo/bin" "/opt/homebrew/bin" "/usr/local/bin")
+    for dir in "${known_nono_dirs[@]}"; do
+      if [[ -x "$dir/nono" ]]; then
+        local display_dir="${dir/#$HOME/~}"
+        local export_dir="${dir/#$HOME/\$HOME}"
+        fail "nono is installed at ${display_dir} but not on PATH. Run:
+  export PATH=\"${export_dir}:\$PATH\""
+      fi
+    done
     fail "'nono' capability-based sandbox (>= ${MIN_NONO_VERSION}) is required on PATH.
 Install the real nono sandbox from https://nono.sh:
   ${install_cmd}

@@ -6,7 +6,8 @@ This guide takes you from a fresh clone to running `kreeya`, executing a kernel-
 
 `kreeya` targets Linux and macOS. It requires `git`, `pnpm`, `bun` (for the `@opentui/core` terminal renderer), and the **`nono` capability-based OS sandbox** (`>= 0.74.0`) from [nono.sh](https://nono.sh):
 
-- **Install `nono` on Linux:** `curl -fsSL https://nono.sh/install.sh | sh`
+- **Install `bun`:** `curl -fsSL https://bun.sh/install | bash` (then `export PATH="$HOME/.bun/bin:$PATH"`)
+- **Install `nono` on Linux:** `curl -fsSL https://nono.sh/install.sh | sh` (then `export PATH="$HOME/.local/bin:$PATH"` if needed)
 - **Install `nono` on macOS:** `brew install nono` (or `curl -fsSL https://nono.sh/install.sh | sh`)
 
 > **Note:** `nono` is the OS-enforced capability sandbox at [nono.sh](https://nono.sh) — **not** the unrelated `nono-cli` package on npm. `bootstrap.sh` verifies that `nono` supports `nono run --block-net` and fails with install instructions if it is missing or the wrong binary is on `PATH`.
