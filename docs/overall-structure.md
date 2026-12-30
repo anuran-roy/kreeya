@@ -14,6 +14,10 @@
 - [Getting Started](./getting-started.md) — Bootstrapping `kreeya`, running the daemons, connecting a model provider, executing a confined shell command, approving a skill, launching the OpenTUI client, and working with multiple session tabs.
 - [Developer Workflow: Coding Harness vs. Kreeya](./developer-workflow.md) — Side-by-side comparison of a mainstream coding harness and Kreeya: worktrees vs. in-place edits, read-only-by-default trust, the `nono` sandbox, host-owned git, sub-agent isolation, and the `/diff` → `/apply` → `/push` lifecycle.
 
+### Benchmarks
+
+- [Benchmarks](./benchmarks.md) — DeepSWE results for Kreeya against OpenCode with the sandbox at full strength: solve rate, method, the toolchain fix, and the time and cost trade-offs.
+
 ### Troubleshooting
 
 - [Troubleshooting](./troubleshooting/README.md) — Symptom, cause, and fix for sandbox blocks, model and credential errors, and trust or headless refusals.

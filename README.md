@@ -146,6 +146,7 @@ Each case executes a real hostile operation and asserts it is refused:
 ## Documentation & Development
 
 - **[Documentation](docs/README.md)**: start here. Getting Started, design and API deep dives, extension guides, reference, and troubleshooting.
+- **[Benchmarks](docs/benchmarks.md)**: Kreeya runs every command in a kernel sandbox and still matches OpenCode on DeepSWE (74.6% vs 75.5% solved, same model and limits).
 - **Every docs page in one list** (architecture, security model, configuration, slash commands, and shortcuts): [docs/overall-structure.md](docs/overall-structure.md)
 - **Developer workflow comparison** (how a normal coding harness works vs. how Kreeya works — worktrees, read-only trust, sandboxing, host-owned git): [docs/developer-workflow.md](docs/developer-workflow.md)
 - **Typecheck & tests:**
