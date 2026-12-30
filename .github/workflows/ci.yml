@@ -5,13 +5,13 @@ on:
     branches: [main]
   pull_request:
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   test:
     name: test (${{ matrix.os }})
+    concurrency:
+      group: ci-${{ github.ref }}-${{ matrix.os }}
+      # Never cancel macOS jobs (which queue longer) or main pushes so macOS coverage actually completes.
+      cancel-in-progress: ${{ matrix.os != 'macos-latest' && github.ref != 'refs/heads/main' }}
     strategy:
       fail-fast: false
       matrix:
