@@ -86,7 +86,17 @@ Kreeya works with Nono - an agent sandbox, and as such, has relatively limited c
 
 ## Roadmap
 
-Planned work is tracked in [roadmap/](roadmap/README.md), with one page and one GitHub issue per feature: more LLM providers, fullscreen and word wrap, prompt box fixes (multiline and image paste), built-in skill slash commands, web search, a `browse()` tool, swappable compaction, a one-line installer, and `/fleet` for running other coding agents in sandboxed worktrees.
+Details and suggested order: [roadmap/](roadmap/README.md).
+
+- [ ] [More LLM providers](roadmap/llm-providers.md) ([#35](https://github.com/anuran-roy/kreeya/issues/35)): add providers beyond OpenAI, Anthropic, OpenRouter, Gemini (AI Studio and Vertex AI) and AWS Bedrock, and fix Bedrock.
+- [ ] [Fullscreen and viewport handling](roadmap/fullscreen-and-viewport.md) ([#36](https://github.com/anuran-roy/kreeya/issues/36)): fullscreen mode, word wrap, viewport detection.
+- [ ] [Prompt box fixes](roadmap/prompt-box.md) ([#37](https://github.com/anuran-roy/kreeya/issues/37)): native multiline paste (no more `/edit` workaround) and image paste.
+- [ ] [Built-in skill slash commands](roadmap/skills-slash-commands.md) ([#38](https://github.com/anuran-roy/kreeya/issues/38)): `/<SKILL_NAME>` for skills that ship with Kreeya.
+- [ ] [Web search tool](roadmap/web-search.md) ([#39](https://github.com/anuran-roy/kreeya/issues/39)): a built-in web search tool, with optional third-party providers.
+- [ ] [Browser extension](roadmap/browse.md) ([#40](https://github.com/anuran-roy/kreeya/issues/40)): a `browse()` tool backed by the user's browser or a headless agentic browser.
+- [ ] [Token efficiency and swappable compaction](roadmap/compaction.md) ([#41](https://github.com/anuran-roy/kreeya/issues/41)): better token use and a pluggable compaction substrate.
+- [ ] [One-line installer](roadmap/installer.md) ([#42](https://github.com/anuran-roy/kreeya/issues/42)): a `curl -fsSL ... | sh` script that installs pnpm, bun and nono if needed.
+- [ ] [`/fleet`](roadmap/fleet.md) ([#43](https://github.com/anuran-roy/kreeya/issues/43)): detect other coding agents on the machine and run them on tasks in sandboxed worktrees.
 
 ## Requirements
 
