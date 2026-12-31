@@ -17,6 +17,7 @@ import {
   estimateUsageCostUsd,
   LlmProviderError,
   LlmRequest,
+  LlmUsage,
   ModelSpec,
   SUPPORTED_PROVIDERS,
 } from '@kreeya/llm'
@@ -1239,6 +1240,19 @@ export function buildBtwMainChatContext(
   return omitted > 0
     ? `[${omitted} earlier main-chat entries omitted to fit the context budget]\n\n${kept.join('\n\n')}`
     : kept.join('\n\n')
+}
+
+/** Persisted `/btw` exchanges, in the order they were asked. */
+export function btwExchangesFromEvents(
+  events: readonly SessionEvent[],
+): Array<{ question: string; answer: string; ts: string }> {
+  const out: Array<{ question: string; answer: string; ts: string }> = []
+  for (const ev of events) {
+    if (ev.type === 'btw_exchange') {
+      out.push({ question: ev.question, answer: ev.answer, ts: ev.ts })
+    }
+  }
+  return out
 }
 
 /** System prompt for `/btw`: the main chat transcript is the only source of facts. */
@@ -3003,8 +3017,10 @@ export class ManagedSession {
 
   /**
    * Answers a `/btw` side question using only the main chat transcript as context. This is
-   * deliberately isolated from the main turn: no tools, no event log writes, no turn state,
-   * and no usage-ledger mutation.
+   * deliberately isolated from the main turn: no tools, no turn state, and no transcript
+   * events. It does record the spend (a `usage_recorded` event with `source: 'btw'`, which
+   * has no transcript echo) and persists the exchange as a `btw_exchange` event so the
+   * answer survives closing the panel.
    */
   async askBtw(
     question: string,
@@ -3041,6 +3057,7 @@ export class ManagedSession {
       { role: 'user', content: trimmed },
     ]
     let answer = ''
+    let usage: LlmUsage | undefined
     for await (const ev of this.sessionCtx.llm.stream({
       model: spec,
       systemPrefix: buildBtwSystemPrompt(mainChatContext),
@@ -3051,8 +3068,30 @@ export class ManagedSession {
       signal: new AbortController().signal,
     })) {
       if (ev.type === 'text_delta') answer += ev.text
+      else if (ev.type === 'done') usage = ev.usage
     }
-    return { answer: answer.trim() || '(no answer)' }
+    const finalAnswer = answer.trim() || '(no answer)'
+    const ts = new Date().toISOString()
+    if (usage) {
+      const costUsd = estimateUsageCostUsd(spec, usage)
+      this.sessionCtx.usageLedger?.record(this.state.rootSessionId, { ...usage, costUsd })
+      await this.store.appendEvent({
+        type: 'usage_recorded',
+        turn: this.state.turnCount,
+        model: spec.id,
+        ...usage,
+        costUsd,
+        source: 'btw',
+        ts,
+      })
+    }
+    await this.store.appendEvent({
+      type: 'btw_exchange',
+      question: trimmed,
+      answer: finalAnswer,
+      ts,
+    })
+    return { answer: finalAnswer }
   }
 
   async runShell(

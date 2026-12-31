@@ -273,6 +273,14 @@ export type SessionEvent =
       cachedTokens: number
       reasoningTokens: number
       costUsd: number
+      /** Set when the spend came from a `/btw` side question rather than a main turn. */
+      source?: 'btw'
+      ts: string
+    }
+  | {
+      type: 'btw_exchange'
+      question: string
+      answer: string
       ts: string
     }
   | { type: 'checkpoint_created'; turn: number; ref: string; sha: string; ts: string }

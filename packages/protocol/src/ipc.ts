@@ -83,6 +83,10 @@ export const IpcRequestSchema = z.discriminatedUnion('op', [
       .default([]),
   }),
   z.object({
+    op: z.literal('btw_history'),
+    sessionId: z.string(),
+  }),
+  z.object({
     op: z.literal('interrupt_turn'),
     sessionId: z.string(),
     reason: z.string().optional(),
@@ -369,6 +373,16 @@ export interface SessionTurnResponse {
 
 export interface BtwAnswerResponse {
   answer: string
+}
+
+export interface BtwExchangeRecord {
+  question: string
+  answer: string
+  ts: string
+}
+
+export interface BtwHistoryResponse {
+  exchanges: BtwExchangeRecord[]
 }
 
 export interface ReviewCycleIpcResult {

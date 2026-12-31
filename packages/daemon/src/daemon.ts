@@ -42,7 +42,12 @@ import { NonoCliSandbox } from '@kreeya/sandbox-nono'
 import { rehydrateAllSessions } from '@kreeya/session-store'
 import { ReviewCycleRunners, ReviewWorkflowService } from '@kreeya/workflow-review'
 import { applyWorktreeChanges, runHardenedGit, runHardenedWorktreeGit } from '@kreeya/workspace'
-import { ManagedSession, resolveOrSynthesizeModelSpec, TurnHandler } from './session'
+import {
+  btwExchangesFromEvents,
+  ManagedSession,
+  resolveOrSynthesizeModelSpec,
+  TurnHandler,
+} from './session'
 import { ApprovalBrokerService } from './usability/approval-broker'
 import { AuthStoreService } from './usability/auth-store'
 import { CommandRegistryService, SlashCommandResult } from './usability/command-registry'
@@ -1457,7 +1462,16 @@ export class KreeyaDaemon {
           const s = this.sessions.get(req.sessionId)
           if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
           const res = await s.askBtw(req.question, req.history)
+          // Side-question spend is now in the ledger; refresh the client's cost display.
+          this.pushToSessionClients(s.sessionId, this.buildUiStateSync(s))
           return { ok: true, data: res }
+        }
+
+        case 'btw_history': {
+          const s = this.sessions.get(req.sessionId)
+          if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
+          const events = await s.store.readEvents()
+          return { ok: true, data: { exchanges: btwExchangesFromEvents(events) } }
         }
 
         case 'interrupt_turn': {
