@@ -86,7 +86,7 @@ Kreeya works with Nono - an agent sandbox, and as such, has relatively limited c
 
 ## Roadmap
 
-Details and suggested order: [roadmap/](roadmap/README.md).
+Issue index: [roadmap/README.md](roadmap/README.md).
 
 - [ ] [More LLM providers](roadmap/llm-providers.md) ([#35](https://github.com/anuran-roy/kreeya/issues/35)): add providers beyond OpenAI, Anthropic, OpenRouter, Gemini (AI Studio and Vertex AI) and AWS Bedrock, and fix Bedrock.
 - [ ] [Fullscreen and viewport handling](roadmap/fullscreen-and-viewport.md) ([#36](https://github.com/anuran-roy/kreeya/issues/36)): fullscreen mode, word wrap, viewport detection.
