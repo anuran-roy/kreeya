@@ -25,6 +25,7 @@ And that's how Kreeya came.
     - [Worktree-based edits instead of in-place edits](#worktree-based-edits-instead-of-in-place-edits)
     - [Limited bash capabilities while doing task](#limited-bash-capabilities-while-doing-task)
   - [Limitations](#limitations)
+  - [Roadmap](#roadmap)
   - [Requirements](#requirements)
   - [Quick Start](#quick-start)
   - [Adversarial Escape Suite](#adversarial-escape-suite)
@@ -82,6 +83,10 @@ Kreeya works with Nono - an agent sandbox, and as such, has relatively limited c
 - **OS & sandbox parity:** Linux (kernel 5.13+, Landlock + seccomp + cgroup v2) and macOS (Seatbelt) only; **Windows is not supported**. On Linux with a delegated cgroup v2 subtree, `security.memoryLimitMb` is kernel-enforced via `nono --memory`. On macOS (where `nono --memory` is unavailable) and Linux containers without cgroup v2 delegation, Kreeya falls back to a host-side RSS watchdog (`mem:watchdog` in the status strip) that polls aggregate resident memory across the process tree and kills it with `SIGKILL` when it exceeds `memoryLimitMb` (a soft polling cap rather than a hard kernel wall; see [Confining shell commands with nono](docs/diving-deeper/design/confining-shell-commands-with-nono.md) for why `ulimit`/`rlimit` is not used). Bare `nono` is intended for local workstations, not multi-tenant cloud isolation.
 
 - **Built-in classifier & MCP:** The default built-in classifier is a fast heuristic rule set (bring your own local model via `KREEYA_CLASSIFIER_URL` for semantic triage). `rootServices.mcpServers` is reserved in the config schema, but MCP tool execution is not wired yet.
+
+## Roadmap
+
+Planned work is tracked in [roadmap/](roadmap/README.md), with one page and one GitHub issue per feature: more LLM providers, fullscreen and word wrap, prompt box fixes (multiline and image paste), built-in skill slash commands, web search, a `browse()` tool, swappable compaction, a one-line installer, and `/fleet` for running other coding agents in sandboxed worktrees.
 
 ## Requirements
 
