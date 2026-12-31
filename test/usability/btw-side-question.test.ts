@@ -6,6 +6,7 @@ import {
   BTW_CONTEXT_CHAR_BUDGET,
   BTW_TOOL_OUTPUT_CHAR_LIMIT,
   btwContextCharBudget,
+  btwExchangesFromEvents,
   ManagedSession,
 } from '@kreeya/daemon'
 import { LlmRequest, ModelSpec } from '@kreeya/llm'
@@ -109,7 +110,7 @@ describe('/btw side question', () => {
     expect(prompt).toContain('--- END MAIN CHAT TRANSCRIPT ---')
   })
 
-  it('askBtw streams a tool-free answer from the main transcript and never writes session state', async () => {
+  it('askBtw streams a tool-free answer, records spend, and persists the exchange without transcript echo', async () => {
     const spec: ModelSpec = {
       id: 'mock/m',
       provider: 'mock',
@@ -123,11 +124,14 @@ describe('/btw side question', () => {
       pricingPerMTok: { input: 1, output: 2 },
     }
     const requests: LlmRequest[] = []
+    const appended: SessionEvent[] = []
+    const recorded: Array<{ rootSessionId: string; delta: Record<string, number> }> = []
     const events: SessionEvent[] = [
       { type: 'user_message', turn: 1, text: 'Read hello.txt', ts },
       { type: 'assistant_message', turn: 1, text: 'It says world.', ts },
     ]
     const fakeSession = {
+      state: { rootSessionId: 'root-1', turnCount: 3 },
       turnConfigRef: {
         current: {
           preferences: { model: 'mock/m', temperature: 0.2 },
@@ -142,11 +146,29 @@ describe('/btw side question', () => {
             requests.push(req)
             yield { type: 'text_delta', text: 'Hello ' }
             yield { type: 'text_delta', text: 'side' }
+            yield {
+              type: 'done',
+              stopReason: 'stop',
+              usage: {
+                inputTokens: 1000,
+                outputTokens: 500,
+                cachedTokens: 0,
+                reasoningTokens: 0,
+              },
+            }
+          },
+        },
+        usageLedger: {
+          record: (rootSessionId: string, delta: Record<string, number>) => {
+            recorded.push({ rootSessionId, delta })
           },
         },
       },
       store: {
         readEvents: async () => events,
+        appendEvent: async (ev: SessionEvent) => {
+          appended.push(ev)
+        },
       },
     } as unknown as ManagedSession
 
@@ -170,6 +192,49 @@ describe('/btw side question', () => {
       },
       { role: 'user', content: 'What did we discuss?' },
     ])
+
+    // Side-question spend is visible in the ledger and the event log, tagged as such.
+    expect(recorded).toHaveLength(1)
+    expect(recorded[0]?.rootSessionId).toBe('root-1')
+    expect(recorded[0]?.delta).toMatchObject({
+      inputTokens: 1000,
+      outputTokens: 500,
+      cachedTokens: 0,
+      reasoningTokens: 0,
+      costUsd: 0.002,
+    })
+    expect(appended.find((ev) => ev.type === 'usage_recorded')).toMatchObject({
+      type: 'usage_recorded',
+      turn: 3,
+      model: 'mock/m',
+      inputTokens: 1000,
+      outputTokens: 500,
+      costUsd: 0.002,
+      source: 'btw',
+    })
+
+    // The exchange is persisted so it survives closing the panel, but no transcript
+    // events are written (usage_recorded/btw_exchange have no transcript echo).
+    expect(appended.map((ev) => ev.type)).toEqual(['usage_recorded', 'btw_exchange'])
+    expect(appended[1]).toMatchObject({
+      type: 'btw_exchange',
+      question: 'What did we discuss?',
+      answer: 'Hello side',
+    })
+    expect(btwExchangesFromEvents(appended)).toEqual([
+      {
+        question: 'What did we discuss?',
+        answer: 'Hello side',
+        ts: expect.any(String),
+      },
+    ])
+  })
+
+  it('validates btw_history IPC requests', () => {
+    expect(IpcRequestSchema.parse({ op: 'btw_history', sessionId: 'sess-1' })).toEqual({
+      op: 'btw_history',
+      sessionId: 'sess-1',
+    })
   })
 
   it('askBtw rejects empty questions and missing model selection', async () => {

@@ -2489,6 +2489,23 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       btwPendingQuestion = null
       btwBusy = false
       btwPanelBox.visible = true
+      const tab = tabs.active
+      const sessionId = tab.session.sessionId
+      const epoch = tab.epoch
+      try {
+        const res = await opts.client.btwHistory(sessionId)
+        if (
+          btwOpen &&
+          tabs.has(tab) &&
+          tab.epoch === epoch &&
+          btwExchanges.length === 0 &&
+          !btwBusy
+        ) {
+          btwExchanges = res.exchanges.map((ex) => ({ question: ex.question, answer: ex.answer }))
+        }
+      } catch {
+        // History is best-effort; the panel still works if it cannot be loaded.
+      }
     }
     btwFocused = true
     promptInput.blur()

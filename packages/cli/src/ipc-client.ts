@@ -4,6 +4,7 @@ import path from 'node:path'
 import {
   ApprovedSkillPin,
   BtwAnswerResponse,
+  BtwHistoryResponse,
   DaemonPushEvent,
   DaemonPushEventSchema,
   IpcRequest,
@@ -151,6 +152,10 @@ export class KreeyaIpcClient {
     history: Array<{ role: 'user' | 'assistant'; text: string }> = [],
   ): Promise<BtwAnswerResponse> {
     return this.request({ op: 'btw_ask', sessionId, question, history }, 0)
+  }
+
+  btwHistory(sessionId: string): Promise<BtwHistoryResponse> {
+    return this.request({ op: 'btw_history', sessionId })
   }
 
   sendPrompt(sessionId: string, prompt: string, timeoutMs = 0): Promise<SessionTurnResponse> {

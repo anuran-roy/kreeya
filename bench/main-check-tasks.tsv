@@ -1,0 +1,11 @@
+# 10-task check of Kreeya main (6dbc2d3) vs the full-run trials; seed 0, stratified by language (ts3 go3 py2 rust1 js1)
+scc-bounded-memory-spilling	go
+task-task-graph-export	go
+actionlint-action-pinning-lint	go
+testem-bail-on-test-failure	javascript
+tomlkit-toml-table-converters	python
+textual-richlog-follow-state	python
+pest-character-class-coalescing	rust
+kysely-window-grouping-helpers	typescript
+superjson-error-stack-serialization	typescript
+obsidian-linter-link-format-conversion	typescript

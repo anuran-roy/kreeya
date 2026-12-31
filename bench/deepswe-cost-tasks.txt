@@ -1,0 +1,3 @@
+kea-atomic-signal-selectors
+testem-bail-on-test-failure
+wasmi-trap-coredumps

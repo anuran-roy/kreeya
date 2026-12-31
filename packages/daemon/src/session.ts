@@ -17,6 +17,7 @@ import {
   estimateUsageCostUsd,
   LlmProviderError,
   LlmRequest,
+  LlmUsage,
   ModelSpec,
   SUPPORTED_PROVIDERS,
 } from '@kreeya/llm'
@@ -1241,6 +1242,19 @@ export function buildBtwMainChatContext(
     : kept.join('\n\n')
 }
 
+/** Persisted `/btw` exchanges, in the order they were asked. */
+export function btwExchangesFromEvents(
+  events: readonly SessionEvent[],
+): Array<{ question: string; answer: string; ts: string }> {
+  const out: Array<{ question: string; answer: string; ts: string }> = []
+  for (const ev of events) {
+    if (ev.type === 'btw_exchange') {
+      out.push({ question: ev.question, answer: ev.answer, ts: ev.ts })
+    }
+  }
+  return out
+}
+
 /** System prompt for `/btw`: the main chat transcript is the only source of facts. */
 export function buildBtwSystemPrompt(mainChatContext: string): string {
   return [
@@ -1478,6 +1492,8 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     ...turnCtx.history,
     { role: 'user', content: expandedUserPrompt },
   ]
+  // Kept verbatim through compaction: the summary only sees 1,200 chars of it
+  const turnPrompt = messages[messages.length - 1]
   const configuredMaxToolCalls = config.preferences.maxToolCalls ?? 200
   const maxToolRounds = configuredMaxToolCalls === -1 ? Number.POSITIVE_INFINITY : configuredMaxToolCalls
   const warnBeforeCapRounds = Number.isFinite(maxToolRounds)
@@ -1544,17 +1560,30 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     return `ASSISTANT: ${parts.join(' | ')}`
   }
 
-  const compactMessagesOnOverflow = async (): Promise<boolean> => {
+  // Compact at 150k input tokens, or 85% of a smaller window: on 1M-token models every round past 150k resends the whole history
+  const AUTO_COMPACT_TOKENS = 150_000
+  const proactiveBudgetTokens = Math.max(8_000, Math.min(AUTO_COMPACT_TOKENS, Math.floor(spec.contextWindow * 0.85)))
+  // The provider's reported input tokens for the last request, plus an estimate for messages added since
+  let lastUsage: { inputTokens: number; messageCount: number } | null = null
+  const contextTokens = (): number =>
+    lastUsage && lastUsage.inputTokens > 0
+      ? lastUsage.inputTokens + estimateTotalTokens(messages.slice(lastUsage.messageCount))
+      : estimateTotalTokens(messages)
+
+  // Result: [turn prompt][summary][last minRounds rounds, plus older ones within the tail budget]; later rounds only append, so the prefix stays cached
+  const compactMessagesOnOverflow = async (minRounds = 3): Promise<boolean> => {
     if (messages.length <= 2) return false
-    const targetTailTokens = Math.max(2_000, Math.floor(spec.contextWindow * 0.25))
+    const targetTailTokens = Math.max(2_000, Math.floor(proactiveBudgetTokens * 0.25))
     const maxKeep = Math.max(2, Math.floor(messages.length / 2))
     let keepCount = 0
     let tailTokens = 0
+    let roundsKept = 0
     for (let i = messages.length - 1; i >= 1; i--) {
       const t = estimateMsgTokens(messages[i])
-      if (keepCount >= 2 && (keepCount >= maxKeep || tailTokens + t > targetTailTokens)) break
+      if (keepCount >= 2 && roundsKept >= minRounds && (keepCount >= maxKeep || tailTokens + t > targetTailTokens)) break
       tailTokens += t
       keepCount += 1
+      if (messages[i].role === 'assistant') roundsKept += 1
     }
     // Never leave orphaned tool_result at the start of keepTail without its preceding assistant tool_call
     while (keepCount < messages.length - 1 && messages[messages.length - keepCount]?.role === 'tool_result') {
@@ -1564,6 +1593,8 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     if (splitIdx <= 0) return false
     const dropped = messages.slice(0, splitIdx)
     const keepTail = messages.slice(splitIdx)
+    // Nothing but the task prompt to drop: no rounds to summarize
+    if (!dropped.some((m) => m.role === 'assistant')) return false
 
     const maxTranscriptChars = Math.max(8_000, Math.floor(spec.contextWindow * 0.5) * 4)
     let transcript = dropped.map(formatMessageForSummary).join('\n\n')
@@ -1613,6 +1644,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     messages.splice(
       0,
       messages.length,
+      ...(dropped.includes(turnPrompt) ? [turnPrompt] : []),
       {
         role: 'user',
         content: `[In-turn context compacted (${dropped.length} earlier messages summarized)]\n${summary}`,
@@ -1620,15 +1652,14 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
       ...restoredSkillMessages,
       ...keepTail,
     )
+    lastUsage = null
     return true
   }
-
-  const proactiveBudgetTokens = Math.max(8_000, Math.floor(spec.contextWindow * 0.85))
 
   let fullReply = ''
   try {
     for (let round = 0; round < maxToolRounds; round++) {
-      if (messages.length > 4 && estimateTotalTokens(messages) > proactiveBudgetTokens) {
+      if (messages.length > 4 && contextTokens() > proactiveBudgetTokens) {
         await compactMessagesOnOverflow()
       }
       let roundText = ''
@@ -1679,6 +1710,8 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
               })
             } else if (ev.type === 'done') {
               roundStopReason = ev.stopReason
+              // messages is unchanged while streaming, so its length is what this request sent
+              lastUsage = { inputTokens: ev.usage.inputTokens, messageCount: messages.length }
               const costUsd = estimateUsageCostUsd(spec, ev.usage)
               sessionCtx.usageLedger?.record(turnCtx.rootSessionId, {
                 ...ev.usage,
@@ -1702,7 +1735,8 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
             !retriedOverflow &&
             !roundText &&
             roundToolCalls.length === 0 &&
-            (await compactMessagesOnOverflow())
+            // The provider rejected the size: keep only the latest round so the retry fits
+            (await compactMessagesOnOverflow(1))
           ) {
             retriedOverflow = true
             continue
@@ -2983,8 +3017,10 @@ export class ManagedSession {
 
   /**
    * Answers a `/btw` side question using only the main chat transcript as context. This is
-   * deliberately isolated from the main turn: no tools, no event log writes, no turn state,
-   * and no usage-ledger mutation.
+   * deliberately isolated from the main turn: no tools, no turn state, and no transcript
+   * events. It does record the spend (a `usage_recorded` event with `source: 'btw'`, which
+   * has no transcript echo) and persists the exchange as a `btw_exchange` event so the
+   * answer survives closing the panel.
    */
   async askBtw(
     question: string,
@@ -3021,6 +3057,7 @@ export class ManagedSession {
       { role: 'user', content: trimmed },
     ]
     let answer = ''
+    let usage: LlmUsage | undefined
     for await (const ev of this.sessionCtx.llm.stream({
       model: spec,
       systemPrefix: buildBtwSystemPrompt(mainChatContext),
@@ -3031,8 +3068,30 @@ export class ManagedSession {
       signal: new AbortController().signal,
     })) {
       if (ev.type === 'text_delta') answer += ev.text
+      else if (ev.type === 'done') usage = ev.usage
     }
-    return { answer: answer.trim() || '(no answer)' }
+    const finalAnswer = answer.trim() || '(no answer)'
+    const ts = new Date().toISOString()
+    if (usage) {
+      const costUsd = estimateUsageCostUsd(spec, usage)
+      this.sessionCtx.usageLedger?.record(this.state.rootSessionId, { ...usage, costUsd })
+      await this.store.appendEvent({
+        type: 'usage_recorded',
+        turn: this.state.turnCount,
+        model: spec.id,
+        ...usage,
+        costUsd,
+        source: 'btw',
+        ts,
+      })
+    }
+    await this.store.appendEvent({
+      type: 'btw_exchange',
+      question: trimmed,
+      answer: finalAnswer,
+      ts,
+    })
+    return { answer: finalAnswer }
   }
 
   async runShell(
