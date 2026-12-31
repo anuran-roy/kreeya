@@ -25,6 +25,7 @@ And that's how Kreeya came.
     - [Worktree-based edits instead of in-place edits](#worktree-based-edits-instead-of-in-place-edits)
     - [Limited bash capabilities while doing task](#limited-bash-capabilities-while-doing-task)
   - [Limitations](#limitations)
+  - [Roadmap](#roadmap)
   - [Requirements](#requirements)
   - [Quick Start](#quick-start)
   - [Adversarial Escape Suite](#adversarial-escape-suite)
@@ -82,6 +83,20 @@ Kreeya works with Nono - an agent sandbox, and as such, has relatively limited c
 - **OS & sandbox parity:** Linux (kernel 5.13+, Landlock + seccomp + cgroup v2) and macOS (Seatbelt) only; **Windows is not supported**. On Linux with a delegated cgroup v2 subtree, `security.memoryLimitMb` is kernel-enforced via `nono --memory`. On macOS (where `nono --memory` is unavailable) and Linux containers without cgroup v2 delegation, Kreeya falls back to a host-side RSS watchdog (`mem:watchdog` in the status strip) that polls aggregate resident memory across the process tree and kills it with `SIGKILL` when it exceeds `memoryLimitMb` (a soft polling cap rather than a hard kernel wall; see [Confining shell commands with nono](docs/diving-deeper/design/confining-shell-commands-with-nono.md) for why `ulimit`/`rlimit` is not used). Bare `nono` is intended for local workstations, not multi-tenant cloud isolation.
 
 - **Built-in classifier & MCP:** The default built-in classifier is a fast heuristic rule set (bring your own local model via `KREEYA_CLASSIFIER_URL` for semantic triage). `rootServices.mcpServers` is reserved in the config schema, but MCP tool execution is not wired yet.
+
+## Roadmap
+
+Issue index: [roadmap/README.md](roadmap/README.md).
+
+- [ ] [More LLM providers](roadmap/llm-providers.md) ([#35](https://github.com/anuran-roy/kreeya/issues/35)): add providers beyond OpenAI, Anthropic, OpenRouter, Gemini (AI Studio and Vertex AI) and AWS Bedrock, and fix Bedrock.
+- [ ] [Fullscreen and viewport handling](roadmap/fullscreen-and-viewport.md) ([#36](https://github.com/anuran-roy/kreeya/issues/36)): fullscreen mode, word wrap, viewport detection.
+- [ ] [Prompt box fixes](roadmap/prompt-box.md) ([#37](https://github.com/anuran-roy/kreeya/issues/37)): native multiline paste (no more `/edit` workaround) and image paste.
+- [ ] [Built-in skill slash commands](roadmap/skills-slash-commands.md) ([#38](https://github.com/anuran-roy/kreeya/issues/38)): `/<SKILL_NAME>` for skills that ship with Kreeya.
+- [ ] [Web search tool](roadmap/web-search.md) ([#39](https://github.com/anuran-roy/kreeya/issues/39)): a built-in web search tool, with optional third-party providers.
+- [ ] [Browser extension](roadmap/browse.md) ([#40](https://github.com/anuran-roy/kreeya/issues/40)): a `browse()` tool backed by the user's browser or a headless agentic browser.
+- [ ] [Token efficiency and swappable compaction](roadmap/compaction.md) ([#41](https://github.com/anuran-roy/kreeya/issues/41)): better token use and a pluggable compaction substrate.
+- [ ] [One-line installer](roadmap/installer.md) ([#42](https://github.com/anuran-roy/kreeya/issues/42)): a `curl -fsSL ... | sh` script that installs pnpm, bun and nono if needed.
+- [ ] [`/fleet`](roadmap/fleet.md) ([#43](https://github.com/anuran-roy/kreeya/issues/43)): detect other coding agents on the machine and run them on tasks in sandboxed worktrees.
 
 ## Requirements
 
