@@ -1013,6 +1013,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     statusMessage: modalStatusMsg || undefined,
   })
 
+  const settingsModalMetrics = () => ({
+    innerWidth: Math.max(40, Math.floor(termWidth * 0.84) - 6),
+    innerHeight: Math.max(8, Math.floor(termHeight * 0.82) - 4),
+  })
+
   const refreshChrome = () => {
     const tooSmall = isBelowMinSize(termWidth, termHeight)
     tooSmallOverlay.visible = tooSmall
@@ -1080,8 +1085,10 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       agentsModalText.content = agentsCtrl.renderContent(innerWidth, maxVisibleRows)
     }
     if (settingsCtrl && settingsModalBox.visible) {
-      const innerWidth = Math.max(40, Math.floor(termWidth * 0.84) - 6)
-      settingsModalText.content = settingsCtrl.renderContent(getModalViewData(), innerWidth)
+      const { innerWidth, innerHeight } = settingsModalMetrics()
+      const data = getModalViewData()
+      const maxVisibleRows = settingsCtrl.effectiveMaxVisibleRows(data, innerWidth, innerHeight)
+      settingsModalText.content = settingsCtrl.renderContent(data, innerWidth, maxVisibleRows)
     }
     if (modelPickerCtrl && modelPickerBox.visible) {
       const innerWidth = Math.max(44, Math.floor(termWidth * 0.8) - 6)
@@ -3196,7 +3203,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           openModelPickerModal(true)
           return
         }
-        const rows = settingsCtrl.getRows(getModalViewData())
+        const data = getModalViewData()
+        const { innerWidth, innerHeight } = settingsModalMetrics()
+        const maxVisibleRows = settingsCtrl.effectiveMaxVisibleRows(data, innerWidth, innerHeight)
+        const rows = settingsCtrl.getRows(data)
+        settingsCtrl.ensureSelectionVisible(rows.length, maxVisibleRows)
         if (key.name === 'tab') {
           settingsCtrl.nextTab(1)
           refreshChrome()
@@ -3209,16 +3220,16 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           return
         }
         if (key.name === 'up') {
-          settingsCtrl.moveSelection(-1, rows.length)
+          settingsCtrl.moveSelection(-1, rows.length, maxVisibleRows)
           refreshChrome()
           return
         }
         if (key.name === 'down') {
-          settingsCtrl.moveSelection(1, rows.length)
+          settingsCtrl.moveSelection(1, rows.length, maxVisibleRows)
           refreshChrome()
           return
         }
-        const selectedRow = rows[settingsCtrl.selectedIndex]
+        const selectedRow = settingsCtrl.getSelectedRow(data, maxVisibleRows)
         if (!selectedRow) return
 
         if (selectedRow.id === 'theme' && (key.name === 'left' || key.name === 'right')) {
