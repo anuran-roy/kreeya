@@ -394,19 +394,92 @@ export class SessionToolsService extends Service {
     return stdout
   }
 
-  private async unstageNodeModules(cwd: string): Promise<void> {
-    await this.runWtGit(cwd, ['reset', '-q', '--', 'node_modules']).catch(() => {})
+  private async unstageNodeModules(cwd: string, env?: NodeJS.ProcessEnv): Promise<void> {
+    await this.runWtGit(cwd, ['reset', '-q', '--', 'node_modules'], env).catch(() => {})
     try {
-      const { stdout: staged } = await this.runWtGit(cwd, ['diff', '--cached', '--name-only'])
+      const { stdout: staged } = await this.runWtGit(cwd, ['diff', '--cached', '--name-only'], env)
       const nmPaths = staged
         .split('\n')
         .map((s) => s.trim())
         .filter((p) => p === 'node_modules' || p.endsWith('/node_modules'))
       if (nmPaths.length > 0) {
-        await this.runWtGit(cwd, ['reset', '-q', '--', ...nmPaths]).catch(() => {})
+        await this.runWtGit(cwd, ['reset', '-q', '--', ...nmPaths], env).catch(() => {})
       }
     } catch {
       // Ignore
+    }
+  }
+
+  private async revParseBlob(
+    cwd: string,
+    rev: string,
+    relPath: string,
+  ): Promise<string | null> {
+    try {
+      const { stdout } = await this.runWtGit(cwd, [
+        'rev-parse',
+        '--verify',
+        '--quiet',
+        `${rev}:${relPath}`,
+      ])
+      return stdout.trim() || null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Paths the session should commit: every working-tree change relative to HEAD except files
+   * that still match the user's starting dirty state and have never been committed by the session.
+   */
+  private async sessionCommitPaths(cwd: string): Promise<string[] | null> {
+    const baseSha = this.ctx.workspace.paths.baseSha
+    if (!baseSha) return null
+    const tmpIndex = path.join(
+      os.tmpdir(),
+      `kreeya-commit-idx-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+    )
+    const env: NodeJS.ProcessEnv = { GIT_INDEX_FILE: tmpIndex }
+    try {
+      await this.runWtGit(cwd, ['read-tree', 'HEAD'], env)
+      await this.runWtGit(cwd, ['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS], env)
+      await this.unstageNodeModules(cwd, env)
+      const { stdout: treeShaOut } = await this.runWtGit(cwd, ['write-tree'], env)
+      const workingTreeSha = treeShaOut.trim()
+      const { stdout: changedOut } = await this.runWtGit(cwd, [
+        'diff',
+        '--name-only',
+        '--no-renames',
+        '-z',
+        'HEAD',
+        workingTreeSha,
+      ])
+      const workingChanged = changedOut.split('\0').filter(Boolean)
+      const userDirty = new Set(this.ctx.workspace.paths.userDirtyFiles ?? [])
+      if (userDirty.size === 0) return workingChanged
+
+      const originalHead = await this.runWtGit(cwd, ['rev-parse', `${baseSha}^`])
+        .then((r) => r.stdout.trim())
+        .catch(() => '')
+      const included: string[] = []
+      for (const rel of workingChanged) {
+        if (!userDirty.has(rel)) {
+          included.push(rel)
+          continue
+        }
+        const workingBlob = await this.revParseBlob(cwd, workingTreeSha, rel)
+        const baselineBlob = await this.revParseBlob(cwd, baseSha, rel)
+        const headBlob = await this.revParseBlob(cwd, 'HEAD', rel)
+        const originalHeadBlob = originalHead
+          ? await this.revParseBlob(cwd, originalHead, rel)
+          : null
+        // Untouched user dirty file: still matches the baseline and the session never committed it.
+        if (workingBlob === baselineBlob && headBlob === originalHeadBlob) continue
+        included.push(rel)
+      }
+      return included
+    } finally {
+      await fs.rm(tmpIndex, { force: true }).catch(() => {})
     }
   }
 
@@ -440,8 +513,18 @@ export class SessionToolsService extends Service {
     if (this.opts.readOnly) {
       throw new Error('Mutating git tools are stripped in readonly mode')
     }
-    await this.runWtGit(cwd, ['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS])
-    await this.unstageNodeModules(cwd)
+    const commitPaths = await this.sessionCommitPaths(cwd)
+    if (commitPaths !== null) {
+      // Reset any pre-staged index entries (for example from a snapshot commit) so only the
+      // session's own paths are committed.
+      await this.runWtGit(cwd, ['read-tree', 'HEAD'])
+      if (commitPaths.length > 0) {
+        await this.runWtGit(cwd, ['add', '-A', '--', ...commitPaths])
+      }
+    } else {
+      await this.runWtGit(cwd, ['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS])
+      await this.unstageNodeModules(cwd)
+    }
 
     // Use the user's configured git name and email from the host repo/global config
     const repoRoot = this.ctx.workspace.paths.repoRoot

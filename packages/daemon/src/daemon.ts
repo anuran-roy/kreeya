@@ -1126,6 +1126,7 @@ export class KreeyaDaemon {
           baseSha: session.workspace.paths.baseSha,
           sourceBranch,
           targetBranch,
+          userDirtyFiles: session.workspace.paths.userDirtyFiles,
         })
       } catch (err) {
         return {

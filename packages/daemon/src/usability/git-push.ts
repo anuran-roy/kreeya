@@ -211,6 +211,8 @@ export async function preparePushPreview(opts: {
   sourceBranch: string
   targetBranch: string
   remoteName?: string
+  /** Files that were already dirty in the user's checkout when the session started. */
+  userDirtyFiles?: string[]
 }): Promise<PushPreview> {
   const remoteName = opts.remoteName ?? 'origin'
 
@@ -335,6 +337,20 @@ export async function preparePushPreview(opts: {
       where = `deleted in ${touch.deletedBy ?? 'a pushed commit'}`
     }
     warnings.push(`⚠ WARNING: ${norm} (${reasons.join('; ')}; ${where})`)
+  }
+
+  const userDirty = new Set(
+    (opts.userDirtyFiles ?? []).map((file) => file.replace(/\\/g, '/')),
+  )
+  if (userDirty.size > 0) {
+    for (const file of touched.keys()) {
+      const norm = file.replace(/\\/g, '/')
+      if (userDirty.has(norm)) {
+        warnings.push(
+          `⚠ WARNING: ${norm} was already modified in your working tree; this push includes your edits to it.`,
+        )
+      }
+    }
   }
 
   return {
