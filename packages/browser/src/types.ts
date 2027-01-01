@@ -4,8 +4,8 @@ import type { BrowseBackendId } from '@kreeya/protocol'
  * The `browse()` backend seam (roadmap feature #40).
  *
  * One interface, several drivers. `playwright` is the shipped default; `cloakbrowser` is a
- * selectable (unverified) alternative; `extension` is reserved for a future backend that
- * would drive the user's own signed-in browser.
+ * selectable stealth-Chromium alternative (`CloakHQ/CloakBrowser`); `extension` is reserved
+ * for a future backend that would drive the user's own signed-in browser.
  *
  * SECURITY CONTRACT — every implementation MUST route *every* outbound request the page
  * makes (the initial document, redirect hops, and sub-resource loads such as scripts,

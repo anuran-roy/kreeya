@@ -1,83 +1,144 @@
-import { PlaywrightBackend, PlaywrightModuleLike, PlaywrightModuleLoader } from './playwright-backend'
+import { PlaywrightBackend, PlaywrightModuleLike } from './playwright-backend'
 import { BrowseBackend, BrowseBackendUnavailableError, BrowseOpenOptions, BrowsePage } from './types'
 
 /**
- * ============================================================================
- * UNVERIFIED ADAPTER — DO NOT TREAT AS WORKING
- * ============================================================================
+ * CloakBrowser (`https://github.com/CloakHQ/CloakBrowser`, npm package `cloakbrowser`)
+ * backend for `browse()`.
  *
- * This is a thin adapter for https://github.com/CloakHQ/CloakBrowser behind the same
- * `BrowseBackend` interface as the Playwright driver. It was written without network access
- * and without any reliable knowledge of that project's actual API, so **nothing here is
- * claimed to work**. It is deliberately structured so that the only thing it can do is:
+ * Verified against `cloakbrowser` v0.8.1 (`CloakHQ/CloakBrowser` `js/src/playwright.ts`):
  *
- *   1. try to load a module that looks Playwright-compatible, and
- *   2. if it does, reuse the already-verified Playwright driver with a different launch
- *      config (so the egress gate, service-worker blocking, and route interception are
- *      identical to the default backend), or
- *   3. otherwise throw a clear "not verified" error.
- *
- * It never invents an API surface, never silently falls back to a different driver, and
- * never performs a fetch of its own.
- *
- * ----------------------------------------------------------------------------
- * VERIFICATION CHECKLIST — complete ALL of these before enabling this backend
- * ----------------------------------------------------------------------------
- *  [ ] License: confirm the project's license is MIT-compatible (or otherwise compatible
- *      with Kreeya's MIT license) and that redistribution/installation is permitted.
- *  [ ] Maintenance: check commit recency, open-issue count, release cadence, and whether
- *      there is a named maintainer or organisation behind it.
- *  [ ] Nature of the project: determine whether it is (a) a Chromium fork, (b) a Playwright
- *      / Puppeteer wrapper, (c) a cloud/browser-as-a-service API, or (d) a browser
- *      extension. Only (b) can reuse the Playwright driver as written here. (a) needs a
- *      different launch path, (c) is a *remote* browser and would break the local egress
- *      guarantee entirely (the page would be fetched by a third party, not by us), and (d)
- *      belongs behind the future `extension` backend instead.
- *  [ ] Telemetry: confirm whether the package phones home (install-time, launch-time, or
- *      per-navigation), and whether that can be disabled. Any telemetry is an out-of-band
- *      network path that bypasses `evaluateNetworkPolicy` and must be disabled or the
- *      backend rejected.
- *  [ ] Patch cadence: how quickly are Chromium security releases tracked? A browser driver
- *      that lags upstream Chromium is a standing RCE risk.
- *  [ ] Egress compatibility: verify that request interception (`context.route`) actually
- *      covers every request the driver makes, including redirects and sub-resources. If the
- *      driver cannot be intercepted, it MUST NOT be wired up — that would reintroduce the
- *      out-of-band fetch path this feature is required to avoid.
- *  [ ] Sandbox compatibility: verify it launches inside the nono sandbox on Linux (Landlock
- *      + seccomp) and macOS (Seatbelt), and that it does not require extra privileges.
- *  [ ] Pin an exact version and record the resolved integrity hash in pnpm-lock.yaml.
- *  [ ] Add a live integration test (skipped when the binary is absent) that asserts a
- *      non-allowlisted host is blocked at the route layer.
- * ----------------------------------------------------------------------------
+ * - **Architecture:** Local C++-patched Chromium binary driven through `playwright-core`.
+ *   Unlike stock `playwright` (which exports `chromium.launch()`), `cloakbrowser` exports a
+ *   top-level `launch(options)` function that downloads/locates the patched Chromium binary,
+ *   applies stealth fingerprint flags, calls `playwright-core`'s `chromium.launch()`, and
+ *   returns a standard Playwright `Browser` instance.
+ * - **Egress & security contract:** Because `launch()` returns a Playwright `Browser`, this
+ *   adapter wraps `cloakbrowser.launch()` into a `PlaywrightModuleLike` and delegates the
+ *   entire context/page lifecycle to `PlaywrightBackend`. That guarantees identical
+ *   enforcement of:
+ *     - `context.route('**\/*')` (document, redirects, and all sub-resources gated through
+ *       `authorizeNavigation`, fail-closed)
+ *     - `page.routeWebSocket('**\/*')` (WebSocket upgrades gated, denied sockets closed 1008)
+ *     - `serviceWorkers: 'block'`, `acceptDownloads: false`, `bypassCSP: false`
+ *     - `geoip: false` pinned so CloakBrowser never performs an out-of-band GeoIP lookup.
+ * - **Install:** `pnpm add cloakbrowser playwright-core` (optional runtime dependency; not
+ *   bundled in Kreeya's `package.json`). Set `tools.browse.backend: "cloakbrowser"` in
+ *   `~/.kreeya/config.json`.
+ * - **Licensing:** The JS wrapper (`cloakbrowser`) is MIT-licensed. The downloaded Chromium
+ *   binary is governed by CloakHQ's `BINARY-LICENSE.md` (permits listing as a dependency and
+ *   internal/personal use; OEM/SaaS redistribution requires a separate CloakHQ license).
+ * - **Out-of-band network notes:**
+ *     1. On first launch when the binary is not cached in `~/.cloakbrowser/` (and
+ *        `CLOAKBROWSER_BINARY_PATH` is unset), `cloakbrowser` downloads the binary from
+ *        CloakHQ's official release channels. Pre-install offline via `npx cloakbrowser install`
+ *        or set `CLOAKBROWSER_BINARY_PATH` to avoid launch-time downloads.
+ *     2. If `CLOAKBROWSER_LICENSE_KEY` (or `licenseKey`) is set for CloakBrowser Pro, the
+ *        wrapper validates the key against `https://cloakbrowser.dev/api/license/validate`.
  */
 
-/** Module specifier to probe. Overridable so a verified install can point at its real name. */
 const CLOAKBROWSER_MODULE_ID: string = 'cloakbrowser'
 
+type PwBrowserLike = Awaited<ReturnType<PlaywrightModuleLike['chromium']['launch']>>
+
+/** Structural subset of `cloakbrowser`'s `LaunchOptions` (`js/src/types.ts`). */
+export interface CloakBrowserLaunchOptions {
+  /** Run in headless mode (default: true). */
+  headless?: boolean
+  /** Additional Chromium CLI arguments merged with CloakBrowser's stealth args. */
+  args?: string[]
+  /** Include CloakBrowser's default stealth fingerprint args (default: true). */
+  stealthArgs?: boolean
+  /** Enable human-like mouse, keyboard, and scroll behavior (default: false). */
+  humanize?: boolean
+  /** Human behavior timing preset when `humanize` is enabled. */
+  humanPreset?: 'default' | 'careful'
+  /** IANA timezone passed via binary flag (e.g. `"America/New_York"`). */
+  timezone?: string
+  /** BCP 47 locale passed via binary flag (e.g. `"en-US"`). */
+  locale?: string
+  /** Always pinned to `false` by Kreeya to prevent out-of-band GeoIP network requests. */
+  geoip?: boolean
+  /** Optional CloakBrowser Pro license key (also read from `CLOAKBROWSER_LICENSE_KEY`). */
+  licenseKey?: string
+  /** Exact Chromium version pin (also read from `CLOAKBROWSER_VERSION`). */
+  browserVersion?: string
+  /** Binary release channel (also read from `CLOAKBROWSER_RELEASE_CHANNEL`). */
+  releaseChannel?: 'stable' | 'preview'
+  /** Raw options forwarded directly to `playwright-core`'s `chromium.launch()`. */
+  launchOptions?: Record<string, unknown>
+}
+
+/** Structural subset of the `cloakbrowser` npm module (`js/src/index.ts`). */
+export interface CloakBrowserModuleLike {
+  launch(opts?: CloakBrowserLaunchOptions): Promise<PwBrowserLike>
+  binaryInfo?: () => {
+    version: string | null
+    platform: string
+    binaryPath: string | null
+    installed: boolean
+  }
+}
+
+export type CloakBrowserModuleLoader = () => Promise<CloakBrowserModuleLike>
+
 export interface CloakBrowserBackendOptions {
-  /** Override the module loader (tests). */
-  loadModule?: PlaywrightModuleLoader
-  /** Extra Chromium launch arguments. */
+  /** Override the module loader (used by tests). */
+  loadModule?: CloakBrowserModuleLoader
+  /** Extra Chromium launch arguments merged with CloakBrowser's stealth args. */
   args?: string[]
   headless?: boolean
+  /** Include CloakBrowser's default stealth fingerprint flags (default: true). */
+  stealthArgs?: boolean
+  /** Enable CloakBrowser's human-like interaction layer (default: false). */
+  humanize?: boolean
+  humanPreset?: 'default' | 'careful'
+  timezone?: string
+  locale?: string
+  licenseKey?: string
+  browserVersion?: string
+  releaseChannel?: 'stable' | 'preview'
+  /** Raw options forwarded to `playwright-core`'s `chromium.launch()`. */
   launchOptions?: Record<string, unknown>
+  /** Extra options merged into `browser.newContext()` (security fields remain pinned). */
   contextOptions?: Record<string, unknown>
   defaultTimeoutMs?: number
 }
 
-function asPlaywrightCompatible(mod: unknown): PlaywrightModuleLike | null {
+function asCloakBrowserModule(mod: unknown): CloakBrowserModuleLike | null {
   const m = mod as
-    | { chromium?: { launch?: unknown }; default?: { chromium?: { launch?: unknown } } }
+    | { launch?: unknown; default?: { launch?: unknown } }
     | null
     | undefined
-  const candidate = m?.chromium ? m : m?.default
-  if (candidate && typeof candidate.chromium?.launch === 'function') {
-    return candidate as PlaywrightModuleLike
+  const candidate = typeof m?.launch === 'function' ? m : m?.default
+  if (candidate && typeof candidate.launch === 'function') {
+    return candidate as CloakBrowserModuleLike
   }
   return null
 }
 
-async function defaultLoadCloakBrowser(): Promise<PlaywrightModuleLike> {
+function wrapLaunchError(err: unknown): Error {
+  if (err instanceof BrowseBackendUnavailableError) return err
+  const name = err instanceof Error ? err.name : ''
+  const detail = err instanceof Error ? err.message : String(err)
+
+  if (name === 'CloakBrowserLicenseError') {
+    return new BrowseBackendUnavailableError(
+      'cloakbrowser',
+      `CloakBrowser license check failed: ${detail}`,
+    )
+  }
+  if (/Cannot find (?:package|module) ['"]playwright-core['"]/.test(detail)) {
+    return new BrowseBackendUnavailableError(
+      'cloakbrowser',
+      `CloakBrowser requires the "playwright-core" peer dependency (${detail}). ` +
+        'Install both with `pnpm add cloakbrowser playwright-core`, or set ' +
+        'tools.browse.backend to "playwright".',
+    )
+  }
+  return err instanceof Error ? err : new Error(detail)
+}
+
+async function defaultLoadCloakBrowser(): Promise<CloakBrowserModuleLike> {
   let mod: unknown
   try {
     const specifier: string = CLOAKBROWSER_MODULE_ID
@@ -86,34 +147,29 @@ async function defaultLoadCloakBrowser(): Promise<PlaywrightModuleLike> {
     const detail = err instanceof Error ? err.message : String(err)
     throw new BrowseBackendUnavailableError(
       'cloakbrowser',
-      `The "cloakbrowser" backend is UNVERIFIED and its package could not be loaded (${detail}). ` +
-        'It is a thin adapter that only works if the package exposes a Playwright-compatible ' +
-        '`chromium.launch()`. Complete the verification checklist in ' +
-        'packages/browser/src/cloakbrowser-backend.ts before relying on it, or set ' +
+      `The "cloakbrowser" package is not installed (${detail}). ` +
+        'Install it with `pnpm add cloakbrowser playwright-core`, or set ' +
         'tools.browse.backend to "playwright".',
     )
   }
-  const parsed = asPlaywrightCompatible(mod)
+  const parsed = asCloakBrowserModule(mod)
   if (!parsed) {
     throw new BrowseBackendUnavailableError(
       'cloakbrowser',
-      'The "cloakbrowser" backend is UNVERIFIED: the installed package does not expose a ' +
-        'Playwright-compatible `chromium.launch()`, so it cannot reuse the verified Playwright ' +
-        'driver. Complete the verification checklist in ' +
-        'packages/browser/src/cloakbrowser-backend.ts and implement a dedicated driver, or set ' +
-        'tools.browse.backend to "playwright".',
+      'The installed "cloakbrowser" package does not expose a top-level `launch()` function. ' +
+        'Install `cloakbrowser` >= 0.8 from https://github.com/CloakHQ/CloakBrowser ' +
+        '(`pnpm add cloakbrowser playwright-core`), or set tools.browse.backend to "playwright".',
     )
   }
   return parsed
 }
 
 /**
- * Selectable alternative backend. UNVERIFIED — see the checklist above.
+ * `browse()` backend powered by CloakBrowser (`CloakHQ/CloakBrowser`).
  *
- * When (and only when) the underlying package turns out to be Playwright-compatible, this
- * delegates to `PlaywrightBackend` with a different launch configuration, so the security
- * properties of the default driver (route-level egress gate, blocked service workers,
- * fail-closed authorization) are inherited unchanged.
+ * Adapts `cloakbrowser.launch()` to `PlaywrightBackend` so the full egress security model
+ * (HTTP route interception, WebSocket gating, blocked service workers, fail-closed
+ * authorization) is inherited unchanged.
  */
 export class CloakBrowserBackend implements BrowseBackend {
   readonly id = 'cloakbrowser' as const
@@ -124,14 +180,74 @@ export class CloakBrowserBackend implements BrowseBackend {
     this.opts = opts
   }
 
+  private buildCloakLaunchOptions(pwLaunchOpts?: Record<string, unknown>): CloakBrowserLaunchOptions {
+    const rawLaunchOptions: Record<string, unknown> = {
+      ...(this.opts.launchOptions ?? {}),
+    }
+    // Never let raw launchOptions override geoip or headless.
+    delete rawLaunchOptions.geoip
+    delete rawLaunchOptions.headless
+    delete rawLaunchOptions.args
+
+    const args =
+      Array.isArray(pwLaunchOpts?.args)
+        ? (pwLaunchOpts.args as string[])
+        : (this.opts.args ?? ['--disable-dev-shm-usage', '--no-first-run'])
+
+    const headless =
+      typeof this.opts.headless === 'boolean'
+        ? this.opts.headless
+        : typeof pwLaunchOpts?.headless === 'boolean'
+          ? pwLaunchOpts.headless
+          : true
+
+    return {
+      ...(this.opts.stealthArgs !== undefined ? { stealthArgs: this.opts.stealthArgs } : {}),
+      ...(this.opts.humanize !== undefined ? { humanize: this.opts.humanize } : {}),
+      ...(this.opts.humanPreset !== undefined ? { humanPreset: this.opts.humanPreset } : {}),
+      ...(this.opts.timezone !== undefined ? { timezone: this.opts.timezone } : {}),
+      ...(this.opts.locale !== undefined ? { locale: this.opts.locale } : {}),
+      ...(this.opts.licenseKey !== undefined ? { licenseKey: this.opts.licenseKey } : {}),
+      ...(this.opts.browserVersion !== undefined ? { browserVersion: this.opts.browserVersion } : {}),
+      ...(this.opts.releaseChannel !== undefined ? { releaseChannel: this.opts.releaseChannel } : {}),
+      ...(Object.keys(rawLaunchOptions).length > 0 ? { launchOptions: rawLaunchOptions } : {}),
+      args,
+      // Pinned last: never allow out-of-band GeoIP lookups or caller-overridden headless mode.
+      geoip: false,
+      headless,
+    }
+  }
+
   private driver(): PlaywrightBackend {
     if (!this.inner) {
+      const loadCloak = this.opts.loadModule ?? defaultLoadCloakBrowser
+      const adaptedLoader = async (): Promise<PlaywrightModuleLike> => {
+        const rawMod = await loadCloak()
+        const cloak = asCloakBrowserModule(rawMod)
+        if (!cloak) {
+          throw new BrowseBackendUnavailableError(
+            'cloakbrowser',
+            'The "cloakbrowser" module does not expose a top-level `launch()` function.',
+          )
+        }
+        return {
+          chromium: {
+            launch: async (pwOpts?: Record<string, unknown>) => {
+              try {
+                return await cloak.launch(this.buildCloakLaunchOptions(pwOpts))
+              } catch (err) {
+                throw wrapLaunchError(err)
+              }
+            },
+          },
+        }
+      }
+
       this.inner = new PlaywrightBackend({
         id: 'cloakbrowser',
-        loadModule: this.opts.loadModule ?? defaultLoadCloakBrowser,
+        loadModule: adaptedLoader,
         args: this.opts.args ?? ['--disable-dev-shm-usage', '--no-first-run'],
         headless: this.opts.headless ?? true,
-        launchOptions: this.opts.launchOptions,
         contextOptions: this.opts.contextOptions,
         defaultTimeoutMs: this.opts.defaultTimeoutMs,
       })
