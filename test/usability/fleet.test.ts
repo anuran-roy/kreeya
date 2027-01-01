@@ -1,3 +1,6 @@
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   buildFleetPrompt,
@@ -9,6 +12,7 @@ import {
 } from '@kreeya/daemon'
 import { SLASH_COMMANDS, SubagentSummarySchema } from '@kreeya/protocol'
 import { AgentsModalController, SubagentInspectController } from '@kreeya/cli'
+import { applyWorktreeChanges, runHardenedGit } from '@kreeya/workspace'
 
 describe('/fleet command catalog and helpers', () => {
   it('registers /fleet in the shared slash command catalog', () => {
@@ -36,14 +40,16 @@ describe('/fleet command catalog and helpers', () => {
     })
   })
 
-  it('formats available Kreeya models and marks the current one', () => {
+  it('formats available Kreeya models and marks only the current one', () => {
     const output = formatFleetModels(
       ['anthropic/claude-sonnet-4-5', 'openai/gpt-5'],
       'openai/gpt-5',
     )
-    expect(output).toContain('Available Kreeya models:')
-    expect(output).toContain('anthropic/claude-sonnet-4-5')
-    expect(output).toContain('● openai/gpt-5 (current)')
+    const lines = output.split('\n')
+    expect(lines).toContain('Available Kreeya models:')
+    expect(lines).toContain('    anthropic/claude-sonnet-4-5')
+    expect(lines).not.toContain('  ● anthropic/claude-sonnet-4-5 (current)')
+    expect(lines).toContain('  ● openai/gpt-5 (current)')
   })
 
   it('formats a fleet comparison with files, diff stat, and usage', () => {
@@ -80,12 +86,81 @@ describe('/fleet command catalog and helpers', () => {
         worktreeCleaned: true,
       },
     ])
-    expect(output).toContain('anthropic/claude-sonnet-4-5 · sub_abc [completed]')
-    expect(output).toContain('files: src/a.ts, src/new.ts')
-    expect(output).toContain('usage (internal): in=10 out=5 cost=$0.0100')
-    expect(output).toContain('openai/gpt-5 · sub_def [failed]')
-    expect(output).toContain('usage: not reported')
-    expect(output).toContain('worktree: cleaned up')
+    const lines = output.split('\n')
+    expect(lines).toContain('anthropic/claude-sonnet-4-5 · sub_abc [completed]')
+    expect(lines).toContain('  files: src/a.ts, src/new.ts')
+    expect(lines).toContain('  usage (internal): in=10 out=5 cost=$0.0100')
+    expect(lines).toContain('openai/gpt-5 · sub_def [failed]')
+    expect(lines).toContain('  usage: not reported')
+    expect(lines).toContain('  worktree: cleaned up')
+  })
+
+  it('surfaces git comparison errors explicitly instead of showing empty file lists', () => {
+    const output = formatFleetComparison([
+      {
+        sessionId: 'sub_err',
+        model: 'openai/gpt-5',
+        status: 'completed',
+        task: 'Fix bug',
+        worktreePath: '/tmp/wt',
+        changedFiles: [],
+        untrackedFiles: [],
+        diffStat: '',
+        comparisonError: 'git diff failed: corrupt index',
+        changesApplied: false,
+        worktreeCleaned: false,
+      },
+    ])
+    expect(output).toContain('  comparison error: git diff failed: corrupt index')
+    expect(output).not.toContain('  files: (none)')
+  })
+
+  it('refuses merging changes that traverse a symlinked parent in the target worktree', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-fleet-symlink-'))
+    const outsideDir = path.join(tmp, 'outside')
+    const targetRepo = path.join(tmp, 'target')
+    const srcRepo = path.join(tmp, 'src')
+    const scratch = path.join(tmp, 'scratch')
+    try {
+      await fs.mkdir(outsideDir, { recursive: true })
+      await fs.mkdir(targetRepo, { recursive: true })
+      await fs.mkdir(srcRepo, { recursive: true })
+      await fs.mkdir(scratch, { recursive: true })
+      const secretFile = path.join(outsideDir, 'secret.txt')
+      await fs.writeFile(secretFile, 'untouched\n', 'utf8')
+
+      // Target has a symlink `linked -> outsideDir`
+      await fs.writeFile(path.join(targetRepo, 'README.md'), 'init\n', 'utf8')
+      await fs.symlink(outsideDir, path.join(targetRepo, 'linked'), 'dir')
+      const gitEnv = {
+        GIT_AUTHOR_NAME: 'test',
+        GIT_AUTHOR_EMAIL: 'test@local',
+        GIT_COMMITTER_NAME: 'test',
+        GIT_COMMITTER_EMAIL: 'test@local',
+      }
+      await runHardenedGit(targetRepo, ['init'])
+      await runHardenedGit(targetRepo, ['add', '.'])
+      await runHardenedGit(targetRepo, ['commit', '-m', 'init'], gitEnv)
+      const { stdout: baseSha } = await runHardenedGit(targetRepo, ['rev-parse', 'HEAD'])
+
+      // Clone into srcRepo, replace symlink with a real directory and add `linked/secret.txt`
+      await runHardenedGit(tmp, ['clone', targetRepo, srcRepo])
+      await fs.rm(path.join(srcRepo, 'linked'), { force: true })
+      await fs.mkdir(path.join(srcRepo, 'linked'), { recursive: true })
+      await fs.writeFile(path.join(srcRepo, 'linked', 'secret.txt'), 'pwned\n', 'utf8')
+
+      const res = await applyWorktreeChanges({
+        sourceWorktreePath: srcRepo,
+        baseSha: baseSha.trim(),
+        targetDir: targetRepo,
+        scratchDir: scratch,
+      })
+      expect(res.conflicts.some((c) => c.includes('traverses symlink'))).toBe(true)
+      expect(res.appliedFiles).toEqual([])
+      expect(await fs.readFile(secretFile, 'utf8')).toBe('untouched\n')
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true })
+    }
   })
 
   it('resolves fleet members by session id or unique model', () => {

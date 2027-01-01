@@ -2371,9 +2371,11 @@ export class ManagedSession {
   private activeTurnAbort: AbortController | null = null
   private activeTurnPromise: Promise<unknown> | null = null
   private draining = false
+  private closing = false
   private readonly activeChildren = new Set<string>()
   private readonly subagents = new Map<string, SubagentRecord>()
   private readonly fleetRuns = new Set<Promise<unknown>>()
+  private mergeChain: Promise<unknown> = Promise.resolve()
   private readonly tailNotices: string[] = []
   private readonly turnHandler: TurnHandler
   private readonly kreeyaHome: string
@@ -2747,6 +2749,12 @@ export class ManagedSession {
             content: [{ type: 'text', text: ev.summary }],
           })
         }
+      } else if (ev.type === 'subagent_merged') {
+        const rec = this.subagents.get(ev.childId)
+        if (rec) {
+          rec.changesApplied = true
+          rec.summary.updatedAt = ev.ts
+        }
       }
     }
   }
@@ -2832,9 +2840,12 @@ export class ManagedSession {
       this.state.status = 'draining'
       await this.store.writeStateAtomic(this.getState())
 
-      if (this.activeTurnPromise) {
+      if (this.activeTurnPromise || this.fleetRuns.size > 0) {
         await Promise.race([
-          this.activeTurnPromise.catch(() => {}),
+          Promise.allSettled([
+            ...(this.activeTurnPromise ? [this.activeTurnPromise] : []),
+            ...this.fleetRuns,
+          ]),
           new Promise<void>((resolve) => setTimeout(resolve, signal.graceMs)),
         ])
       }
@@ -3021,6 +3032,8 @@ export class ManagedSession {
     history: CanonicalMessage[]
     isRepoTrusted: boolean
     existing?: { id: string; rec: SubagentRecord }
+    preassignedId?: string
+    onSpawnedId?: (id: string) => void
   }): Promise<SubagentResult> {
     const cleanupController = params.existing ? undefined : new AbortController()
     const res = await spawnSubagent(
@@ -3037,7 +3050,7 @@ export class ManagedSession {
       {
         kreeyaHome: this.kreeyaHome,
         repoRoot: this.workspace.paths.repoRoot,
-        existingSessionId: params.existing?.id,
+        existingSessionId: params.existing?.id ?? params.preassignedId,
         keepWorktree: true,
         baseSha: params.existing?.rec.baseSha,
         cleanupSignal: cleanupController?.signal,
@@ -3051,7 +3064,9 @@ export class ManagedSession {
           baseSha: childBaseSha,
           model: childModel,
           abort,
+          cleanupWorktree,
         }) => {
+          params.onSpawnedId?.(childId)
           const now = new Date().toISOString()
           if (params.existing) {
             const rec = params.existing.rec
@@ -3089,6 +3104,7 @@ export class ManagedSession {
             changesApplied: false,
             worktreeCleaned: false,
             cleanupController: cleanupController!,
+            cleanupWorktree,
             abort,
           })
           this.notifySubagentUpdate(summary)
@@ -3154,7 +3170,12 @@ export class ManagedSession {
                 content: [{ type: 'text', text: childOutput }],
               })
             }
-            return { finalOutput: childOutput, usage }
+            const failed =
+              isFleet &&
+              (childOutput.includes('No LLM model selected yet') ||
+                childOutput.startsWith('Authentication required for ') ||
+                childOutput.startsWith('LLM request failed ('))
+            return { finalOutput: childOutput, usage, failed }
           } catch (err) {
             const message = `Fleet member failed: ${(err as Error).message}`
             this.emitChildDelta(rt.sessionId, 'text', message)
@@ -3224,30 +3245,24 @@ export class ManagedSession {
     }
   }
 
-  private markFleetMemberFailed(model: string, task: string, message: string) {
-    const existing = [...this.subagents.values()].find(
-      (r) =>
-        r.summary.fleet &&
-        r.model === model &&
-        r.summary.task === task &&
-        r.summary.status === 'running',
-    )
+  private async markFleetMemberFailed(
+    memberId: string,
+    model: string,
+    task: string,
+    message: string,
+  ): Promise<void> {
+    const existing = this.subagents.get(memberId)
     if (existing) {
       existing.summary.status = 'failed'
       existing.summary.updatedAt = new Date().toISOString()
       existing.summary.outputPreview = message.slice(0, 140)
-      existing.output += `\n${message}`
+      existing.output += existing.output ? `\n${message}` : message
       this.notifySubagentUpdate(existing.summary)
       return
     }
-    const alreadyRecorded = [...this.subagents.values()].find(
-      (r) => r.summary.fleet && r.model === model && r.summary.task === task,
-    )
-    if (alreadyRecorded) return
-    const childId = `fleet_${crypto.randomUUID().slice(0, 8)}`
     const now = new Date().toISOString()
     const summary: SubagentSummary = {
-      sessionId: childId,
+      sessionId: memberId,
       parentSessionId: this.sessionId,
       rootSessionId: this.state.rootSessionId,
       depth: this.state.depth + 1,
@@ -3261,7 +3276,7 @@ export class ManagedSession {
       fleet: true,
       model,
     }
-    this.subagents.set(childId, {
+    this.subagents.set(memberId, {
       summary,
       output: `Fleet member failed to start: ${message}`,
       thinking: '',
@@ -3273,6 +3288,30 @@ export class ManagedSession {
       worktreeCleaned: true,
       cleanupController: new AbortController(),
     })
+    // Persist synthetic startup failure so rehydration preserves it across restarts.
+    await this.store
+      .appendEvent({
+        type: 'subagent_spawn',
+        childId: memberId,
+        mode: 'isolated-write',
+        role: 'coder',
+        task,
+        fleet: true,
+        model,
+        ts: now,
+      })
+      .catch(() => {})
+    await this.store
+      .appendEvent({
+        type: 'subagent_complete',
+        childId: memberId,
+        ok: false,
+        failed: true,
+        summary: `Fleet member failed to start: ${message}`.slice(0, 500),
+        usage: { reportedBy: 'unavailable' },
+        ts: now,
+      })
+      .catch(() => {})
     this.notifySubagentUpdate(summary)
   }
 
@@ -3349,31 +3388,68 @@ export class ManagedSession {
     }
     selectedModels = [...new Set(selectedModels)]
 
+    // Re-check drain/close immediately after the interactive model prompt.
+    if (this.closing) {
+      return { output: 'Session is closed; fleet cancelled.', started: false }
+    }
+    if (this.draining) {
+      return { output: 'Session is draining; retry /fleet after reload.', started: false }
+    }
+
+    const unresolved = selectedModels.filter(
+      (m) => !resolveOrSynthesizeModelSpec(this.sessionCtx, m, this.turnConfigRef.current),
+    )
+    if (unresolved.length > 0) {
+      return {
+        output: `Unresolvable model(s): ${unresolved.join(', ')}. Use <provider>/<model> or pick from /fleet models.`,
+        started: false,
+      }
+    }
+
     const maxConcurrent = Math.max(
       1,
       this.turnConfigRef.current.security.maxConcurrentSubagents,
     )
-    const queue = [...selectedModels]
+    const queue = selectedModels.map((model) => ({
+      memberId: `sub_${crypto.randomUUID().slice(0, 8)}`,
+      model,
+    }))
     const worker = async () => {
       while (queue.length > 0) {
-        if (this.state.status === 'closed') break
-        const model = queue.shift()!
+        if (this.closing || this.draining) break
+        // Wait for shared subagent concurrency capacity instead of failing on capacity rejection.
+        while (this.activeChildren.size >= maxConcurrent && !this.closing && !this.draining) {
+          await new Promise((r) => setTimeout(r, 50))
+        }
+        if (this.closing || this.draining) break
+        const item = queue.shift()
+        if (!item) break
+        let spawnedId: string | undefined
         try {
           await this.runSubagentTurn({
             spec: {
               mode: 'isolated-write',
               role: 'coder',
               task,
-              model,
+              model: item.model,
               fleet: true,
             },
             prompt: task,
             turn: 1,
             history: [],
             isRepoTrusted,
+            preassignedId: item.memberId,
+            onSpawnedId: (id) => {
+              spawnedId = id
+            },
           })
         } catch (err) {
-          this.markFleetMemberFailed(model, task, (err as Error).message)
+          await this.markFleetMemberFailed(
+            spawnedId ?? item.memberId,
+            item.model,
+            task,
+            (err as Error).message,
+          )
         }
       }
     }
@@ -3417,6 +3493,7 @@ export class ManagedSession {
       let changedFiles: string[] = []
       let untrackedFiles: string[] = []
       let diffStat = ''
+      let comparisonError: string | undefined
       if (!rec.worktreeCleaned && rec.worktreeGitDir && rec.baseSha) {
         try {
           const [{ stdout: namesOut }, { stdout: untrackedOut }, { stdout: statOut }] =
@@ -3446,8 +3523,8 @@ export class ManagedSession {
             .map((l) => l.trim())
             .filter((l) => Boolean(l) && l !== 'node_modules' && !l.startsWith('node_modules/'))
           diffStat = statOut.trim()
-        } catch {
-          // Best-effort comparison; a missing worktree still shows status/usage.
+        } catch (err) {
+          comparisonError = (err as Error).message
         }
       }
       results.push({
@@ -3459,6 +3536,7 @@ export class ManagedSession {
         changedFiles,
         untrackedFiles,
         diffStat,
+        ...(comparisonError ? { comparisonError } : {}),
         usage: rec.usage,
         changesApplied: rec.changesApplied,
         worktreeCleaned: rec.worktreeCleaned,
@@ -3499,7 +3577,39 @@ export class ManagedSession {
         diffOut.trim() || '(no tracked changes)',
       ]
       if (untracked.length > 0) {
-        parts.push('', `Untracked files (${untracked.length}):`, ...untracked.map((f) => `  - ${f}`))
+        parts.push('', `Untracked files (${untracked.length}):`)
+        const wtReal = await fs.realpath(rec.worktreePath).catch(() => path.resolve(rec.worktreePath))
+        for (const f of untracked) {
+          parts.push(`--- /dev/null`, `+++ b/${f}`)
+          const abs = path.resolve(rec.worktreePath, f)
+          const lstat = await fs.lstat(abs).catch(() => null)
+          if (!lstat || !lstat.isFile() || lstat.isSymbolicLink()) {
+            parts.push('  (skipped non-regular or symlinked file)')
+            continue
+          }
+          const real = await fs.realpath(abs).catch(() => null)
+          if (!real || path.relative(wtReal, real).startsWith('..')) {
+            parts.push('  (skipped path escaping worktree)')
+            continue
+          }
+          const buf = await fs.readFile(abs).catch(() => null)
+          if (!buf) {
+            parts.push('  (unreadable)')
+            continue
+          }
+          if (buf.includes(0)) {
+            parts.push(`  (binary file, ${buf.byteLength} bytes)`)
+            continue
+          }
+          const maxFileBytes = 4_096
+          const text = buf.subarray(0, maxFileBytes).toString('utf8')
+          for (const line of text.split('\n')) {
+            parts.push(`+${line}`)
+          }
+          if (buf.byteLength > maxFileBytes) {
+            parts.push(`  ... (truncated, ${buf.byteLength} bytes total)`)
+          }
+        }
       }
       return parts.join('\n').slice(0, 24_000)
     } catch (err) {
@@ -3904,6 +4014,21 @@ export class ManagedSession {
     conflicts: string[]
     cleanedUp: boolean
   }> {
+    // Serialize merges against the shared session worktree so concurrent calls cannot race.
+    const run = this.mergeChain.then(() => this.applySubagentChangesSerialized(subagentId, opts))
+    this.mergeChain = run.catch(() => {})
+    return run
+  }
+
+  private async applySubagentChangesSerialized(
+    subagentId: string,
+    opts?: { cleanupAfterApply?: boolean },
+  ): Promise<{
+    appliedFiles: string[]
+    skippedFiles: string[]
+    conflicts: string[]
+    cleanedUp: boolean
+  }> {
     const rec = this.subagents.get(subagentId)
     if (!rec) {
       throw new Error(`Unknown subagent: ${subagentId}`)
@@ -3929,6 +4054,14 @@ export class ManagedSession {
 
     if (conflicts.length === 0) {
       rec.changesApplied = true
+      await this.store
+        .appendEvent({
+          type: 'subagent_merged',
+          childId: subagentId,
+          appliedFiles,
+          ts: new Date().toISOString(),
+        })
+        .catch(() => {})
     }
 
     let cleanedUp = false
@@ -3965,9 +4098,17 @@ export class ManagedSession {
   }
 
   async close(): Promise<void> {
+    this.closing = true
     const empty = await this.isEmpty()
     this.activeTurnAbort?.abort('session closed')
     this.sessionCtx.sandbox.killBySession(this.sessionId)
+    for (const rec of this.subagents.values()) {
+      rec.abort?.('parent session closed')
+    }
+    // Wait for any in-flight fleet worker loops to exit before sweeping worktrees.
+    if (this.fleetRuns.size > 0) {
+      await Promise.allSettled([...this.fleetRuns])
+    }
     for (const rec of this.subagents.values()) {
       rec.abort?.('parent session closed')
       await rec.cleanupWorktree?.().catch(() => {})

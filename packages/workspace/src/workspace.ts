@@ -478,6 +478,42 @@ export async function applyWorktreeChanges(opts: {
     )
   }
 
+  const targetRootReal = await fs.realpath(opts.targetDir).catch(() => path.resolve(opts.targetDir))
+
+  /**
+   * Rejects any relative path that escapes `opts.targetDir` or traverses an existing symlinked
+   * parent (or target) component, preventing a crafted diff or untracked file from writing
+   * outside the target worktree through a symlink.
+   */
+  const checkSafeTargetPath = async (rel: string): Promise<string | null> => {
+    const norm = rel.replace(/\\/g, '/')
+    const segments = norm.split('/').filter(Boolean)
+    if (path.isAbsolute(rel) || segments.length === 0 || segments.some((s) => s === '..' || s === '.')) {
+      return `${rel} (path escapes ${opts.targetDir})`
+    }
+    const candidate = path.resolve(opts.targetDir, ...segments)
+    const relFromRoot = path.relative(path.resolve(opts.targetDir), candidate)
+    if (!relFromRoot || relFromRoot.startsWith('..') || path.isAbsolute(relFromRoot)) {
+      return `${rel} (path escapes ${opts.targetDir})`
+    }
+    let cur = path.resolve(opts.targetDir)
+    for (const seg of segments) {
+      cur = path.join(cur, seg)
+      const lst = await fs.lstat(cur).catch(() => null)
+      if (!lst) break
+      if (lst.isSymbolicLink()) {
+        return `${rel} (traverses symlink at ${path.relative(opts.targetDir, cur)})`
+      }
+      const real = await fs.realpath(cur).catch(() => null)
+      if (!real) continue
+      const realRel = path.relative(targetRootReal, real)
+      if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+        return `${rel} (resolves outside ${opts.targetDir})`
+      }
+    }
+    return null
+  }
+
   // 1. Plan untracked file copies in scratch space (no writes to targetDir yet)
   const { stdout: untrackedOut } = await runSrcGit([
     'ls-files',
@@ -496,6 +532,11 @@ export async function applyWorktreeChanges(opts: {
     }
     if (isBlockedControlFile(normRel)) {
       conflicts.push(`${rel} (git control file blocked)`)
+      continue
+    }
+    const unsafeUntracked = await checkSafeTargetPath(normRel)
+    if (unsafeUntracked) {
+      conflicts.push(unsafeUntracked)
       continue
     }
     const src = path.join(opts.sourceWorktreePath, rel)
@@ -559,6 +600,11 @@ export async function applyWorktreeChanges(opts: {
     if (!rel || rel === 'node_modules' || rel.startsWith('node_modules/')) continue
     if (isBlockedControlFile(rel)) {
       conflicts.push(`${rel} (git control file blocked)`)
+      continue
+    }
+    const unsafeTracked = await checkSafeTargetPath(rel)
+    if (unsafeTracked) {
+      conflicts.push(unsafeTracked)
       continue
     }
 
