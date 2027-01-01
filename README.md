@@ -159,10 +159,10 @@ Issue index: [roadmap/README.md](roadmap/README.md).
 - [ ] [Fullscreen and viewport handling](roadmap/fullscreen-and-viewport.md) ([#36](https://github.com/anuran-roy/kreeya/issues/36)): fullscreen mode, word wrap, viewport detection.
 - [ ] [Prompt box fixes](roadmap/prompt-box.md) ([#37](https://github.com/anuran-roy/kreeya/issues/37)): native multiline paste (no more `/edit` workaround) and image paste.
 - [ ] [Built-in skill slash commands](roadmap/skills-slash-commands.md) ([#38](https://github.com/anuran-roy/kreeya/issues/38)): `/<SKILL_NAME>` for skills that ship with Kreeya.
-- [x] [Web search tool](roadmap/web-search.md) ([#39](https://github.com/anuran-roy/kreeya/issues/39)): a built-in web search tool, with optional third-party providers.
-- [x] [Browser extension](roadmap/browse.md) ([#40](https://github.com/anuran-roy/kreeya/issues/40)): a `browse()` tool backed by Playwright or CloakBrowser (with an extension backend seam reserved).
+- [x] [Web search tool](roadmap/web-search.md) ([#39](https://github.com/anuran-roy/kreeya/issues/39)): a built-in `web_search` tool defaulting to a local SearXNG instance (`http://127.0.0.1:8888`), with Brave, Tavily, Exa, and native provider options.
+- [x] [Browser extension](roadmap/browse.md) ([#40](https://github.com/anuran-roy/kreeya/issues/40)): a `browse()` tool backed by Camoufox (default), Patchright, Clearcote, Nodriver, CloakBrowser, or Playwright (with an extension backend seam reserved).
 - [ ] [Token efficiency and swappable compaction](roadmap/compaction.md) ([#41](https://github.com/anuran-roy/kreeya/issues/41)): better token use and a pluggable compaction substrate.
-- [x] [One-line installer](roadmap/installer.md) ([#42](https://github.com/anuran-roy/kreeya/issues/42)): a `curl -fsSL ... | sh` script that installs pnpm, bun and nono if needed.
+- [x] [One-line installer](roadmap/installer.md) ([#42](https://github.com/anuran-roy/kreeya/issues/42)): a `curl -fsSL ... | sh` script that installs pnpm, bun and nono if needed, plus optional local SearXNG or API-key search setup.
 - [x] [`/fleet`](roadmap/fleet.md) ([#43](https://github.com/anuran-roy/kreeya/issues/43)): run several Kreeya instances in parallel with different models in sandboxed worktrees, then compare and merge the best result.
 
 ## Requirements
