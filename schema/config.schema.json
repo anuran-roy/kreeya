@@ -380,8 +380,8 @@
             "exa",
             "searxng"
           ],
-          "default": "native",
-          "description": "Search provider. native uses the model provider's own search."
+          "default": "searxng",
+          "description": "Search provider. Defaults to searxng (local self-hosted instance). native uses the model provider's own search."
         },
         "maxResults": {
           "type": "integer",
@@ -397,6 +397,7 @@
         },
         "searxngBaseUrl": {
           "type": "string",
+          "default": "http://127.0.0.1:8888",
           "description": "Base URL for the searxng provider. Must be https:, or http: only for localhost/127.0.0.1."
         },
         "timeoutMs": {
@@ -419,12 +420,16 @@
         "backend": {
           "type": "string",
           "enum": [
-            "playwright",
+            "camoufox",
+            "patchright",
+            "clearcote",
+            "nodriver",
             "cloakbrowser",
+            "playwright",
             "extension"
           ],
-          "default": "playwright",
-          "description": "Browser backend. Host-level only; repository overlays cannot change it."
+          "default": "camoufox",
+          "description": "Browser backend (defaults to camoufox). Host-level only; repository overlays cannot change it."
         },
         "allowedSites": {
           "type": "array",

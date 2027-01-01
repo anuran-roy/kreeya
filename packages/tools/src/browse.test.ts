@@ -164,7 +164,7 @@ describe('SessionToolsService.browse — read vs act split', () => {
     expect(res.isError).toBe(false)
     expect(res.meta?.decision).toBe('allow')
     expect(res.meta?.host).toBe('docs.example.com')
-    expect(res.meta?.backend).toBe('playwright')
+    expect(res.meta?.backend).toBe('camoufox')
     expect(fake.opened).toHaveLength(1)
     expect(fake.opened[0].url).toBe('https://docs.example.com/guide')
     expect(res.text).toContain('hello page')

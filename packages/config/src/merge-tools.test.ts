@@ -96,9 +96,11 @@ describe('tools config merge, strip, and diff classification', () => {
     expect(merged.tools.browse.timeoutMs).toBe(1_000)
   })
 
-  it('defaults the browse backend to playwright and rejects unknown drivers', () => {
+  it('defaults webSearch to searxng and browse backend to camoufox, rejecting unknown drivers', () => {
     const cfg = KreeyaConfigSchema.parse({})
-    expect(cfg.tools.browse.backend).toBe('playwright')
+    expect(cfg.tools.webSearch.provider).toBe('searxng')
+    expect(cfg.tools.webSearch.searxngBaseUrl).toBe('http://127.0.0.1:8888')
+    expect(cfg.tools.browse.backend).toBe('camoufox')
     expect(cfg.tools.browse.timeoutMs).toBe(30_000)
     expect(() =>
       KreeyaConfigSchema.parse({ tools: { browse: { backend: 'selenium' } } }),
