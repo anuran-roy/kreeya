@@ -1524,12 +1524,18 @@ export function trimHistoryToTokenBudget(
   return msgs
 }
 
+const TRAILING_MENTION_PUNCT = new Set(['.', ',', ':', ';', '!', '?', ')'])
+
 export function extractAtFileMentions(prompt: string): string[] {
   const matches = new Set<string>()
   const re = /(?:^|\s)@([A-Za-z0-9_./~-]+)/g
   let m: RegExpExecArray | null
   while ((m = re.exec(prompt)) !== null) {
-    const cleaned = m[1].replace(/[.,:;!?)]+$/, '')
+    let end = m[1].length
+    while (end > 0 && TRAILING_MENTION_PUNCT.has(m[1][end - 1])) {
+      end--
+    }
+    const cleaned = m[1].slice(0, end)
     if (cleaned) matches.add(cleaned)
   }
   return [...matches]
@@ -3300,6 +3306,14 @@ export class ManagedSession {
         started: false,
       }
     }
+    const isRepoTrusted = await this.isEffectiveTrusted()
+    if (!isRepoTrusted) {
+      return {
+        output:
+          '[untrusted-workspace] Run /trust before starting /fleet (fleet members run in isolated-write mode).',
+        started: false,
+      }
+    }
 
     const { models: availableModels } = this.listFleetModels()
     if (availableModels.length === 0) {
@@ -3335,7 +3349,6 @@ export class ManagedSession {
     }
     selectedModels = [...new Set(selectedModels)]
 
-    const isRepoTrusted = await this.isEffectiveTrusted()
     const maxConcurrent = Math.max(
       1,
       this.turnConfigRef.current.security.maxConcurrentSubagents,
