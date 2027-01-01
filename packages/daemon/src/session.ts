@@ -2371,6 +2371,7 @@ export class ManagedSession {
   private activeTurnAbort: AbortController | null = null
   private activeTurnPromise: Promise<unknown> | null = null
   private draining = false
+  private closing = false
   private readonly activeChildren = new Set<string>()
   private readonly subagents = new Map<string, SubagentRecord>()
   private readonly fleetRuns = new Set<Promise<unknown>>()
@@ -2838,6 +2839,7 @@ export class ManagedSession {
           new Promise<void>((resolve) => setTimeout(resolve, signal.graceMs)),
         ])
       }
+      await this.stopFleetRuns(signal.graceMs)
       this.sessionCtx.sandbox.killBySession(this.sessionId)
       for (const childId of this.activeChildren) {
         this.sessionCtx.sandbox.killBySession(childId)
@@ -2853,6 +2855,7 @@ export class ManagedSession {
 
     if (signal.level === 'critical') {
       this.activeTurnAbort?.abort(`critical: ${signal.reason}`)
+      this.abortFleetMembers(`critical: ${signal.reason}`)
       const pids = this.sessionCtx.sandbox.activePidsForSession(this.sessionId)
       this.sessionCtx.sandbox.killBySession(this.sessionId)
       for (const childId of this.activeChildren) {
@@ -3276,6 +3279,27 @@ export class ManagedSession {
     this.notifySubagentUpdate(summary)
   }
 
+  private abortFleetMembers(reason: string) {
+    for (const rec of this.subagents.values()) {
+      if (rec.summary.fleet && rec.summary.status === 'running') {
+        rec.abort?.(reason)
+      }
+    }
+  }
+
+  /**
+   * Aborts in-flight fleet members and waits (bounded by `graceMs`) for their worker loops to
+   * settle, so drain/close never leaves orphaned fleet children spawning after the session stops.
+   */
+  private async stopFleetRuns(graceMs: number): Promise<void> {
+    this.abortFleetMembers('fleet stopped: session draining or closing')
+    if (this.fleetRuns.size === 0) return
+    await Promise.race([
+      Promise.allSettled([...this.fleetRuns]),
+      new Promise<void>((resolve) => setTimeout(resolve, graceMs)),
+    ])
+  }
+
   listFleetModels(): { models: string[]; currentModel: string } {
     const currentModel = this.turnConfigRef.current.preferences.model
     const registered = this.sessionCtx.llm?.listModels().map((m) => m.id) ?? []
@@ -3294,7 +3318,7 @@ export class ManagedSession {
   }): Promise<{ output: string; started: boolean }> {
     const task = opts.task.trim()
     if (!task) return { output: 'Usage: /fleet <task>', started: false }
-    if (this.state.status === 'closed') {
+    if (this.state.status === 'closed' || this.closing) {
       return { output: 'Session is closed.', started: false }
     }
     if (this.draining) {
@@ -3315,17 +3339,16 @@ export class ManagedSession {
       }
     }
 
-    const { models: availableModels } = this.listFleetModels()
-    if (availableModels.length === 0) {
-      return {
-        output:
-          'No Kreeya models are registered. Configure a provider with /login or /models first.',
-        started: false,
-      }
-    }
-
     let selectedModels = opts.models?.map((m) => m.trim()).filter(Boolean)
     if (!selectedModels || selectedModels.length === 0) {
+      const { models: availableModels } = this.listFleetModels()
+      if (availableModels.length === 0) {
+        return {
+          output:
+            'No Kreeya models are registered. Configure a provider with /login or /models first.',
+          started: false,
+        }
+      }
       const options = availableModels.slice(0, 12)
       const answer = await this.sessionCtx.questionBroker.askUser({
         sessionId: this.sessionId,
@@ -3348,6 +3371,13 @@ export class ManagedSession {
       }
     }
     selectedModels = [...new Set(selectedModels)]
+    const MAX_FLEET_MEMBERS = 12
+    if (selectedModels.length > MAX_FLEET_MEMBERS) {
+      return {
+        output: `Too many models selected (${selectedModels.length}); a fleet is capped at ${MAX_FLEET_MEMBERS} members.`,
+        started: false,
+      }
+    }
 
     const maxConcurrent = Math.max(
       1,
@@ -3356,7 +3386,7 @@ export class ManagedSession {
     const queue = [...selectedModels]
     const worker = async () => {
       while (queue.length > 0) {
-        if (this.state.status === 'closed') break
+        if (this.state.status === 'closed' || this.draining || this.closing) break
         const model = queue.shift()!
         try {
           await this.runSubagentTurn({
@@ -3965,8 +3995,10 @@ export class ManagedSession {
   }
 
   async close(): Promise<void> {
+    this.closing = true
     const empty = await this.isEmpty()
     this.activeTurnAbort?.abort('session closed')
+    await this.stopFleetRuns(2_000)
     this.sessionCtx.sandbox.killBySession(this.sessionId)
     for (const rec of this.subagents.values()) {
       rec.abort?.('parent session closed')

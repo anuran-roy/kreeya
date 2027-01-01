@@ -31,6 +31,9 @@ The flow:
   `/fleet merge <member> [--cleanup]`, and `/fleet cleanup [<member>] [--force]` compare and
   merge results.
 - `/fleet models` lists the available Kreeya models and marks the current one.
+- A fleet is capped at 12 members; larger selections are refused before any worktree is created.
+- Drain and close abort in-flight fleet members and wait (bounded by the drain grace period) for
+  their worker loops to settle, so no fleet child keeps spawning after the session stops.
 - Token usage and cost come from each child session's `usage_recorded` events, so the
   comparison shows exact numbers.
 
