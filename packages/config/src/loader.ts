@@ -4,7 +4,7 @@ import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { Context, Service } from 'cordis'
-import { KreeyaConfig, KreeyaConfigSchema } from '@kreeya/protocol'
+import { CONFIG_SCHEMA_URL, KreeyaConfig, KreeyaConfigSchema } from '@kreeya/protocol'
 import { classifyConfigDiff, ConfigDiffSignal, mergeMonotonic } from './merge'
 
 declare module 'cordis' {
@@ -264,7 +264,7 @@ export class ConfigService extends Service {
     const globalCfg = KreeyaConfigSchema.parse(globalRaw)
 
     if (resolvedTarget.scope === 'global') {
-      const mergedGlobal = deepMergeObjects(globalRaw, patch)
+      const mergedGlobal = withConfigSchema(deepMergeObjects(globalRaw, patch))
       try {
         KreeyaConfigSchema.parse(mergedGlobal)
       } catch (err) {
@@ -293,7 +293,7 @@ export class ConfigService extends Service {
     const trusted = await this.isTrustedRepo(targetRepoDir)
     const repoPath = resolvedTarget.path
     const existingRepoRaw = (await this.readJsonFile(repoPath)) ?? {}
-    const candidateRepoRaw = deepMergeObjects(existingRepoRaw, patch)
+    const candidateRepoRaw = withConfigSchema(deepMergeObjects(existingRepoRaw, patch))
 
     // Validate schema (including strict #RRGGBB hex rules even before untrusted stripping)
     // and enforce monotonic merge against global config BEFORE writing
@@ -388,6 +388,13 @@ export class ConfigService extends Service {
     this.watcher?.close()
     this.watcher = null
   }
+}
+
+/** Adds the canonical `$schema` URL when a config file does not already declare one. */
+function withConfigSchema(raw: Record<string, unknown>): Record<string, unknown> {
+  if (typeof raw.$schema === 'string' && raw.$schema.length > 0) return raw
+  const { $schema: _ignored, ...rest } = raw
+  return { $schema: CONFIG_SCHEMA_URL, ...rest }
 }
 
 function deepMergeObjects(

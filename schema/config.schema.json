@@ -1,0 +1,452 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/anuran-roy/kreeya/main/schema/config.schema.json",
+  "title": "Kreeya config.json",
+  "description": "Configuration for Kreeya clients. Loaded from ~/.kreeya/config.json and optionally <repo>/.kreeya/config.json. Repository overlays are merged monotonically: they may tighten security but never widen it.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "format": "uri",
+      "description": "URL of this JSON Schema, used by editors for validation and autocomplete."
+    },
+    "security": {
+      "$ref": "#/$defs/security",
+      "default": {},
+      "description": "Sandbox, network, and approval policy. Repository overlays may only tighten these values."
+    },
+    "preferences": {
+      "$ref": "#/$defs/preferences",
+      "default": {},
+      "description": "Model, UI, and turn preferences."
+    },
+    "rootServices": {
+      "$ref": "#/$defs/rootServices",
+      "default": {},
+      "description": "Host-level services (classifier, providers, plugins). Ignored in untrusted repository overlays."
+    },
+    "tools": {
+      "$ref": "#/$defs/tools",
+      "default": {},
+      "description": "Built-in tool configuration (web search and browser)."
+    }
+  },
+  "$defs": {
+    "security": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowDomains": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "registry.npmjs.org",
+            "registry.yarnpkg.com",
+            "pypi.org",
+            "files.pythonhosted.org",
+            "crates.io",
+            "static.crates.io",
+            "index.crates.io"
+          ],
+          "description": "Outbound domains allowed through the sandbox network gate. Set [] for full --block-net."
+        },
+        "allowRead": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Additional read-only paths granted to sandboxed commands."
+        },
+        "allowedPlugins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Cordis plugin ids allowed to load. A plugin must also be listed in rootServices.plugins."
+        },
+        "hardDeny": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Command patterns that are always denied."
+        },
+        "askCheckpoints": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Command patterns that always require interactive approval."
+        },
+        "blockedPaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "~/.ssh",
+            "~/.aws",
+            "~/.gnupg",
+            "~/.kreeya"
+          ],
+          "description": "Paths that sandboxed commands may never access."
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "default": 60000,
+          "description": "Per-command timeout in milliseconds."
+        },
+        "memoryLimitMb": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "default": 2048,
+          "description": "Memory limit for sandboxed commands in MiB."
+        },
+        "maxOutputBytes": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "default": 131072,
+          "description": "Maximum captured output per command in bytes."
+        },
+        "maxConsecutiveBlocks": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "default": 3,
+          "description": "Consecutive sandbox blocks before the session breaker trips."
+        },
+        "maxSessionBlocks": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "default": 20,
+          "description": "Total sandbox blocks allowed per session."
+        },
+        "maxSubagentDepth": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 1,
+          "description": "Maximum nested sub-agent depth."
+        },
+        "maxConcurrentSubagents": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "default": 3,
+          "description": "Maximum concurrently running sub-agents."
+        },
+        "maxProjectInstructionBytes": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "default": 65536,
+          "description": "Maximum bytes read from project instruction files."
+        },
+        "maxReviewRounds": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "default": 3,
+          "description": "Maximum review rounds for the workflow reviewer."
+        }
+      }
+    },
+    "preferences": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string",
+          "default": "default",
+          "description": "Default model id, e.g. openrouter/anthropic/claude-sonnet-4."
+        },
+        "modelAliases": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Map of alias names to model ids."
+        },
+        "temperature": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2,
+          "default": 0.2,
+          "description": "Sampling temperature."
+        },
+        "thinkingLevel": {
+          "type": "string",
+          "enum": [
+            "off",
+            "low",
+            "medium",
+            "high"
+          ],
+          "default": "off",
+          "description": "Reasoning/thinking effort level."
+        },
+        "maxToolCalls": {
+          "type": "integer",
+          "anyOf": [
+            {
+              "const": -1
+            },
+            {
+              "type": "integer",
+              "minimum": 1
+            }
+          ],
+          "default": 200,
+          "description": "Maximum tool calls per turn. -1 means unlimited."
+        },
+        "drainGraceMs": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "default": 15000,
+          "description": "Grace period in milliseconds before draining in-flight work after a config change."
+        },
+        "allowGlobalClaudeMdFallback": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow falling back to a global CLAUDE.md when no project instructions exist."
+        },
+        "ui": {
+          "$ref": "#/$defs/uiPreferences",
+          "default": {},
+          "description": "Terminal UI preferences."
+        }
+      }
+    },
+    "uiPreferences": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "theme": {
+          "type": "string",
+          "minLength": 1,
+          "default": "kreeya-dark",
+          "description": "Theme name."
+        },
+        "themeOverrides": {
+          "$ref": "#/$defs/themeTokenOverrides",
+          "default": {},
+          "description": "Optional #RRGGBB color overrides for non-security theme tokens."
+        },
+        "compactMode": {
+          "type": "boolean",
+          "default": false,
+          "description": "Use a denser transcript layout."
+        },
+        "showThinking": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show assistant thinking blocks."
+        },
+        "showTokenCounter": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the token usage counter."
+        },
+        "showTimestamps": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a local-time [HH:MM:SS] stamp on transcript entries."
+        },
+        "historyScope": {
+          "type": "string",
+          "enum": [
+            "session",
+            "repo",
+            "global"
+          ],
+          "default": "repo",
+          "description": "Scope used when browsing prompt history."
+        }
+      }
+    },
+    "themeTokenOverrides": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "accent": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "description": "Accent color (#RRGGBB)."
+        },
+        "border": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "description": "Border color (#RRGGBB)."
+        },
+        "bg": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "description": "Background color (#RRGGBB)."
+        },
+        "text": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "description": "Primary text color (#RRGGBB)."
+        },
+        "textMuted": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "description": "Muted text color (#RRGGBB)."
+        }
+      }
+    },
+    "rootServices": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "classifierSocket": {
+          "type": "string",
+          "default": "~/.kreeya/run/classifier.sock",
+          "description": "Unix socket path for the classifier daemon."
+        },
+        "classifierMode": {
+          "type": "string",
+          "enum": [
+            "off",
+            "shadow",
+            "enforce"
+          ],
+          "default": "enforce",
+          "description": "Classifier enforcement mode. bootstrap.sh writes shadow into the initial config."
+        },
+        "providers": {
+          "type": "object",
+          "additionalProperties": true,
+          "default": {},
+          "description": "Provider-specific settings, e.g. base URLs or model limits."
+        },
+        "mcpServers": {
+          "type": "object",
+          "additionalProperties": true,
+          "default": {},
+          "description": "Reserved for MCP server configuration; not wired yet."
+        },
+        "plugins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Cordis plugin ids to load. Each must also be allowed in security.allowedPlugins."
+        }
+      }
+    },
+    "tools": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "webSearch": {
+          "$ref": "#/$defs/webSearch",
+          "default": {},
+          "description": "Web search tool configuration."
+        },
+        "browse": {
+          "$ref": "#/$defs/browse",
+          "default": {},
+          "description": "Browser tool configuration."
+        }
+      }
+    },
+    "webSearch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable the web search tool."
+        },
+        "provider": {
+          "type": "string",
+          "enum": [
+            "native",
+            "brave",
+            "tavily",
+            "exa",
+            "searxng"
+          ],
+          "default": "native",
+          "description": "Search provider. native uses the model provider's own search."
+        },
+        "maxResults": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "default": 5,
+          "description": "Maximum number of search results."
+        },
+        "maxTotalChars": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "default": 8000,
+          "description": "Maximum characters of formatted results returned to the model."
+        },
+        "searxngBaseUrl": {
+          "type": "string",
+          "description": "Base URL for the searxng provider. Must be https:, or http: only for localhost/127.0.0.1."
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "default": 15000,
+          "description": "Search request timeout in milliseconds."
+        }
+      }
+    },
+    "browse": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable the browse tool."
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "playwright",
+            "cloakbrowser",
+            "extension"
+          ],
+          "default": "playwright",
+          "description": "Browser backend. Host-level only; repository overlays cannot change it."
+        },
+        "allowedSites": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Hosts the agent may browse without an interactive approval prompt."
+        },
+        "maxPageChars": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "default": 20000,
+          "description": "Maximum page text returned to the model for a single browse() call."
+        },
+        "maxTotalChars": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "default": 40000,
+          "description": "Maximum characters of the whole formatted result block."
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "default": 30000,
+          "description": "Per-navigation timeout in milliseconds."
+        }
+      }
+    }
+  }
+}

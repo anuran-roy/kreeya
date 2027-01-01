@@ -3,6 +3,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KREEYA_HOME="${KREEYA_HOME:-$HOME/.kreeya}"
+KREEYA_CONFIG_SCHEMA_URL="${KREEYA_CONFIG_SCHEMA_URL:-https://raw.githubusercontent.com/anuran-roy/kreeya/main/schema/config.schema.json}"
 
 # Reserved hook: a future browse() feature may need a ~150MB Chromium binary.
 # Default OFF in this wave; nothing downloads a browser yet. install.sh passes
@@ -100,8 +101,9 @@ if [[ "$KREEYA_INSTALL_BROWSER" != "0" ]]; then
 fi
 
 if [[ ! -f "$KREEYA_HOME/config.json" ]]; then
-  cat >"$KREEYA_HOME/config.json" <<'EOF'
+  cat >"$KREEYA_HOME/config.json" <<EOF
 {
+  "\$schema": "$KREEYA_CONFIG_SCHEMA_URL",
   "security": {
     "hardDeny": ["rm -rf /"],
     "askCheckpoints": ["git push"],

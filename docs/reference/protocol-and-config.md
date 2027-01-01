@@ -8,8 +8,10 @@ Exports shared Zod schemas and TypeScript types (`packages/protocol/src/types.ts
 
 - **`SecurityPolicySchema`** / **`SecurityPolicy`**
   Fields: `allowDomains` (defaults to package registries: `registry.npmjs.org`, `registry.yarnpkg.com`, `pypi.org`, `files.pythonhosted.org`, `crates.io`, `static.crates.io`, `index.crates.io`; set `[]` for full `--block-net`), `allowRead`, `allowedPlugins`, `hardDeny`, `askCheckpoints`, `blockedPaths` (default `['~/.ssh', '~/.aws', '~/.gnupg', '~/.kreeya']`), `timeoutMs` (`60_000`), `memoryLimitMb` (`2048`), `maxOutputBytes` (`128 * 1024`), `maxConsecutiveBlocks` (`3`), `maxSessionBlocks` (`20`), `maxSubagentDepth` (`1`), `maxConcurrentSubagents` (`3`), `maxProjectInstructionBytes` (`64 * 1024`), `maxReviewRounds` (`3`).
+- **`CONFIG_SCHEMA_URL`**: Canonical `$schema` URL for `config.json` (`https://raw.githubusercontent.com/anuran-roy/kreeya/main/schema/config.schema.json`). The JSON Schema lives at `schema/config.schema.json`; `bootstrap.sh` and `ConfigService.applyConfigPatch()` write it into new config files and preserve an existing `$schema`.
 - **`KreeyaConfigSchema`** / **`KreeyaConfig`**
   Top-level keys:
+  - `$schema` (optional; accepted and stripped at runtime, preserved on disk)
   - `security`
   - `preferences`:
     - `model` (default `'default'`)
