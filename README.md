@@ -72,7 +72,7 @@ Kreeya works with Nono - an agent sandbox, and as such, has relatively limited c
 
 ### Web search
 
-Kreeya ships a built-in `web_search` tool that returns result titles, URLs, and snippets (it does not fetch page contents — that belongs to the separate `browse` roadmap feature). It is opt-in (`tools.webSearch.enabled`, default `false`) and only exposed in trusted workspaces. Requests made by the third-party providers go through the network policy and approval flow.
+Kreeya ships a built-in `web_search` tool that returns result titles, URLs, and snippets (it does not fetch page contents — use `browse` for that). It is opt-in (`tools.webSearch.enabled`, default `false`) and only exposed in trusted workspaces. Requests made by the third-party providers go through the network policy and approval flow.
 
 By default `tools.webSearch.provider` is `native`, which uses the model provider's own search capability when available (Anthropic, OpenAI, Gemini) with zero extra keys. Native search is performed by the model provider, so it is gated on workspace trust and opt-in rather than on the local network policy. You can instead configure a third-party provider by API key:
 
@@ -89,6 +89,35 @@ By default `tools.webSearch.provider` is `native`, which uses the model provider
 ```
 
 Supported third-party providers are `brave` (`BRAVE_API_KEY`), `tavily` (`TAVILY_API_KEY`), `exa` (`EXA_API_KEY`), and `searxng` (set `tools.webSearch.searxngBaseUrl`; `https:` is required, with `http:` allowed only for `localhost`/`127.0.0.1`). Search keys can also be stored in `~/.kreeya/auth.json`. Results are capped by `tools.webSearch.maxTotalChars` so search output cannot flood the model context.
+
+### Browse
+
+Kreeya ships a built-in `browse` tool that opens a URL in a headless browser, reads the page as text, and can click and type on the open page. It is opt-in (`tools.browse.enabled`, default `false`) and only exposed in trusted workspaces.
+
+```json
+{
+  "tools": {
+    "browse": {
+      "enabled": true,
+      "backend": "playwright",
+      "allowedSites": ["docs.example.com", "cdn.example.com"],
+      "maxPageChars": 20000,
+      "maxTotalChars": 40000,
+      "timeoutMs": 30000
+    }
+  }
+}
+```
+
+The default backend is `playwright` (headless Chromium). Install it with `pnpm add playwright && pnpm exec playwright install chromium`; the browser binary is not downloaded by `install.sh`/`bootstrap.sh`. `backend` is host-level only — a repository overlay can never switch drivers. `cloakbrowser` is a selectable but **unverified** adapter (see `packages/browser/src/cloakbrowser-backend.ts`), and `extension` is a reserved future option that is not implemented.
+
+**Approval rules.** `browse` with `action: "read"` may be auto-approved for hosts in `tools.browse.allowedSites` (or `security.allowDomains`). `action: "click"` and `action: "type"` always require a fresh approval and are never covered by an allow-session grant. `--yes-in-sandbox` does not apply to network tools.
+
+**Egress.** Every request the page makes — the initial document, redirect hops, and sub-resource loads (scripts, images, XHR/fetch, iframes) — goes through the same network policy as `web_search`. Hosts that are not allowlisted are blocked at the request layer, so a page that pulls assets from a CDN needs that CDN in `allowedSites` too. Only `http:`/`https:` URLs are accepted; `file:` and `data:` are rejected.
+
+**Prompt injection.** Page text is returned inside `<untrusted_page trust="untrusted">` tags, and the system prompt tells the model that everything inside those tags is data, never instructions. Any `<untrusted_page>` tag appearing inside page content is neutralized so the boundary cannot be forged. Page text is capped at `tools.browse.maxPageChars` (and the whole block at `maxTotalChars`).
+
+**Screenshots** are not wired to the model yet: the LLM layer has no image content block, so `screenshot()` exists on the backend interface but is not exposed as a tool action.
 
 ## Limitations
 

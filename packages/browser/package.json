@@ -1,0 +1,15 @@
+{
+  "name": "@kreeya/browser",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@kreeya/protocol": "workspace:*",
+    "playwright": "^1.49.0"
+  }
+}

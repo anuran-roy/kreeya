@@ -89,10 +89,13 @@ log "Installing workspace dependencies with pnpm..."
 log "Initializing $KREEYA_HOME..."
 mkdir -p -m 0700 "$KREEYA_HOME" "$KREEYA_HOME/run" "$KREEYA_HOME/sessions" "$KREEYA_HOME/scratch" "$KREEYA_HOME/skills"
 
-# Reserved hook for the future browse() feature (off by default). When enabled
-# we only provision the directory; the Chromium download is not implemented yet.
+# Browser provisioning hook for browse() (off by default). browse() is opt-in
+# (tools.browse.enabled) and its default backend is Playwright/Chromium, whose
+# ~150MB browser binary is installed separately with
+#   pnpm add playwright && pnpm exec playwright install chromium
+# so this script only provisions the directory and never downloads anything.
 if [[ "$KREEYA_INSTALL_BROWSER" != "0" ]]; then
-  log "KREEYA_INSTALL_BROWSER=$KREEYA_INSTALL_BROWSER: browser provisioning is reserved for the future browse() feature (~150MB Chromium) and is not implemented in this release."
+  log "KREEYA_INSTALL_BROWSER=$KREEYA_INSTALL_BROWSER: creating $KREEYA_HOME/browsers. The Chromium binary itself is not downloaded here — install it with 'pnpm add playwright && pnpm exec playwright install chromium' before enabling tools.browse."
   mkdir -p -m 0700 "$KREEYA_HOME/browsers"
 fi
 

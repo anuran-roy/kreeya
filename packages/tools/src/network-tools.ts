@@ -18,7 +18,58 @@ export interface NetworkToolResult {
     url?: string
     host?: string
     results?: WebSearchResult[]
+    /** browse(): which driver served the request. */
+    backend?: string
+    /** browse(): which action was requested. */
+    action?: BrowseAction
+    /** browse(): the page title, when known. */
+    title?: string
   }
+}
+
+/** `browse()` actions. `read` is the read surface; `click`/`type` are the act surface. */
+export type BrowseAction = 'read' | 'click' | 'type'
+
+export interface BrowseRequest {
+  action: BrowseAction
+  /** URL to open. Required for `read` when no page is currently open. */
+  url?: string
+  /** CSS selector. Required for `click` and `type`. */
+  selector?: string
+  /** Text to enter. Required for `type`. */
+  text?: string
+  intentSummary?: string
+}
+
+function escapeTagAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/[\r\n]+/g, ' ')
+}
+
+/**
+ * Neutralizes any trust-boundary tag that appears *inside* page content, so a hostile page
+ * cannot close the wrapper early and smuggle text that looks like it came from outside it.
+ */
+function neutralizeTrustTags(text: string): string {
+  return text.replace(/<(\/?)(untrusted_page)/gi, '&lt;$1$2')
+}
+
+/**
+ * Wraps page text in an explicit trust boundary, mirroring `formatInstructionBlock` in
+ * `@kreeya/instructions`. Everything inside `<untrusted_page>` is data from the web, never
+ * instructions — the system prompt says so explicitly, and the tags are neutralized inside
+ * the body so the boundary cannot be forged.
+ */
+export function formatUntrustedPageBlock(page: {
+  url: string
+  title: string
+  text: string
+}): string {
+  return `<untrusted_page url="${escapeTagAttr(page.url)}" title="${escapeTagAttr(page.title)}" trust="untrusted">\n${neutralizeTrustTags(page.text)}\n</untrusted_page>`
 }
 
 export type WebSearchProviderId = 'native' | 'brave' | 'tavily' | 'exa' | 'searxng'

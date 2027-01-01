@@ -55,9 +55,15 @@ const PartialWebSearchOverlaySchema = z
 const PartialBrowseOverlaySchema = z
   .object({
     enabled: z.boolean().optional(),
+    // Parsed so an overlay that sets it is not silently dropped, but mergeMonotonic always
+    // keeps the parent's backend: switching drivers (e.g. to the future `extension` backend,
+    // which would drive the user's signed-in browser) is a host-level decision, never a
+    // repo-overlay one.
+    backend: z.enum(['playwright', 'cloakbrowser', 'extension']).optional(),
     allowedSites: z.array(z.string()).optional(),
     maxPageChars: z.number().int().positive().optional(),
     maxTotalChars: z.number().int().positive().optional(),
+    timeoutMs: z.number().int().positive().optional(),
   })
   .optional()
 
@@ -235,6 +241,8 @@ export function mergeMonotonic(
         ...(parsed.tools?.browse ?? {}),
         // enabled may only go true -> false in a child overlay
         enabled: parent.tools.browse.enabled && (parsed.tools?.browse?.enabled ?? true),
+        // The driver is host-level: a child overlay can never switch backends.
+        backend: parent.tools.browse.backend,
         allowedSites: intersectStrict(
           parent.tools.browse.allowedSites,
           parsed.tools?.browse?.allowedSites,
@@ -246,6 +254,10 @@ export function mergeMonotonic(
         maxTotalChars: Math.min(
           parent.tools.browse.maxTotalChars,
           parsed.tools?.browse?.maxTotalChars ?? parent.tools.browse.maxTotalChars,
+        ),
+        timeoutMs: Math.min(
+          parent.tools.browse.timeoutMs,
+          parsed.tools?.browse?.timeoutMs ?? parent.tools.browse.timeoutMs,
         ),
       },
     },

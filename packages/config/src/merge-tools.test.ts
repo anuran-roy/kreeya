@@ -78,6 +78,33 @@ describe('tools config merge, strip, and diff classification', () => {
     ).toThrow(/Non-monotonic allowlist escalation/)
   })
 
+  it('keeps the browse backend host-level: a child overlay can never switch drivers', () => {
+    const host = KreeyaConfigSchema.parse({
+      tools: { browse: { enabled: true, backend: 'playwright', allowedSites: ['docs.example.com'] } },
+    })
+    expect(host.tools.browse.backend).toBe('playwright')
+
+    // Even a trusted repo overlay cannot switch to the (future) extension backend, which
+    // would drive the user's own signed-in browser.
+    const merged = mergeMonotonic(
+      host,
+      { tools: { browse: { backend: 'extension', timeoutMs: 1_000 } } },
+      true,
+    )
+    expect(merged.tools.browse.backend).toBe('playwright')
+    // timeoutMs is still clamped with Math.min
+    expect(merged.tools.browse.timeoutMs).toBe(1_000)
+  })
+
+  it('defaults the browse backend to playwright and rejects unknown drivers', () => {
+    const cfg = KreeyaConfigSchema.parse({})
+    expect(cfg.tools.browse.backend).toBe('playwright')
+    expect(cfg.tools.browse.timeoutMs).toBe(30_000)
+    expect(() =>
+      KreeyaConfigSchema.parse({ tools: { browse: { backend: 'selenium' } } }),
+    ).toThrow()
+  })
+
   it('classifies tools changes as info except enabled true->false and allowedSites shrink', () => {
     const providerChange = mergeMonotonic(
       base,
