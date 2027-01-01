@@ -165,4 +165,78 @@ describe('web_search approval shows provider and full query, and asks every time
       expect(fetchMock).toHaveBeenCalledTimes(2)
     })
   }
+
+  it('never persists a web_search rule into an empty allowlist on allow-session and strips ANSI controls', async () => {
+    const { repo, base } = await initRepo()
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-websearch-empty-home-'))
+    cleanups.push(async () => {
+      await fs.rm(base, { recursive: true, force: true })
+      await fs.rm(home, { recursive: true, force: true })
+    })
+
+    // Start with an empty project allowlist (no pre-existing rules).
+    expect(loadProjectAllowlist(repo)).toEqual([])
+
+    const cfg = KreeyaConfigSchema.parse({
+      tools: {
+        webSearch: {
+          enabled: true,
+          provider: 'brave',
+        },
+      },
+    })
+    const ctx = new Context()
+    new ExecPolicyService(ctx, () => cfg)
+    const broker = new ApprovalBrokerService(ctx)
+    const ws = await WorkspaceService.provision(ctx, {
+      kreeyaHome: home,
+      sessionId: 'websearch-empty-allowlist',
+      repoRoot: repo,
+      mode: 'root',
+    })
+    cleanups.push(async () => {
+      await ws.cleanup().catch(() => {})
+    })
+    const tools = new SessionToolsService(ctx, {
+      readOnly: false,
+      getTurnConfig: () => cfg,
+      resolveSecret: async () => 'test-key',
+    })
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        web: { results: [{ title: 'Result', url: 'https://example.test', description: 'ok' }] },
+      }),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const requested: PendingApproval[] = []
+    ctx.on('approval/requested', (info: PendingApproval) => {
+      requested.push(info)
+      broker.respond(info.approvalId, 'allow-session')
+    })
+
+    const res = await executeLlmToolCall(
+      tools,
+      'web_search',
+      { query: 'safe \x1b[31mspoofed\x1b[0m\nquery' },
+      new AbortController().signal,
+      ws.paths.worktreePath,
+      undefined,
+      {
+        sessionId: 'websearch-empty-allowlist',
+        rootSessionId: 'websearch-empty-allowlist',
+        sessionCtx: ctx,
+        isRepoTrusted: true,
+      },
+    )
+    expect(res.isError).toBe(false)
+    expect(requested).toHaveLength(1)
+    expect(requested[0]!.command).not.toContain('\x1b')
+    expect(requested[0]!.command).not.toContain('\n')
+    expect(requested[0]!.command).toContain('safe spoofed query')
+    // Must still be empty — allow-session never persists a web_search rule.
+    expect(loadProjectAllowlist(repo)).toEqual([])
+  })
 })

@@ -1177,6 +1177,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   const refreshSuggestions = () => {
     autoSuggest.update(promptInput.value, {
       pendingSkills: appState.pendingSkills,
+      activeSkills: appState.activeSkills,
       workspaceFiles: tabs.active.workspaceFiles,
       history: tabs.active.history,
     })

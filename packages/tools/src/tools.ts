@@ -533,7 +533,12 @@ export class SessionToolsService extends Service {
       // session's own paths are committed.
       await this.runWtGit(cwd, ['read-tree', 'HEAD'])
       if (commitPaths.length > 0) {
-        await this.runWtGit(cwd, ['add', '-A', '--', ...commitPaths])
+        // Pass GIT_LITERAL_PATHSPECS=1 so filenames containing git pathspec magic
+        // (e.g. `:(glob)**`) are treated strictly as literal paths and cannot stage
+        // untouched user edits outside `commitPaths`.
+        await this.runWtGit(cwd, ['add', '-A', '--', ...commitPaths], {
+          GIT_LITERAL_PATHSPECS: '1',
+        })
       }
     } else {
       await this.runWtGit(cwd, ['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS])
@@ -664,6 +669,9 @@ export class SessionToolsService extends Service {
       nativeSearchAvailable?: boolean
       /** When true, every query requires explicit approval even if the host is allowlisted. */
       requireApproval?: boolean
+      /** Destination binding for an approved retry: if provider/url changed, require fresh approval. */
+      expectedProvider?: string
+      expectedUrl?: string
     },
   ): Promise<NetworkToolResult> {
     const cfg = this.opts.getTurnConfig()
@@ -681,8 +689,24 @@ export class SessionToolsService extends Service {
     }
 
     const providerId = wsCfg.provider
+    if (opts?.expectedProvider && providerId !== opts.expectedProvider) {
+      const reason = `web_search provider changed from "${opts.expectedProvider}" to "${providerId}" while approval was pending`
+      return {
+        text: `[policy:ask] ${reason}`,
+        isError: true,
+        meta: { provider: providerId, decision: 'ask', reason },
+      }
+    }
     if (providerId === 'native') {
       if (opts?.nativeSearchAvailable) {
+        if (opts?.requireApproval && !opts?.approvedByUser) {
+          const reason = 'web_search requires approval for every query'
+          return {
+            text: `[policy:ask] ${reason}`,
+            isError: true,
+            meta: { provider: 'native', decision: 'ask', reason },
+          }
+        }
         return {
           text: 'Native web search is enabled for this model provider; the provider performs searches automatically. No third-party search provider is configured.',
           isError: false,
@@ -760,6 +784,14 @@ export class SessionToolsService extends Service {
         text: `[policy:ask] ${decision.reason}`,
         isError: true,
         meta: { provider: providerId, decision: 'ask', reason: decision.reason, url: request.url, host },
+      }
+    }
+    if (opts?.expectedUrl && request.url !== opts.expectedUrl) {
+      const reason = 'web_search destination URL changed while approval was pending'
+      return {
+        text: `[policy:ask] ${reason}`,
+        isError: true,
+        meta: { provider: providerId, decision: 'ask', reason, url: request.url, host },
       }
     }
     if (decision.action === 'allow' && opts?.requireApproval && !opts?.approvedByUser) {

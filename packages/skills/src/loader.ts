@@ -456,7 +456,13 @@ export class SessionSkillsService extends Service {
     const pin = this.approved.get(skillId)
     if (!pin) return false
     this.approved.delete(skillId)
-    await this.revokePin(skillId, 'user_revoked')
+    try {
+      await this.revokePin(skillId, 'user_revoked')
+    } catch (err) {
+      // Restore the in-memory pin if persistence failed so session state stays consistent.
+      this.approved.set(skillId, pin)
+      throw err
+    }
     return true
   }
 

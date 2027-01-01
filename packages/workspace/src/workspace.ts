@@ -444,6 +444,8 @@ export async function applyWorktreeChanges(opts: {
   targetGitDir?: string
   scratchDir: string
   patchPrefix?: string
+  /** When true, skip blocked git control files (.git, .gitattributes, .gitmodules) instead of reporting conflicts. */
+  skipBlockedControlFiles?: boolean
 }): Promise<ApplyWorktreeChangesResult> {
   const appliedFiles: string[] = []
   const skippedFiles: string[] = []
@@ -532,7 +534,11 @@ export async function applyWorktreeChanges(opts: {
       continue
     }
     if (isBlockedControlFile(normRel)) {
-      conflicts.push(`${rel} (git control file blocked)`)
+      if (opts.skipBlockedControlFiles) {
+        skippedFiles.push(rel)
+      } else {
+        conflicts.push(`${rel} (git control file blocked)`)
+      }
       continue
     }
     const unsafeUntracked = await checkSafeTargetPath(normRel)
@@ -600,7 +606,11 @@ export async function applyWorktreeChanges(opts: {
     const rel = line.slice(tabIdx + 1).trim()
     if (!rel || rel === 'node_modules' || rel.startsWith('node_modules/')) continue
     if (isBlockedControlFile(rel)) {
-      conflicts.push(`${rel} (git control file blocked)`)
+      if (opts.skipBlockedControlFiles) {
+        skippedFiles.push(rel)
+      } else {
+        conflicts.push(`${rel} (git control file blocked)`)
+      }
       continue
     }
     const unsafeTracked = await checkSafeTargetPath(rel)
@@ -1017,6 +1027,8 @@ export interface ChildWorktreeHandle {
   parentGitDir: string
   worktreeGitDir: string
   gitViewDir: string
+  /** Baseline snapshot commit SHA capturing the child worktree's starting state (including copied parent edits). */
+  baseSha: string
   cleanup: () => Promise<void>
 }
 
@@ -1058,27 +1070,24 @@ async function listSnapshotDirtyFiles(
   worktreePath: string,
   snapshotSha: string,
 ): Promise<string[]> {
-  try {
-    const { stdout: parentOut } = await runHardenedWorktreeGit(worktreeGitDir, worktreePath, [
-      'rev-parse',
-      `${snapshotSha}^`,
-    ])
-    const parent = parentOut.trim()
-    if (!parent) return []
-    const { stdout } = await runHardenedWorktreeGit(worktreeGitDir, worktreePath, [
-      'diff',
-      '--name-only',
-      '--no-renames',
-      parent,
-      snapshotSha,
-    ])
-    return stdout
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean)
-  } catch {
-    return []
-  }
+  const { stdout: parentOut } = await runHardenedWorktreeGit(worktreeGitDir, worktreePath, [
+    'rev-parse',
+    `${snapshotSha}^`,
+  ])
+  const parent = parentOut.trim()
+  if (!parent) return []
+  // Use NUL-delimited output (`-z`) without trimming so filenames containing newlines
+  // or surrounding whitespace are preserved intact, and propagate diff errors rather
+  // than silently treating them as an empty dirty-file list.
+  const { stdout } = await runHardenedWorktreeGit(worktreeGitDir, worktreePath, [
+    'diff',
+    '--name-only',
+    '--no-renames',
+    '-z',
+    parent,
+    snapshotSha,
+  ])
+  return stdout.split('\0').filter((entry) => entry.length > 0)
 }
 
 async function unstageNodeModulesInIndex(
@@ -1150,6 +1159,9 @@ async function copyUncommittedChanges(opts: {
     targetGitDir: opts.targetWorktreeGitDir,
     scratchDir: opts.scratchDir,
     patchPrefix: 'baseline',
+    // Leave dirty .gitattributes / .gitmodules out of the writable session worktree
+    // without aborting session startup.
+    skipBlockedControlFiles: true,
   })
   if (res.conflicts.length > 0) {
     throw new Error(
@@ -1431,11 +1443,12 @@ export class WorkspaceService extends Service {
         scratchDir: scratchRoot,
       })
     }
-    await createBaselineSnapshot(
+    const childBaselineRef = baselineRefName(childId)
+    const childBaselineSha = await createBaselineSnapshot(
       worktreeGitDir,
       worktreePath,
       realHead,
-      baselineRefName(childId),
+      childBaselineRef,
     )
     const gitViewDir = path.join(kreeyaHome, 'git-views', childId)
     await buildReadOnlyGitView(this.paths.parentGitDir, gitViewDir)
@@ -1452,12 +1465,18 @@ export class WorkspaceService extends Service {
       parentGitDir: this.paths.parentGitDir,
       worktreeGitDir,
       gitViewDir,
+      baseSha: childBaselineSha,
       cleanup: async () => {
         await runHardenedGit(this.paths.repoRoot, [
           'worktree',
           'remove',
           '--force',
           worktreePath,
+        ]).catch(() => {})
+        await runHardenedGit(this.paths.repoRoot, [
+          'update-ref',
+          '-d',
+          childBaselineRef,
         ]).catch(() => {})
         await fs.rm(gitViewDir, { recursive: true, force: true }).catch(() => {})
         await fs.rm(scratchRoot, { recursive: true, force: true }).catch(() => {})

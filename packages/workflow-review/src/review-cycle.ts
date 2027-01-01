@@ -94,7 +94,9 @@ export async function runReviewCycle(
         coderWorktree.path,
         `refs/kreeya/sessions/${coderRes.sessionId}/round-${round}`,
       )
-      const diff = await coordCtx.tools.gitDiff(baseSha, headSha, coderWorktree.path)
+      // Diff against the child worktree's baseline snapshot so pre-existing uncommitted
+      // parent edits copied into the child are not treated as candidate changes.
+      const diff = await coordCtx.tools.gitDiff(coderWorktree.baseSha, headSha, coderWorktree.path)
 
       // 3. Deterministic verification gate inside nono BEFORE spending reviewer LLM tokens
       const verify = await coordCtx.sandbox.run({

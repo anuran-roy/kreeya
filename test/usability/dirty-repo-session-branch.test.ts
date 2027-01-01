@@ -29,6 +29,7 @@ async function initRepoWithRemote(): Promise<{ repo: string; remote: string; bas
   await git(repo, ['init', '-b', 'main'])
   await fs.writeFile(path.join(repo, 'README.md'), 'base\n', 'utf8')
   await fs.writeFile(path.join(repo, 'user-untouched.txt'), 'original\n', 'utf8')
+  await fs.writeFile(path.join(repo, 'user-staged.txt'), 'staged base\n', 'utf8')
   await fs.writeFile(path.join(repo, 'shared.txt'), 'base shared\n', 'utf8')
   await git(repo, ['add', '.'])
   await git(repo, ['commit', '-m', 'initial commit'])
@@ -54,8 +55,10 @@ describe('dirty repo sessions: branch base, commits, and push', () => {
       await fs.rm(home, { recursive: true, force: true })
     })
 
-    // Dirty the user's checkout before the session starts.
+    // Dirty the user's checkout before the session starts (unstaged, staged, and untracked).
     await fs.writeFile(path.join(repo, 'user-untouched.txt'), 'user dirty untouched\n', 'utf8')
+    await fs.writeFile(path.join(repo, 'user-staged.txt'), 'user pre-staged edit\n', 'utf8')
+    await git(repo, ['add', 'user-staged.txt'])
     await fs.writeFile(path.join(repo, 'shared.txt'), 'base shared\nuser dirty line\n', 'utf8')
     await fs.writeFile(path.join(repo, 'user-new.txt'), 'user untracked\n', 'utf8')
     const repoHead = await git(repo, ['rev-parse', 'HEAD'])
@@ -77,6 +80,9 @@ describe('dirty repo sessions: branch base, commits, and push', () => {
     // The user's uncommitted changes are present in the worktree as uncommitted changes.
     expect(await fs.readFile(path.join(ws.paths.worktreePath, 'user-untouched.txt'), 'utf8')).toBe(
       'user dirty untouched\n',
+    )
+    expect(await fs.readFile(path.join(ws.paths.worktreePath, 'user-staged.txt'), 'utf8')).toBe(
+      'user pre-staged edit\n',
     )
     expect(await fs.readFile(path.join(ws.paths.worktreePath, 'shared.txt'), 'utf8')).toBe(
       'base shared\nuser dirty line\n',

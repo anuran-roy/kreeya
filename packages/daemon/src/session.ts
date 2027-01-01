@@ -920,6 +920,15 @@ export async function executeLlmToolCall(
           typeof input.maxResults === 'number' && Number.isFinite(input.maxResults)
             ? input.maxResults
             : undefined
+        // Strip ANSI escape sequences and control characters from untrusted LLM query text
+        // so it cannot spoof or alter the terminal approval prompt.
+        const sanitizeApprovalText = (raw: string): string =>
+          raw
+            .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+            .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+            .replace(/[\r\n\t]+/g, ' ')
+            .replace(/[\x00-\x1f\x7f-\x9f]/g, '')
+
         let res = await tools.webSearch(query, {
           signal,
           trusted: extraCtx?.isRepoTrusted === true,
@@ -931,12 +940,15 @@ export async function executeLlmToolCall(
           // Deliberately do NOT honour autoApproveInSandbox for network tools: that flag is
           // about nono confinement, not egress consent.
           if (extraCtx?.sessionCtx.approvalBroker) {
-            const provider = res.meta.provider ?? 'unknown'
+            const approvedProvider = res.meta.provider ?? 'unknown'
+            const approvedUrl = res.meta.url
+            const safeProvider = sanitizeApprovalText(approvedProvider)
+            const safeQuery = sanitizeApprovalText(query)
             const approval = await extraCtx.sessionCtx.approvalBroker.requestApproval({
               sessionId: extraCtx.rootSessionId,
               tool: 'web_search',
-              command: `web_search (${provider}): ${query}`,
-              reason: res.meta.reason ?? 'network access requires approval',
+              command: `web_search (${safeProvider}): ${safeQuery}`,
+              reason: sanitizeApprovalText(res.meta.reason ?? 'network access requires approval'),
               repoRoot: extraCtx.sessionCtx.workspace?.paths.repoRoot,
               isRepoTrusted: extraCtx.isRepoTrusted,
               // Every search must be approved on its own: never reuse a session grant or a
@@ -952,7 +964,15 @@ export async function executeLlmToolCall(
                 approvedByUser: true,
                 nativeSearchAvailable: extraCtx.nativeSearchAvailable,
                 requireApproval: true,
+                expectedProvider: approvedProvider,
+                expectedUrl: approvedUrl,
               })
+              if (res.meta?.decision === 'ask') {
+                return {
+                  output: `[policy:ask] ${res.meta.reason ?? 'web_search destination changed; approval required again'}`,
+                  isError: true,
+                }
+              }
             } else {
               return { output: formatApprovalDenialMessage(approval.denialReason), isError: true }
             }

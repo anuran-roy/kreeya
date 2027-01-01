@@ -88,17 +88,56 @@ async function writeHostSkillApprovals(
   await fs.rename(tmp, filePath)
 }
 
+const LOCK_TIMEOUT_MS = 5_000
+const LOCK_STALE_MS = 10_000
+
+async function withApprovalsLock<T>(kreeyaHome: string, fn: () => Promise<T>): Promise<T> {
+  const lockPath = `${hostSkillApprovalsPath(kreeyaHome)}.lock`
+  await fs.mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 })
+  const deadline = Date.now() + LOCK_TIMEOUT_MS
+  let handle: fs.FileHandle | null = null
+
+  while (!handle) {
+    try {
+      handle = await fs.open(lockPath, 'wx', 0o600)
+      await handle.writeFile(`${process.pid}\n`, 'utf8')
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (code !== 'EEXIST') throw err
+      // Reclaim abandoned lock files older than LOCK_STALE_MS.
+      const st = await fs.stat(lockPath).catch(() => null)
+      if (st && Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+        await fs.unlink(lockPath).catch(() => {})
+        continue
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for lock ${lockPath}`)
+      }
+      await new Promise((r) => setTimeout(r, 15))
+    }
+  }
+
+  try {
+    return await fn()
+  } finally {
+    await handle.close().catch(() => {})
+    await fs.unlink(lockPath).catch(() => {})
+  }
+}
+
 export async function saveHostSkillApproval(
   kreeyaHome: string,
   approval: HostSkillApproval,
 ): Promise<void> {
-  const existing = await readHostSkillApprovals(kreeyaHome)
-  const next = existing.filter(
-    (entry) =>
-      !(entry.repoRealPath === approval.repoRealPath && entry.skillId === approval.skillId),
-  )
-  next.push(approval)
-  await writeHostSkillApprovals(kreeyaHome, next)
+  await withApprovalsLock(kreeyaHome, async () => {
+    const existing = await readHostSkillApprovals(kreeyaHome)
+    const next = existing.filter(
+      (entry) =>
+        !(entry.repoRealPath === approval.repoRealPath && entry.skillId === approval.skillId),
+    )
+    next.push(approval)
+    await writeHostSkillApprovals(kreeyaHome, next)
+  })
 }
 
 export async function revokeHostSkillApproval(
@@ -106,13 +145,15 @@ export async function revokeHostSkillApproval(
   repoRealPath: string,
   skillId: string,
 ): Promise<boolean> {
-  const existing = await readHostSkillApprovals(kreeyaHome)
-  const next = existing.filter(
-    (entry) => !(entry.repoRealPath === repoRealPath && entry.skillId === skillId),
-  )
-  if (next.length === existing.length) return false
-  await writeHostSkillApprovals(kreeyaHome, next)
-  return true
+  return await withApprovalsLock(kreeyaHome, async () => {
+    const existing = await readHostSkillApprovals(kreeyaHome)
+    const next = existing.filter(
+      (entry) => !(entry.repoRealPath === repoRealPath && entry.skillId === skillId),
+    )
+    if (next.length === existing.length) return false
+    await writeHostSkillApprovals(kreeyaHome, next)
+    return true
+  })
 }
 
 /**

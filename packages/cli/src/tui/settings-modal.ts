@@ -330,14 +330,14 @@ export class SettingsModalController {
   }
 
   /** Rows that fit in the modal after accounting for wrapped chrome and row lines. */
-  effectiveMaxVisibleRows(
+  private computeVisibleWindow(
     data: SettingsModalViewData,
     innerWidth: number,
     innerHeight: number,
-  ): number {
+  ): { start: number; count: number; lineBudget: number } {
     const safeWidth = Math.max(40, innerWidth)
     const rows = this.getRows(data)
-    if (rows.length === 0) return 1
+    if (rows.length === 0) return { start: 0, count: 1, lineBudget: 1 }
     const chrome = this.renderChrome(data, safeWidth, rows.length)
     const beforeRows = [...chrome.tabLines, chrome.rule, '', ...chrome.positionLines, '']
     const afterRows = ['', ...chrome.statusLines, ...chrome.footerLines]
@@ -349,12 +349,17 @@ export class SettingsModalController {
 
     let start = Math.max(0, Math.min(this.scrollOffset, rows.length - 1))
     let count = 0
-    for (let pass = 0; pass < 2; pass++) {
+    for (let pass = 0; pass < 3; pass++) {
       let used = 0
       count = 0
       for (let i = start; i < rows.length; i++) {
         const rowLines = this.renderRowLines(rows[i], i, safeWidth)
-        if (count > 0 && used + rowLines.length > lineBudget) break
+        if (used + rowLines.length > lineBudget) {
+          // If even the first row exceeds the budget, include it (capped in renderContent)
+          // so the selected row stays visible without pushing out status/hints.
+          if (count === 0) count = 1
+          break
+        }
         used += rowLines.length
         count++
       }
@@ -368,10 +373,24 @@ export class SettingsModalController {
       }
       break
     }
-    return Math.max(1, count)
+    this.scrollOffset = start
+    return { start, count: Math.max(1, count), lineBudget }
   }
 
-  renderContent(data: SettingsModalViewData, innerWidth = 72, maxVisibleRows = 10): string {
+  effectiveMaxVisibleRows(
+    data: SettingsModalViewData,
+    innerWidth: number,
+    innerHeight: number,
+  ): number {
+    return this.computeVisibleWindow(data, innerWidth, innerHeight).count
+  }
+
+  renderContent(
+    data: SettingsModalViewData,
+    innerWidth = 72,
+    maxVisibleRows = 10,
+    maxRowLines?: number,
+  ): string {
     const safeWidth = Math.max(40, innerWidth)
     const rows = this.getRows(data)
     this.ensureSelectionVisible(rows.length, maxVisibleRows)
@@ -379,9 +398,12 @@ export class SettingsModalController {
 
     const start = Math.max(0, Math.min(this.scrollOffset, Math.max(0, rows.length - 1)))
     const end = Math.min(rows.length, start + maxVisibleRows)
-    const rowLines = rows
+    let rowLines = rows
       .slice(start, end)
       .flatMap((row, i) => this.renderRowLines(row, start + i, safeWidth))
+    if (typeof maxRowLines === 'number' && maxRowLines > 0 && rowLines.length > maxRowLines) {
+      rowLines = rowLines.slice(0, maxRowLines)
+    }
 
     const lines = [
       ...chrome.tabLines,
