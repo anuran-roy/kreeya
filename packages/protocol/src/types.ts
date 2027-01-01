@@ -261,6 +261,12 @@ export type SessionEvent =
       ts: string
     }
   | {
+      type: 'subagent_merged'
+      childId: string
+      appliedFiles: string[]
+      ts: string
+    }
+  | {
       type: 'review_verdict'
       round: number
       headSha: string

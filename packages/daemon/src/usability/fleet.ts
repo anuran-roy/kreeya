@@ -20,6 +20,7 @@ export interface FleetComparison {
   changedFiles: string[]
   untrackedFiles: string[]
   diffStat: string
+  comparisonError?: string
   usage?: FleetUsage
   changesApplied: boolean
   worktreeCleaned: boolean
@@ -93,8 +94,12 @@ export function formatFleetComparison(members: FleetComparison[]): string {
     lines.push(
       `${m.model} · ${m.sessionId} [${m.status}]${m.changesApplied ? ' (merged)' : ''}`,
     )
-    lines.push(`  files: ${files.length > 0 ? files.join(', ') : '(none)'}`)
-    if (m.diffStat) lines.push(`  diff: ${m.diffStat.replace(/\n/g, ' ')}`)
+    if (m.comparisonError) {
+      lines.push(`  comparison error: ${m.comparisonError}`)
+    } else {
+      lines.push(`  files: ${files.length > 0 ? files.join(', ') : '(none)'}`)
+      if (m.diffStat) lines.push(`  diff: ${m.diffStat.replace(/\n/g, ' ')}`)
+    }
     lines.push(`  ${formatUsage(m.usage)}`)
     lines.push(
       m.worktreeCleaned ? '  worktree: cleaned up' : `  worktree: ${m.worktreePath}`,

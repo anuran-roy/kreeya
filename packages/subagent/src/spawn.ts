@@ -99,6 +99,7 @@ export interface SpawnSubagentOptions {
     baseSha?: string
     model: string
     abort: (reason: string) => void
+    cleanupWorktree?: () => Promise<void>
   }) => void
   onComplete?: (info: {
     sessionId: string
@@ -161,7 +162,16 @@ export async function spawnSubagent(
 
   let interrupted = false
   let provisionedWorkspace: WorkspaceService | null = null
+  let cleanupTransferred = false
+  let cleanupPromise: Promise<void> | null = null
   const ownsWorktree = !spec.worktreePath && spec.mode === 'isolated-write'
+  const runCleanupOnce = (): Promise<void> => {
+    if (!ownsWorktree || !provisionedWorkspace) return Promise.resolve()
+    if (!cleanupPromise) {
+      cleanupPromise = provisionedWorkspace.cleanup()
+    }
+    return cleanupPromise
+  }
 
   // Tie child lifecycle directly to parent Cordis fiber
   const disposeLink = parentCtx.effect(() => {
@@ -410,7 +420,9 @@ export async function spawnSubagent(
         abortController.abort(reason)
         parentCtx.sandbox?.killBySession(childId)
       },
+      cleanupWorktree: ownsWorktree && provisionedWorkspace ? runCleanupOnce : undefined,
     })
+    cleanupTransferred = true
 
     let finalOutput = ''
     let patchRef: string | undefined
@@ -506,16 +518,6 @@ export async function spawnSubagent(
       ts: new Date().toISOString(),
     })
 
-    const workspaceToCleanup = provisionedWorkspace
-    let cleanupPromise: Promise<void> | null = null
-    const runCleanupOnce = (): Promise<void> => {
-      if (!ownsWorktree || !workspaceToCleanup) return Promise.resolve()
-      if (!cleanupPromise) {
-        cleanupPromise = workspaceToCleanup.cleanup()
-      }
-      return cleanupPromise
-    }
-
     // Decide whether to clean up immediately via explicit hook/opt-out, or retain until signaled
     const explicitDelete = opts?.keepWorktree === false
     const hookSaysCleanup =
@@ -532,7 +534,7 @@ export async function spawnSubagent(
 
     if (explicitDelete || hookSaysCleanup || signalAlreadyAborted) {
       await runCleanupOnce()
-    } else if (opts?.cleanupSignal && ownsWorktree && workspaceToCleanup) {
+    } else if (opts?.cleanupSignal && ownsWorktree && provisionedWorkspace) {
       opts.cleanupSignal.addEventListener(
         'abort',
         () => {
@@ -560,8 +562,15 @@ export async function spawnSubagent(
       untrackedFiles,
       diff,
       patchPath,
-      cleanupWorktree: ownsWorktree && workspaceToCleanup ? runCleanupOnce : undefined,
+      cleanupWorktree: ownsWorktree && provisionedWorkspace ? runCleanupOnce : undefined,
     }
+  } catch (err) {
+    // If setup failed after provisioning a worktree but before ownership was transferred
+    // to the parent record via onSpawn, clean it up so it is never orphaned on disk.
+    if (!cleanupTransferred && ownsWorktree && provisionedWorkspace) {
+      await runCleanupOnce().catch(() => {})
+    }
+    throw err
   } finally {
     disposeLink()
     activeChildren.delete(childId)
