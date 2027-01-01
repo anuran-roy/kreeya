@@ -110,7 +110,7 @@ Kreeya ships a built-in `browse` tool that opens a URL in a headless browser, re
 }
 ```
 
-The default backend is `playwright` (headless Chromium). Install it with `pnpm add playwright && pnpm exec playwright install chromium`; the browser binary is not downloaded by `install.sh`/`bootstrap.sh`. `backend` is host-level only — a repository overlay can never switch drivers. `cloakbrowser` is a selectable but **unverified** adapter (see `packages/browser/src/cloakbrowser-backend.ts`), and `extension` is a reserved future option that is not implemented.
+The default backend is `playwright` (headless Chromium). Install it with `pnpm add playwright && pnpm exec playwright install chromium`; the browser binary is not downloaded by `install.sh`/`bootstrap.sh`. `backend` is host-level only — a repository overlay can never switch drivers. `cloakbrowser` ([CloakHQ/CloakBrowser](https://github.com/CloakHQ/CloakBrowser)) is a supported stealth-Chromium alternative (`pnpm add cloakbrowser playwright-core`, with the same route/WebSocket egress gate and `geoip: false` pinned; note that its Chromium binary is downloaded on first launch under CloakHQ's `BINARY-LICENSE.md`), and `extension` is a reserved future option that is not implemented.
 
 **Approval rules.** `browse` with `action: "read"` may be auto-approved for hosts in `tools.browse.allowedSites` (or `security.allowDomains`). `action: "click"` and `action: "type"` always require a fresh approval and are never covered by an allow-session grant. `--yes-in-sandbox` does not apply to network tools.
 

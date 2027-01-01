@@ -27,10 +27,9 @@ export type WebSearchConfig = z.infer<typeof WebSearchConfigSchema>
 /**
  * Which driver backs `browse()` (roadmap feature #40).
  *
- * - `playwright`    headless Chromium driven by Playwright. The default and the only
- *                   backend that is actually implemented and verified.
- * - `cloakbrowser`  selectable alternative adapter. UNVERIFIED — see
- *                   `packages/browser/src/cloakbrowser-backend.ts`.
+ * - `playwright`    headless Chromium driven by Playwright (default).
+ * - `cloakbrowser`  stealth-patched local Chromium via `cloakbrowser` (`CloakHQ/CloakBrowser`)
+ *                   + `playwright-core`, inheriting the same route/WebSocket egress gate.
  * - `extension`     reserved for a future browser-extension backend that would drive the
  *                   user's own signed-in browser. Interface only; not implemented.
  */
