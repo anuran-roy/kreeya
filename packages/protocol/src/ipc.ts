@@ -38,8 +38,8 @@ export const SubagentSummarySchema = z.object({
   startedAt: z.string(),
   updatedAt: z.string(),
   outputPreview: z.string(),
-  /** Fleet agent id when this subagent is a `/fleet` member. */
-  agent: z.string().optional(),
+  /** True when this subagent is a `/fleet` member (a Kreeya instance with its own model). */
+  fleet: z.boolean().optional(),
   model: z.string().optional(),
   usage: FleetUsageSchema.optional(),
 })

@@ -76,8 +76,8 @@ import {
 } from './usability/git-push'
 import {
   FLEET_USAGE,
-  formatDetectedAgents,
   formatFleetComparison,
+  formatFleetModels,
   parseFleetStartArgs,
 } from './usability/fleet'
 
@@ -834,13 +834,9 @@ export class KreeyaDaemon {
         return { kind: 'control', output: FLEET_USAGE }
       }
       const first = argv[0]?.toLowerCase()
-      if ((first === 'detect' || first === 'list' || first === 'agents') && argv.length === 1) {
-        const detected = await session.detectFleetAgents()
-        return { kind: 'control', output: formatDetectedAgents(detected) }
-      }
-      if (first === 'models' && argv.length <= 2) {
-        const detected = await session.detectFleetAgents()
-        return { kind: 'control', output: formatDetectedAgents(detected, argv[1]) }
+      if (first === 'models' && argv.length === 1) {
+        const { models, currentModel } = session.listFleetModels()
+        return { kind: 'control', output: formatFleetModels(models, currentModel) }
       }
       if ((first === 'compare' || first === 'status') && argv.length === 1) {
         const members = await session.compareFleet()
@@ -848,7 +844,7 @@ export class KreeyaDaemon {
       }
       if (first === 'diff') {
         const ref = argv[1]
-        if (!ref) return { kind: 'control', output: 'Usage: /fleet diff <session-id|agent>' }
+        if (!ref) return { kind: 'control', output: 'Usage: /fleet diff <session-id|model>' }
         return { kind: 'control', output: await session.getFleetMemberDiff(ref) }
       }
       if (first === 'merge') {
@@ -856,7 +852,7 @@ export class KreeyaDaemon {
         if (!ref) {
           return {
             kind: 'control',
-            output: 'Usage: /fleet merge <session-id|agent> [--cleanup]',
+            output: 'Usage: /fleet merge <session-id|model> [--cleanup]',
           }
         }
         const cleanup = argv.includes('--cleanup')
@@ -882,7 +878,6 @@ export class KreeyaDaemon {
       }
       const res = await session.startFleet({
         task: parsed.task,
-        agentIds: parsed.agentIds,
         models: parsed.models,
       })
       return {

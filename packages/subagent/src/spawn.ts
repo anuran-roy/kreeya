@@ -20,14 +20,8 @@ export interface SubagentSpec {
   worktreePath?: string
   readOnlyWorktreePath?: string
   policyOverrides?: Record<string, unknown>
-  /** Fleet agent id when this subagent is a `/fleet` member. */
-  agent?: string
-  /** Resolved host binary path for an external fleet agent. */
-  agentBinaryPath?: string
-  /** Human-readable fleet agent label. */
-  agentLabel?: string
-  /** Explicitly confirmed allowlist for this fleet member (never widens silently). */
-  fleetAllowDomains?: string[]
+  /** True when this subagent is a `/fleet` member (a Kreeya instance with its own model). */
+  fleet?: boolean
 }
 
 export interface SubagentRuntimeContext {
@@ -398,7 +392,7 @@ export async function spawnSubagent(
       role: spec.role,
       task: spec.task,
       baseSha: effectiveBaseSha,
-      ...(spec.agent ? { agent: spec.agent } : {}),
+      ...(spec.fleet ? { fleet: true } : {}),
       model: childConfig.preferences.model,
       ts: new Date().toISOString(),
     })

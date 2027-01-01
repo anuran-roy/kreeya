@@ -105,8 +105,8 @@ export class AgentsModalController {
   ): string[] {
     const cursor = selected ? '▸' : ' '
     const badge = padEndToWidth(statusBadge(a.status), 9)
-    const modeRole = a.agent
-      ? `fleet/${a.agent}`
+    const modeRole = a.fleet
+      ? 'fleet'
       : a.role
         ? `${a.mode}/${a.role}`
         : a.mode
@@ -253,8 +253,8 @@ export class SubagentInspectController {
   }
 
   renderHeader(width = 90): string {
-    const modeRole = this.summary.agent
-      ? `fleet/${this.summary.agent}${this.summary.model ? ` · ${this.summary.model}` : ''}`
+    const modeRole = this.summary.fleet
+      ? `fleet${this.summary.model ? ` · ${this.summary.model}` : ''}`
       : this.summary.role
         ? `${this.summary.mode}/${this.summary.role}`
         : this.summary.mode

@@ -12,7 +12,6 @@
     "@kreeya/classifier-daemon": "workspace:*",
     "@kreeya/config": "workspace:*",
     "@kreeya/control-bus": "workspace:*",
-    "@kreeya/fleet": "workspace:*",
     "@kreeya/instructions": "workspace:*",
     "@kreeya/llm": "workspace:*",
     "@kreeya/policy": "workspace:*",
