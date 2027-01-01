@@ -919,18 +919,23 @@ export async function executeLlmToolCall(
           trusted: extraCtx?.isRepoTrusted === true,
           maxResults,
           nativeSearchAvailable: extraCtx?.nativeSearchAvailable,
+          requireApproval: true,
         })
         if (res.meta?.decision === 'ask') {
           // Deliberately do NOT honour autoApproveInSandbox for network tools: that flag is
           // about nono confinement, not egress consent.
           if (extraCtx?.sessionCtx.approvalBroker) {
+            const provider = res.meta.provider ?? 'unknown'
             const approval = await extraCtx.sessionCtx.approvalBroker.requestApproval({
               sessionId: extraCtx.rootSessionId,
               tool: 'web_search',
-              command: res.meta.url ?? query,
+              command: `web_search (${provider}): ${query}`,
               reason: res.meta.reason ?? 'network access requires approval',
               repoRoot: extraCtx.sessionCtx.workspace?.paths.repoRoot,
               isRepoTrusted: extraCtx.isRepoTrusted,
+              // Every search must be approved on its own: never reuse a session grant or a
+              // saved project rule, and never save one for web_search.
+              skipAllowlist: true,
               signal,
             })
             if (approval.decision === 'allow-once' || approval.decision === 'allow-session') {
@@ -940,6 +945,7 @@ export async function executeLlmToolCall(
                 maxResults,
                 approvedByUser: true,
                 nativeSearchAvailable: extraCtx.nativeSearchAvailable,
+                requireApproval: true,
               })
             } else {
               return { output: formatApprovalDenialMessage(approval.denialReason), isError: true }

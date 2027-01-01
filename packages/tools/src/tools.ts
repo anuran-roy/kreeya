@@ -612,6 +612,8 @@ export class SessionToolsService extends Service {
       trusted?: boolean
       maxResults?: number
       nativeSearchAvailable?: boolean
+      /** When true, every query requires explicit approval even if the host is allowlisted. */
+      requireApproval?: boolean
     },
   ): Promise<NetworkToolResult> {
     const cfg = this.opts.getTurnConfig()
@@ -708,6 +710,14 @@ export class SessionToolsService extends Service {
         text: `[policy:ask] ${decision.reason}`,
         isError: true,
         meta: { provider: providerId, decision: 'ask', reason: decision.reason, url: request.url, host },
+      }
+    }
+    if (decision.action === 'allow' && opts?.requireApproval && !opts?.approvedByUser) {
+      const reason = 'web_search requires approval for every query'
+      return {
+        text: `[policy:ask] ${reason}`,
+        isError: true,
+        meta: { provider: providerId, decision: 'ask', reason, url: request.url, host },
       }
     }
 
