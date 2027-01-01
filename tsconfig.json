@@ -13,6 +13,7 @@
       "@kreeya/policy": ["packages/policy/src/index.ts"],
       "@kreeya/sandbox-nono": ["packages/sandbox-nono/src/index.ts"],
       "@kreeya/subagent": ["packages/subagent/src/index.ts"],
+      "@kreeya/fleet": ["packages/fleet/src/index.ts"],
       "@kreeya/workflow-review": ["packages/workflow-review/src/index.ts"],
       "@kreeya/skills": ["packages/skills/src/index.ts"],
       "@kreeya/instructions": ["packages/instructions/src/index.ts"],

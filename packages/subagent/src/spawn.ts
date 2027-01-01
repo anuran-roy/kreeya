@@ -6,7 +6,7 @@ import { mergeMonotonic } from '@kreeya/config'
 import { ControlSignal } from '@kreeya/control-bus'
 import { SessionInstructionsService } from '@kreeya/instructions'
 import { ExecPolicyService, RootBreakerBridge } from '@kreeya/policy'
-import { KreeyaConfig, SessionState } from '@kreeya/protocol'
+import { FleetUsage, KreeyaConfig, SessionState } from '@kreeya/protocol'
 import { SessionStore } from '@kreeya/session-store'
 import { SessionSkillsService } from '@kreeya/skills'
 import { SessionToolsService } from '@kreeya/tools'
@@ -20,6 +20,12 @@ export interface SubagentSpec {
   worktreePath?: string
   readOnlyWorktreePath?: string
   policyOverrides?: Record<string, unknown>
+  /** Fleet agent id when this subagent is a `/fleet` member. */
+  agent?: string
+  /** Resolved host binary path for an external fleet agent. */
+  agentBinaryPath?: string
+  /** Human-readable fleet agent label. */
+  agentLabel?: string
 }
 
 export interface SubagentRuntimeContext {
@@ -32,7 +38,12 @@ export interface SubagentRuntimeContext {
 
 export type SubagentRunner = (
   rt: SubagentRuntimeContext,
-) => Promise<{ finalOutput: string; patchRef?: string }>
+) => Promise<{
+  finalOutput: string
+  patchRef?: string
+  usage?: FleetUsage
+  failed?: boolean
+}>
 
 export interface SubagentResult {
   sessionId: string
@@ -42,6 +53,8 @@ export interface SubagentResult {
   interrupted: boolean
   finalOutput: string
   patchRef?: string
+  usage?: FleetUsage
+  failed?: boolean
   model: string
   worktreePath: string
   worktreeGitDir?: string
@@ -95,6 +108,8 @@ export interface SpawnSubagentOptions {
     sessionId: string
     interrupted: boolean
     finalOutput: string
+    usage?: FleetUsage
+    failed?: boolean
   }) => void
 }
 
@@ -381,6 +396,8 @@ export async function spawnSubagent(
       role: spec.role,
       task: spec.task,
       baseSha: effectiveBaseSha,
+      ...(spec.agent ? { agent: spec.agent } : {}),
+      model: childConfig.preferences.model,
       ts: new Date().toISOString(),
     })
 
@@ -401,6 +418,8 @@ export async function spawnSubagent(
 
     let finalOutput = ''
     let patchRef: string | undefined
+    let usage: FleetUsage | undefined
+    let failed = false
 
     try {
       if (opts?.runner) {
@@ -413,19 +432,24 @@ export async function spawnSubagent(
         })
         finalOutput = res.finalOutput
         patchRef = res.patchRef
+        usage = res.usage
+        failed = res.failed === true
       }
     } finally {
       unregisterBus?.()
+      const wasInterrupted = interrupted || abortController.signal.aborted
       if (childStore && childState) {
-        childState.status = interrupted || abortController.signal.aborted ? 'interrupted' : 'closed'
+        childState.status = wasInterrupted ? 'interrupted' : 'closed'
         childState.breaker = childPolicy.getBreakerState()
         childState.updatedAt = new Date().toISOString()
         await childStore.writeStateAtomic(childState)
       }
       opts?.onComplete?.({
         sessionId: childId,
-        interrupted: interrupted || abortController.signal.aborted,
+        interrupted: wasInterrupted,
         finalOutput,
+        usage,
+        failed: wasInterrupted ? false : failed,
       })
     }
 
@@ -474,12 +498,15 @@ export async function spawnSubagent(
       }
     }
 
+    const wasInterrupted = interrupted || abortController.signal.aborted
     await parentCtx.sessionStore?.appendEvent({
       type: 'subagent_complete',
       childId,
-      ok: !interrupted && !abortController.signal.aborted,
+      ok: !wasInterrupted && !failed,
       summary: finalOutput.slice(0, 500),
       patchRef: patchRef ?? patchPath,
+      ...(usage ? { usage } : {}),
+      ...(failed && !wasInterrupted ? { failed: true } : {}),
       ts: new Date().toISOString(),
     })
 
@@ -524,9 +551,11 @@ export async function spawnSubagent(
       childConfig,
       signal: abortController.signal,
       rootBreaker,
-      interrupted: interrupted || abortController.signal.aborted,
+      interrupted: wasInterrupted,
       finalOutput,
       patchRef: patchRef ?? patchPath,
+      usage,
+      failed: wasInterrupted ? false : failed,
       model: childConfig.preferences.model,
       worktreePath,
       worktreeGitDir: effectiveWorktreeGitDir,

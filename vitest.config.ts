@@ -14,6 +14,7 @@ export default defineConfig({
       '@kreeya/policy': path.join(root, 'packages/policy/src/index.ts'),
       '@kreeya/sandbox-nono': path.join(root, 'packages/sandbox-nono/src/index.ts'),
       '@kreeya/subagent': path.join(root, 'packages/subagent/src/index.ts'),
+      '@kreeya/fleet': path.join(root, 'packages/fleet/src/index.ts'),
       '@kreeya/workflow-review': path.join(root, 'packages/workflow-review/src/index.ts'),
       '@kreeya/skills': path.join(root, 'packages/skills/src/index.ts'),
       '@kreeya/instructions': path.join(root, 'packages/instructions/src/index.ts'),

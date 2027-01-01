@@ -18,15 +18,37 @@ Agents to detect include Antigravity (`agy`), Kreeya itself, Claude Code, Codex 
 
 ## Goals
 
-- [ ] Agent detection.
-- [ ] Model listing for each agent.
-- [ ] Selection prompt for agents and models.
-- [ ] Sandboxed worktree for each agent, with a prompt that tells it so.
-- [ ] Reuse the subagent view for progress and results.
-- [ ] A way to compare and merge the results.
+- [x] Agent detection.
+- [x] Model listing for each agent.
+- [x] Selection prompt for agents and models.
+- [x] Sandboxed worktree for each agent, with a prompt that tells it so.
+- [x] Reuse the subagent view for progress and results.
+- [x] A way to compare and merge the results.
 
-## Open questions
+## Implementation notes
 
-- How do we list models for agents that have no command for it?
-- Do all agents get the same task, or is the task split between them?
-- How is each external agent's cost and token use reported?
+- `@kreeya/fleet` owns agent definitions, PATH detection, model probing, prompt building,
+  stream parsing, and sandbox read/env helpers.
+- `/fleet <task>` detects installed agents, asks which agents (multi-select) and which model
+  each should use (single-select, with `Other…` for a custom model), then starts one
+  isolated-write subagent per agent. `--agents a,b --models a=m,b=m` skips the prompts.
+- External agents run inside the same nono sandbox as Kreeya's shell, with their own
+  provisioned worktree, a prompt that names the worktree and forbids leaving it, and only
+  the provider API domains/credentials they need. Kreeya itself runs through the internal
+  subagent runtime.
+- Fleet members are ordinary subagent records, so `/agents` shows live progress and the
+  read-only inspect view streams their output. `/fleet compare`, `/fleet diff <member>`,
+  `/fleet merge <member> [--cleanup]`, and `/fleet cleanup [<member>] [--force]` compare and
+  merge results.
+
+## Decisions on open questions
+
+- **Models for agents with no listing command:** probe `<agent> models` when available and
+  fall back to a small built-in catalog per agent. Kreeya uses its own registered model
+  catalog. The selection prompt marks live vs fallback models.
+- **Same task or split:** every selected agent gets the same task so results are directly
+  comparable. Splitting a task is left to the user's prompt (e.g. asking each agent to focus
+  on a different area).
+- **Cost and token reporting:** Kreeya members report exact usage from their child session.
+  External agents report usage when their CLI emits JSON (`claude` stream-json, `codex
+  --json`) or parseable text; otherwise the comparison shows `usage: not reported`.

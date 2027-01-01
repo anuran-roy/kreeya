@@ -133,6 +133,22 @@ export const ReviewVerdictSchema = z.object({
 export type ReviewFinding = z.infer<typeof ReviewFindingSchema>
 export type ReviewVerdict = z.infer<typeof ReviewVerdictSchema>
 
+/**
+ * Best-effort token/cost usage for a fleet member. Internal Kreeya members report exact usage
+ * from their child session; external agents report it when their CLI emits JSON/text usage,
+ * otherwise `reportedBy: 'unavailable'`.
+ */
+export const FleetUsageSchema = z.object({
+  inputTokens: z.number().int().nonnegative().optional(),
+  outputTokens: z.number().int().nonnegative().optional(),
+  cachedTokens: z.number().int().nonnegative().optional(),
+  reasoningTokens: z.number().int().nonnegative().optional(),
+  costUsd: z.number().nonnegative().optional(),
+  reportedBy: z.enum(['agent-json', 'agent-text', 'internal', 'unavailable']),
+})
+
+export type FleetUsage = z.infer<typeof FleetUsageSchema>
+
 export const SessionStateSchema = z.object({
   sessionId: z.string(),
   name: z.string().optional(),
@@ -229,6 +245,9 @@ export type SessionEvent =
       role?: 'coder' | 'reviewer'
       task: string
       baseSha?: string
+      /** Fleet agent id when this subagent is a `/fleet` member. */
+      agent?: string
+      model?: string
       ts: string
     }
   | {
@@ -237,6 +256,8 @@ export type SessionEvent =
       ok: boolean
       summary: string
       patchRef?: string
+      usage?: FleetUsage
+      failed?: boolean
       ts: string
     }
   | {

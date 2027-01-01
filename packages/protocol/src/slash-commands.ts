@@ -63,6 +63,7 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
   { name: 'push', args: '[--to <branch>]', description: 'Push session commits; without --to, asks which branch (--branch base first)', runsIn: 'daemon', controlOnly: false },
   { name: 'sessions', args: '[prune [--dry-run]]', description: 'Open recent sessions dialog, or prune empty sessions', runsIn: 'client', controlOnly: true, noEcho: true },
   { name: 'agents', description: 'Inspect or interrupt subagents (Esc back · x interrupts)', runsIn: 'client', controlOnly: true, noEcho: true },
+  { name: 'fleet', args: '<task> | detect | compare | diff <member> | merge <member> | cleanup [<member>]', description: 'Run a task across multiple installed AI coding agents in sandboxed worktrees', runsIn: 'daemon', controlOnly: false },
   { name: 'btw', args: '[question]', description: 'Ask a side question in a right-side panel using only the main chat as context', runsIn: 'client', controlOnly: true, noEcho: true },
   { name: 'new', description: 'Start a brand-new session in the current repo', runsIn: 'client', controlOnly: true },
   { name: 'resume', args: '<session-id>', description: 'Resume a saved session by ID', runsIn: 'daemon', controlOnly: true },

@@ -21,10 +21,25 @@ import {
   ModelSpec,
   SUPPORTED_PROVIDERS,
 } from '@kreeya/llm'
+import {
+  agentReadPaths,
+  buildFleetEnv,
+  buildFleetPrompt,
+  createFleetStreamParser,
+  detectFleetAgents as detectFleetAgentsOnHost,
+  fleetAllowDomains,
+  getFleetAgentDefinition,
+  parseUsageFromText,
+  prepareFleetAgentHome,
+  shellQuote,
+  type DetectedFleetAgent,
+  type FleetAgentId,
+} from '@kreeya/fleet'
 import { ExecPolicyService } from '@kreeya/policy'
 import {
   ApprovedSkillPin,
   describeToolTarget,
+  FleetUsage,
   isControlOnlySlashCommand,
   KreeyaConfig,
   SessionEvent,
@@ -45,6 +60,10 @@ import {
   runHardenedWorktreeGit,
   WorkspaceService,
 } from '@kreeya/workspace'
+import {
+  FleetComparison,
+  resolveFleetMemberRef,
+} from './usability/fleet'
 
 declare module 'cordis' {
   interface Events {
@@ -2318,6 +2337,8 @@ export interface SubagentRecord {
   cleanupController: AbortController
   cleanupWorktree?: () => Promise<void>
   abort?: (reason: string) => void
+  usage?: FleetUsage
+  agentBinaryPath?: string
 }
 
 export interface ManagedSessionOptions {
@@ -2360,6 +2381,7 @@ export class ManagedSession {
   private draining = false
   private readonly activeChildren = new Set<string>()
   private readonly subagents = new Map<string, SubagentRecord>()
+  private readonly fleetRuns = new Set<Promise<unknown>>()
   private readonly tailNotices: string[] = []
   private readonly turnHandler: TurnHandler
   private readonly kreeyaHome: string
@@ -2696,6 +2718,8 @@ export class ManagedSession {
           startedAt: ev.ts,
           updatedAt: ev.ts,
           outputPreview: '',
+          ...(ev.agent ? { agent: ev.agent } : {}),
+          model: ev.model ?? this.turnConfigRef.current.preferences.model,
         }
         this.subagents.set(ev.childId, {
           summary,
@@ -2703,7 +2727,7 @@ export class ManagedSession {
           thinking: '',
           history: [{ role: 'user', content: ev.task }],
           turnCount: 1,
-          model: this.turnConfigRef.current.preferences.model,
+          model: ev.model ?? this.turnConfigRef.current.preferences.model,
           worktreePath: wtPath,
           worktreeGitDir,
           baseSha,
@@ -2715,14 +2739,18 @@ export class ManagedSession {
       } else if (ev.type === 'subagent_complete') {
         const rec = this.subagents.get(ev.childId)
         if (!rec) continue
-        rec.summary.status = ev.ok ? 'completed' : 'interrupted'
+        rec.summary.status = ev.failed ? 'failed' : ev.ok ? 'completed' : 'interrupted'
         rec.summary.updatedAt = ev.ts
         rec.summary.outputPreview = ev.summary.slice(0, 140)
+        if (ev.usage) {
+          rec.usage = ev.usage
+          rec.summary.usage = ev.usage
+        }
         if (ev.summary) {
           rec.output = ev.summary
           rec.history.push({
             role: 'assistant',
-            provider: 'kreeya',
+            provider: rec.summary.agent ?? 'kreeya',
             model: rec.model,
             content: [{ type: 'text', text: ev.summary }],
           })
@@ -3053,6 +3081,8 @@ export class ManagedSession {
             startedAt: now,
             updatedAt: now,
             outputPreview: '',
+            ...(childSpec.agent ? { agent: childSpec.agent } : {}),
+            model: childModel,
           }
           this.subagents.set(childId, {
             summary,
@@ -3068,60 +3098,89 @@ export class ManagedSession {
             worktreeCleaned: false,
             cleanupController: cleanupController!,
             abort,
+            agentBinaryPath: childSpec.agentBinaryPath,
           })
           this.notifySubagentUpdate(summary)
         },
-        onComplete: ({ sessionId: childId, interrupted, finalOutput }) => {
+        onComplete: ({ sessionId: childId, interrupted, finalOutput, usage, failed }) => {
           const rec = params.existing?.rec ?? this.subagents.get(childId)
           if (!rec) return
           rec.abort = undefined
           if (finalOutput && !rec.output.endsWith(finalOutput)) {
             if (!rec.output || params.existing) rec.output += finalOutput
           }
-          rec.summary.status = interrupted ? 'interrupted' : 'completed'
+          if (usage) {
+            rec.usage = usage
+            rec.summary.usage = usage
+          }
+          rec.summary.status = interrupted ? 'interrupted' : failed ? 'failed' : 'completed'
           rec.summary.updatedAt = new Date().toISOString()
           rec.summary.outputPreview = rec.output.replace(/\s+/g, ' ').trim().slice(-140)
           this.notifySubagentUpdate(rec.summary)
         },
         runner: async (rt) => {
-          const childOutput = await defaultTurnHandler({
-            sessionId: rt.sessionId,
-            rootSessionId: this.state.rootSessionId,
-            depth: this.state.depth + 1,
-            isRepoTrusted: params.isRepoTrusted,
-            autoApproveInSandbox: this.autoApproveInSandbox,
-            sessionCtx: rt.childCtx,
-            turn: params.turn,
-            prompt: params.prompt,
-            history: params.history,
-            config: rt.childConfig,
-            tools: rt.childCtx.tools,
-            activeSkills: rt.childCtx.sessionSkills?.getApprovedPins() ?? [],
-            instructions: rt.childCtx.sessionInstructions?.getLoadedInstructions() ?? [],
-            tailNotices: [],
-            signal: rt.signal,
-            onStreamDelta: (kind, text) => {
-              const rec = params.existing?.rec ?? this.subagents.get(rt.sessionId)
-              if (rec) {
-                if (kind === 'thinking') rec.thinking += text
-                else rec.output += text
-                rec.summary.updatedAt = new Date().toISOString()
-                rec.summary.outputPreview = rec.output.replace(/\s+/g, ' ').trim().slice(-140)
-              }
-              this.notifySubagentDelta(rt.sessionId, kind, text)
-            },
-          })
-          const rec = params.existing?.rec ?? this.subagents.get(rt.sessionId)
-          if (rec) {
-            rec.history.push({ role: 'user', content: params.prompt })
-            rec.history.push({
-              role: 'assistant',
-              provider: 'kreeya',
-              model: rt.childConfig.preferences.model,
-              content: [{ type: 'text', text: childOutput }],
-            })
+          const isFleet = Boolean(params.spec.agent)
+          const isExternalFleet = isFleet && params.spec.agent !== 'kreeya'
+          const worktreePath = rt.childCtx.workspace?.paths.worktreePath ?? ''
+          const effectivePrompt = isFleet
+            ? buildFleetPrompt({
+                task: params.spec.task,
+                agentLabel: params.spec.agentLabel ?? params.spec.agent ?? 'agent',
+                worktreePath,
+                repoRoot: this.workspace.paths.repoRoot,
+                baseBranch: this.workspace.paths.baseBranch,
+                baseSha: rt.childCtx.workspace?.paths.baseSha,
+              })
+            : params.prompt
+
+          try {
+            let result: { finalOutput: string; usage?: FleetUsage; failed?: boolean }
+            if (isExternalFleet) {
+              result = await this.runExternalFleetAgent(rt, params.spec, effectivePrompt)
+            } else {
+              const childOutput = await defaultTurnHandler({
+                sessionId: rt.sessionId,
+                rootSessionId: this.state.rootSessionId,
+                depth: this.state.depth + 1,
+                isRepoTrusted: params.isRepoTrusted,
+                autoApproveInSandbox: this.autoApproveInSandbox,
+                sessionCtx: rt.childCtx,
+                turn: params.turn,
+                prompt: effectivePrompt,
+                history: params.history,
+                config: rt.childConfig,
+                tools: rt.childCtx.tools,
+                activeSkills: rt.childCtx.sessionSkills?.getApprovedPins() ?? [],
+                instructions: rt.childCtx.sessionInstructions?.getLoadedInstructions() ?? [],
+                tailNotices: [],
+                signal: rt.signal,
+                onStreamDelta: (kind, text) => {
+                  this.emitChildDelta(rt.sessionId, kind, text)
+                },
+              })
+              const usage = isFleet ? await this.readChildUsage(rt) : undefined
+              result = { finalOutput: childOutput, usage }
+            }
+            const rec = params.existing?.rec ?? this.subagents.get(rt.sessionId)
+            if (rec) {
+              rec.history.push({ role: 'user', content: effectivePrompt })
+              rec.history.push({
+                role: 'assistant',
+                provider: isExternalFleet ? params.spec.agent! : 'kreeya',
+                model: rt.childConfig.preferences.model,
+                content: [{ type: 'text', text: result.finalOutput }],
+              })
+            }
+            return result
+          } catch (err) {
+            const message = `Fleet member failed: ${(err as Error).message}`
+            this.emitChildDelta(rt.sessionId, 'text', message)
+            return {
+              finalOutput: message,
+              failed: true,
+              usage: { reportedBy: 'unavailable' as const },
+            }
           }
-          return { finalOutput: childOutput }
         },
       },
     )
@@ -3132,9 +3191,530 @@ export class ManagedSession {
         rec.worktreePath = res.worktreePath
         rec.worktreeGitDir = res.worktreeGitDir
         rec.baseSha = res.baseSha
+        if (res.usage) {
+          rec.usage = res.usage
+          rec.summary.usage = res.usage
+        }
       }
     }
     return res
+  }
+
+  private emitChildDelta(childId: string, kind: 'text' | 'thinking', text: string) {
+    const rec = this.subagents.get(childId)
+    if (rec) {
+      if (kind === 'thinking') rec.thinking += text
+      else rec.output += text
+      rec.summary.updatedAt = new Date().toISOString()
+      rec.summary.outputPreview = rec.output.replace(/\s+/g, ' ').trim().slice(-140)
+    }
+    this.notifySubagentDelta(childId, kind, text)
+  }
+
+  private async readChildUsage(rt: {
+    childCtx: Context
+  }): Promise<FleetUsage | undefined> {
+    const events = await rt.childCtx.sessionStore?.readEvents().catch(() => []) ?? []
+    let inputTokens = 0
+    let outputTokens = 0
+    let cachedTokens = 0
+    let reasoningTokens = 0
+    let costUsd = 0
+    let found = false
+    for (const ev of events) {
+      if (ev.type !== 'usage_recorded') continue
+      found = true
+      inputTokens += ev.inputTokens
+      outputTokens += ev.outputTokens
+      cachedTokens += ev.cachedTokens
+      reasoningTokens += ev.reasoningTokens
+      costUsd += ev.costUsd
+    }
+    if (!found) return undefined
+    return {
+      inputTokens,
+      outputTokens,
+      cachedTokens,
+      reasoningTokens,
+      costUsd,
+      reportedBy: 'internal',
+    }
+  }
+
+  private async runExternalFleetAgent(
+    rt: { sessionId: string; childCtx: Context; childConfig: Readonly<KreeyaConfig>; signal: AbortSignal },
+    spec: SubagentSpec,
+    prompt: string,
+  ): Promise<{ finalOutput: string; usage?: FleetUsage; failed?: boolean }> {
+    const agentId = spec.agent as FleetAgentId
+    const def = getFleetAgentDefinition(agentId)
+    if (!def) throw new Error(`Unknown fleet agent: ${agentId}`)
+    const ws = rt.childCtx.workspace?.paths
+    if (!ws) throw new Error('Fleet agent requires a provisioned workspace')
+    let binaryPath = spec.agentBinaryPath
+    if (!binaryPath) {
+      const detected = await this.detectFleetAgents()
+      binaryPath = detected.find((a) => a.id === agentId)?.binaryPath
+    }
+    if (!binaryPath) binaryPath = def.binaries[0]
+    if (!binaryPath) throw new Error(`No binary configured for fleet agent ${agentId}`)
+
+    await prepareFleetAgentHome(ws.scratchRoot, def)
+
+    const args = def.buildArgs({ prompt, model: rt.childConfig.preferences.model })
+    const command = [binaryPath, ...args].map(shellQuote).join(' ')
+    const parser = createFleetStreamParser(agentId)
+    const maxRaw = 512 * 1024
+    let rawStdout = ''
+    let rawStderr = ''
+    let displayText = ''
+    let usage: FleetUsage | undefined
+    let emittedText = false
+
+    const emit = (text: string) => {
+      if (!text) return
+      emittedText = true
+      displayText += text
+      this.emitChildDelta(rt.sessionId, 'text', text)
+    }
+
+    const handleChunk = (stream: 'stdout' | 'stderr', chunk: string) => {
+      if (stream === 'stdout') {
+        rawStdout = rawStdout.length >= maxRaw ? rawStdout : (rawStdout + chunk).slice(0, maxRaw)
+      } else {
+        rawStderr = rawStderr.length >= maxRaw ? rawStderr : (rawStderr + chunk).slice(0, maxRaw)
+      }
+      for (const ev of parser.push(chunk)) {
+        if (ev.text) emit(ev.text)
+        if (ev.usage) usage = ev.usage
+      }
+    }
+
+    const timeoutMs = Number(process.env.KREEYA_FLEET_TIMEOUT_MS) || 30 * 60_000
+    const res = await rt.childCtx.sandbox.run({
+      sessionId: rt.sessionId,
+      command,
+      scratchRoot: ws.scratchRoot,
+      worktreeDir: ws.worktreePath,
+      parentGitDir: ws.parentGitDir,
+      worktreeGitDir: ws.worktreeGitDir,
+      gitViewDir: ws.gitViewDir,
+      extraReadPaths: [...ws.extraReadPaths, ...agentReadPaths(binaryPath)],
+      allowDomains: fleetAllowDomains(def, rt.childConfig.security.allowDomains),
+      memoryLimitMb: rt.childConfig.security.memoryLimitMb,
+      timeoutMs,
+      maxOutputBytes: Math.max(rt.childConfig.security.maxOutputBytes, 512 * 1024),
+      signal: rt.signal,
+      trustedWorkspace: await this.isEffectiveTrusted(),
+      extraEnv: buildFleetEnv(def),
+      onOutput: handleChunk,
+    })
+
+    for (const ev of parser.flush()) {
+      if (ev.text) emit(ev.text)
+      if (ev.usage) usage = ev.usage
+    }
+
+    if (!emittedText) {
+      const fallback = (rawStdout || rawStderr).trim()
+      if (fallback) emit(fallback)
+    }
+
+    const failed = res.code !== 0 || res.timedOut || res.aborted || res.memoryExceeded === true
+    let finalOutput = displayText.trim() || rawStdout.trim()
+    if (failed) {
+      const reason = res.aborted
+        ? 'aborted'
+        : res.timedOut
+          ? 'timed out'
+          : res.memoryExceeded
+            ? 'memory limit exceeded'
+            : `exited with code ${res.code}`
+      const errText = rawStderr.trim()
+      finalOutput = [finalOutput, `[fleet:${agentId}] ${reason}${errText ? `\n${errText}` : ''}`]
+        .filter(Boolean)
+        .join('\n')
+      if (!emittedText) emit(finalOutput)
+    }
+
+    if (!usage) usage = parseUsageFromText(`${rawStdout}\n${rawStderr}`)
+    if (!usage) usage = { reportedBy: 'unavailable' }
+
+    return { finalOutput, usage, failed }
+  }
+
+  private markFleetMemberFailed(agentId: string, model: string, task: string, message: string) {
+    const existing = [...this.subagents.values()].find(
+      (r) => r.summary.agent === agentId && r.summary.task === task && r.summary.status === 'running',
+    )
+    if (existing) {
+      existing.summary.status = 'failed'
+      existing.summary.updatedAt = new Date().toISOString()
+      existing.summary.outputPreview = message.slice(0, 140)
+      existing.output += `\n${message}`
+      this.notifySubagentUpdate(existing.summary)
+      return
+    }
+    const alreadyRecorded = [...this.subagents.values()].find(
+      (r) => r.summary.agent === agentId && r.summary.task === task,
+    )
+    if (alreadyRecorded) return
+    const childId = `fleet_${agentId}_${crypto.randomUUID().slice(0, 6)}`
+    const now = new Date().toISOString()
+    const summary: SubagentSummary = {
+      sessionId: childId,
+      parentSessionId: this.sessionId,
+      rootSessionId: this.state.rootSessionId,
+      depth: this.state.depth + 1,
+      mode: 'isolated-write',
+      role: 'coder',
+      task,
+      status: 'failed',
+      startedAt: now,
+      updatedAt: now,
+      outputPreview: message.slice(0, 140),
+      agent: agentId,
+      model,
+    }
+    this.subagents.set(childId, {
+      summary,
+      output: `Fleet member failed to start: ${message}`,
+      thinking: '',
+      history: [],
+      turnCount: 1,
+      model,
+      worktreePath: '',
+      changesApplied: false,
+      worktreeCleaned: true,
+      cleanupController: new AbortController(),
+    })
+    this.notifySubagentUpdate(summary)
+  }
+
+  async detectFleetAgents(): Promise<DetectedFleetAgent[]> {
+    const kreeyaModels = this.sessionCtx.llm?.listModels().map((m) => m.id) ?? []
+    return detectFleetAgentsOnHost({
+      kreeyaModels,
+      currentModel: this.turnConfigRef.current.preferences.model,
+    })
+  }
+
+  async startFleet(opts: {
+    task: string
+    agentIds?: string[]
+    models?: Record<string, string>
+  }): Promise<{ output: string; started: boolean }> {
+    const task = opts.task.trim()
+    if (!task) return { output: 'Usage: /fleet <task>', started: false }
+    if (this.draining) {
+      return { output: 'Session is draining; retry /fleet after reload.', started: false }
+    }
+    if (this.state.depth >= this.turnConfigRef.current.security.maxSubagentDepth) {
+      return {
+        output: `Cannot start fleet: sub-agent depth limit (${this.turnConfigRef.current.security.maxSubagentDepth}) reached.`,
+        started: false,
+      }
+    }
+
+    const detected = await this.detectFleetAgents()
+    const installed = detected.filter((a) => a.installed)
+    if (installed.length === 0) {
+      return {
+        output: 'No supported fleet agents detected. Install one of: agy, claude, codex, opencode.',
+        started: false,
+      }
+    }
+
+    let selectedIds: string[] | undefined
+    if (opts.agentIds && opts.agentIds.length > 0) {
+      selectedIds = opts.agentIds.filter((id) => installed.some((a) => a.id === id))
+      if (selectedIds.length === 0) {
+        return {
+          output: `None of the requested agents are installed: ${opts.agentIds.join(', ')}. Detected: ${installed.map((a) => a.id).join(', ')}.`,
+          started: false,
+        }
+      }
+    }
+    if (!selectedIds || selectedIds.length === 0) {
+      const answer = await this.sessionCtx.questionBroker.askUser({
+        sessionId: this.sessionId,
+        question: 'Which agents should join the fleet? (multi-select)',
+        options: installed.map(
+          (a) => `${a.id} — ${a.label}${a.binaryPath ? ` (${a.binaryPath})` : ''}`,
+        ),
+        multiSelect: true,
+      })
+      if (answer.cancelled) return { output: 'Fleet cancelled.', started: false }
+      selectedIds = answer.selectedOptions
+        .map((opt) => opt.split(' — ')[0]?.trim() ?? '')
+        .filter((id) => installed.some((a) => a.id === id))
+      if (selectedIds.length === 0) {
+        return { output: 'No agents selected; fleet cancelled.', started: false }
+      }
+    }
+
+    const chosen: Array<{ agent: DetectedFleetAgent; model: string }> = []
+    for (const id of selectedIds) {
+      const agent = installed.find((a) => a.id === id)
+      if (!agent) continue
+      let model = opts.models?.[id]
+      if (!model) {
+        const models = agent.models.slice(0, 12)
+        if (models.length === 0) {
+          model = 'default'
+        } else {
+          const answer = await this.sessionCtx.questionBroker.askUser({
+            sessionId: this.sessionId,
+            question: `Which model should ${agent.label} use?`,
+            options: models,
+            multiSelect: false,
+          })
+          if (answer.cancelled) {
+            return {
+              output: `Fleet cancelled while choosing a model for ${agent.label}.`,
+              started: false,
+            }
+          }
+          model = answer.customText?.trim() || answer.selectedOptions[0] || models[0]
+        }
+      }
+      chosen.push({ agent, model })
+    }
+
+    if (chosen.length === 0) {
+      return { output: 'No fleet agents selected; fleet cancelled.', started: false }
+    }
+
+    const isRepoTrusted = await this.isEffectiveTrusted()
+    const maxConcurrent = Math.max(
+      1,
+      this.turnConfigRef.current.security.maxConcurrentSubagents,
+    )
+    const queue = [...chosen]
+    const worker = async () => {
+      while (queue.length > 0) {
+        if (this.state.status === 'closed') break
+        const item = queue.shift()!
+        try {
+          await this.runSubagentTurn({
+            spec: {
+              mode: 'isolated-write',
+              role: 'coder',
+              task,
+              model: item.model,
+              agent: item.agent.id,
+              agentBinaryPath: item.agent.binaryPath,
+              agentLabel: item.agent.label,
+            },
+            prompt: task,
+            turn: 1,
+            history: [],
+            isRepoTrusted,
+          })
+        } catch (err) {
+          this.markFleetMemberFailed(
+            item.agent.id,
+            item.model,
+            task,
+            (err as Error).message,
+          )
+        }
+      }
+    }
+
+    const workerCount = Math.min(maxConcurrent, chosen.length)
+    const workers: Promise<void>[] = []
+    for (let i = 0; i < workerCount; i++) workers.push(worker())
+    const all = Promise.allSettled(workers).then(() => {
+      this.fleetRuns.delete(all)
+    })
+    this.fleetRuns.add(all)
+
+    const lines = [
+      `Fleet started with ${chosen.length} agent(s) on the same task (results are comparable):`,
+      ...chosen.map((c) => `  • ${c.agent.label} (${c.agent.id}) · model ${c.model}`),
+      `Progress is shown in /agents. Compare with /fleet compare; merge with /fleet merge <member>.`,
+    ]
+    if (chosen.length > maxConcurrent) {
+      lines.push(
+        `Running in batches of ${maxConcurrent} (security.maxConcurrentSubagents).`,
+      )
+    }
+    return { output: lines.join('\n'), started: true }
+  }
+
+  private resolveFleetMember(ref: string): SubagentRecord {
+    const members = [...this.subagents.values()].filter((r) => r.summary.agent)
+    const match = resolveFleetMemberRef(
+      ref,
+      members.map((r) => ({ sessionId: r.summary.sessionId, agent: r.summary.agent })),
+    )
+    const rec = this.subagents.get(match.sessionId)
+    if (!rec) throw new Error(`Unknown fleet member: ${ref}`)
+    return rec
+  }
+
+  async compareFleet(): Promise<FleetComparison[]> {
+    const members = [...this.subagents.values()].filter((r) => r.summary.agent)
+    const results: FleetComparison[] = []
+    for (const rec of members) {
+      let changedFiles: string[] = []
+      let untrackedFiles: string[] = []
+      let diffStat = ''
+      if (!rec.worktreeCleaned && rec.worktreeGitDir && rec.baseSha) {
+        try {
+          const [{ stdout: namesOut }, { stdout: untrackedOut }, { stdout: statOut }] =
+            await Promise.all([
+              runHardenedWorktreeGit(rec.worktreeGitDir, rec.worktreePath, [
+                'diff',
+                '--name-only',
+                rec.baseSha,
+              ]),
+              runHardenedWorktreeGit(rec.worktreeGitDir, rec.worktreePath, [
+                'ls-files',
+                '--others',
+                '--exclude-standard',
+              ]),
+              runHardenedWorktreeGit(rec.worktreeGitDir, rec.worktreePath, [
+                'diff',
+                '--shortstat',
+                rec.baseSha,
+              ]),
+            ])
+          changedFiles = namesOut
+            .split('\n')
+            .map((l) => l.trim())
+            .filter(Boolean)
+          untrackedFiles = untrackedOut
+            .split('\n')
+            .map((l) => l.trim())
+            .filter((l) => Boolean(l) && l !== 'node_modules' && !l.startsWith('node_modules/'))
+          diffStat = statOut.trim()
+        } catch {
+          // Best-effort comparison; a missing worktree still shows status/usage.
+        }
+      }
+      results.push({
+        sessionId: rec.summary.sessionId,
+        agent: rec.summary.agent!,
+        model: rec.model,
+        status: rec.summary.status,
+        task: rec.summary.task,
+        worktreePath: rec.worktreePath,
+        changedFiles,
+        untrackedFiles,
+        diffStat,
+        usage: rec.usage,
+        changesApplied: rec.changesApplied,
+        worktreeCleaned: rec.worktreeCleaned,
+      })
+    }
+    return results.sort(
+      (a, b) => a.agent.localeCompare(b.agent) || a.sessionId.localeCompare(b.sessionId),
+    )
+  }
+
+  async getFleetMemberDiff(ref: string): Promise<string> {
+    const rec = this.resolveFleetMember(ref)
+    if (rec.worktreeCleaned) {
+      return `Fleet member ${rec.summary.sessionId} worktree has been cleaned up; no diff available.`
+    }
+    if (!rec.worktreeGitDir || !rec.baseSha) {
+      return `Fleet member ${rec.summary.sessionId} has no captured base commit.`
+    }
+    try {
+      const [{ stdout: diffOut }, { stdout: untrackedOut }] = await Promise.all([
+        runHardenedWorktreeGit(rec.worktreeGitDir, rec.worktreePath, [
+          'diff',
+          '--binary',
+          rec.baseSha,
+        ]),
+        runHardenedWorktreeGit(rec.worktreeGitDir, rec.worktreePath, [
+          'ls-files',
+          '--others',
+          '--exclude-standard',
+        ]),
+      ])
+      const untracked = untrackedOut
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => Boolean(l) && l !== 'node_modules' && !l.startsWith('node_modules/'))
+      const parts = [
+        `Fleet member ${rec.summary.sessionId} (${rec.summary.agent} · ${rec.model}) diff:`,
+        diffOut.trim() || '(no tracked changes)',
+      ]
+      if (untracked.length > 0) {
+        parts.push('', `Untracked files (${untracked.length}):`, ...untracked.map((f) => `  - ${f}`))
+      }
+      return parts.join('\n').slice(0, 24_000)
+    } catch (err) {
+      return `Failed to read diff for ${rec.summary.sessionId}: ${(err as Error).message}`
+    }
+  }
+
+  async mergeFleetMember(
+    ref: string,
+    opts?: { cleanupAfterApply?: boolean },
+  ): Promise<string> {
+    const rec = this.resolveFleetMember(ref)
+    if (rec.summary.status === 'running') {
+      return `Fleet member ${rec.summary.sessionId} is still running; wait for it to finish before merging.`
+    }
+    if (rec.worktreeCleaned) {
+      return `Fleet member ${rec.summary.sessionId} worktree has already been cleaned up; cannot merge.`
+    }
+    let res: Awaited<ReturnType<ManagedSession['applySubagentChanges']>>
+    try {
+      res = await this.applySubagentChanges(rec.summary.sessionId, opts)
+    } catch (err) {
+      return `Failed to merge ${rec.summary.sessionId}: ${(err as Error).message}`
+    }
+    if (res.conflicts.length > 0) {
+      return `Refused to merge ${rec.summary.sessionId}: conflicts:\n${res.conflicts.map((c) => `  - ${c}`).join('\n')}`
+    }
+    if (res.appliedFiles.length === 0 && res.skippedFiles.length > 0) {
+      return `Fleet member ${rec.summary.sessionId} changes are already applied (${res.skippedFiles.length} file(s) up to date).`
+    }
+    if (res.appliedFiles.length === 0) {
+      return `Fleet member ${rec.summary.sessionId} has no changes to merge.`
+    }
+    return [
+      `Merged ${res.appliedFiles.length} file(s) from ${rec.summary.sessionId} (${rec.summary.agent}) into the session worktree:`,
+      ...res.appliedFiles.map((f) => `  - ${f}`),
+      ...(res.cleanedUp ? ['Worktree cleaned up.'] : []),
+    ].join('\n')
+  }
+
+  async cleanupFleetMember(ref: string, force = false): Promise<string> {
+    const rec = this.resolveFleetMember(ref)
+    try {
+      const res = await this.cleanupSubagent(rec.summary.sessionId, { force })
+      if (res.warning) return res.warning
+      return res.cleaned
+        ? `Cleaned up fleet member ${rec.summary.sessionId} (${rec.summary.agent}).`
+        : `Fleet member ${rec.summary.sessionId} worktree was already cleaned up.`
+    } catch (err) {
+      return `Failed to clean up ${rec.summary.sessionId}: ${(err as Error).message}`
+    }
+  }
+
+  async cleanupAllFleet(force = false): Promise<string> {
+    const members = [...this.subagents.values()].filter((r) => r.summary.agent)
+    if (members.length === 0) return 'No fleet members to clean up.'
+    const lines: string[] = []
+    for (const rec of members) {
+      try {
+        const res = await this.cleanupSubagent(rec.summary.sessionId, { force })
+        if (res.warning) lines.push(res.warning)
+        else
+          lines.push(
+            `${rec.summary.sessionId} (${rec.summary.agent}): ${res.cleaned ? 'cleaned' : 'already clean'}`,
+          )
+      } catch (err) {
+        lines.push(`${rec.summary.sessionId} (${rec.summary.agent}): ${(err as Error).message}`)
+      }
+    }
+    return lines.join('\n')
   }
 
   private runSubagent(params: { spec: SubagentSpec; isRepoTrusted: boolean }): Promise<SubagentResult> {
@@ -3180,6 +3760,13 @@ export class ManagedSession {
         task: message,
         worktreePath: rec.summary.mode === 'isolated-write' ? rec.worktreePath : undefined,
         readOnlyWorktreePath: rec.summary.mode === 'readonly' ? rec.worktreePath : undefined,
+        ...(rec.summary.agent
+          ? {
+              agent: rec.summary.agent,
+              agentBinaryPath: rec.agentBinaryPath,
+              agentLabel: rec.summary.agent,
+            }
+          : {}),
       },
       prompt: message,
       turn: nextTurn,

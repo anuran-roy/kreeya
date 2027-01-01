@@ -37,6 +37,10 @@ export interface NonoShellSpec {
   timeoutMs: number
   maxOutputBytes: number
   signal?: AbortSignal
+  /** Extra environment variables (e.g. agent API keys). Reserved keys like HOME/PATH still win. */
+  extraEnv?: Record<string, string>
+  /** Streaming callback invoked as stdout/stderr chunks arrive (before output truncation). */
+  onOutput?: (stream: 'stdout' | 'stderr', chunk: string) => void
 }
 
 export interface ExecResult {
@@ -147,9 +151,22 @@ export function buildNonoArgs(
   // Toolchain read+execute grants apply if and only if the user trusts the workspace.
   const toolchainPaths = spec.trustedWorkspace ? (spec.toolchainReadPaths ?? []) : []
   for (const roPath of [...(spec.extraReadPaths ?? []), ...toolchainPaths]) {
-    if (!roPath || seenRoDir.has(roPath)) continue
-    seenRoDir.add(roPath)
-    args.push('--read', roPath)
+    if (!roPath) continue
+    let stat: fs.Stats | null = null
+    try {
+      stat = fs.statSync(roPath)
+    } catch {
+      // Preserve the historical behavior for paths that do not exist yet (e.g. test fixtures).
+    }
+    if (stat?.isFile()) {
+      if (seenRoFile.has(roPath)) continue
+      seenRoFile.add(roPath)
+      args.push('--read-file', roPath)
+    } else {
+      if (seenRoDir.has(roPath)) continue
+      seenRoDir.add(roPath)
+      args.push('--read', roPath)
+    }
   }
 
   if (spec.readOnlyWorktree) {
@@ -614,6 +631,7 @@ export class NonoCliSandbox extends Service {
         : spec.gitViewDir
 
     const env: NodeJS.ProcessEnv = {
+      ...(spec.extraEnv ?? {}),
       PATH: process.env.PATH,
       HOME: process.env.HOME ?? os.homedir(),
       TMPDIR: tmpDir,
@@ -706,10 +724,22 @@ export class NonoCliSandbox extends Service {
           : (cur + chunk.toString('utf8')).slice(0, spec.maxOutputBytes)
 
       child.stdout?.on('data', (d: Buffer) => {
+        const text = d.toString('utf8')
         stdout = append(stdout, d)
+        try {
+          spec.onOutput?.('stdout', text)
+        } catch {
+          // Streaming callbacks must never break process collection.
+        }
       })
       child.stderr?.on('data', (d: Buffer) => {
+        const text = d.toString('utf8')
         stderr = append(stderr, d)
+        try {
+          spec.onOutput?.('stderr', text)
+        } catch {
+          // Streaming callbacks must never break process collection.
+        }
       })
 
       const timer = setTimeout(() => {

@@ -86,6 +86,9 @@ importers:
       '@kreeya/control-bus':
         specifier: workspace:*
         version: link:../control-bus
+      '@kreeya/fleet':
+        specifier: workspace:*
+        version: link:../fleet
       '@kreeya/instructions':
         specifier: workspace:*
         version: link:../instructions
@@ -122,6 +125,12 @@ importers:
       cordis:
         specifier: 4.0.0-rc.16
         version: 4.0.0-rc.16
+
+  packages/fleet:
+    dependencies:
+      '@kreeya/protocol':
+        specifier: workspace:*
+        version: link:../protocol
 
   packages/instructions:
     dependencies:

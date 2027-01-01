@@ -13,6 +13,8 @@ export interface SlashCommandResult {
   output?: string
   expandedPrompt?: string
   openModal?: 'settings' | 'models' | 'sessions' | 'agents'
+  /** When true, the TUI appends `output` to the transcript before opening `openModal`. */
+  showOutputWithModal?: boolean
   shouldExit?: boolean
 }
 
