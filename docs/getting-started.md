@@ -125,7 +125,7 @@ kreeya --prompt "/model openai/gpt-4.1"
 
 Headless `--prompt` runs use that saved model (or pass `--model <provider>/<id>` for a single run). A model id missing from Kreeya's catalog still works, but it gets a 128k context window and a 16,384-token output cap. A reasoning model can spend that whole cap thinking and end the turn without an edit. Set the model's published limits in `~/.kreeya/config.json`:
 
-Every `config.json` written by Kreeya includes `"$schema": "https://raw.githubusercontent.com/anuran-roy/kreeya/main/schema/config.schema.json"` so editors validate and autocomplete the file. The schema source is [`schema/config.schema.json`](../schema/config.schema.json).
+Every `config.json` written by Kreeya includes `"$schema": "https://raw.githubusercontent.com/anuran-roy/kreeya/main/schema/config.schema.json"` so editors validate and autocomplete the file. The schema source is [`schema/config.schema.json`](../schema/config.schema.json) (strict JSON using Draft 2020-12 `$comment` fields for maintainer notes). User and repository config files may be named `config.json` or `config.jsonc` and support JSONC `//` / `/* */` comments and trailing commas.
 
 ```json
 {

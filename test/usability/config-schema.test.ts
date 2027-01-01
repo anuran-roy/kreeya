@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { Context } from 'cordis'
 import { describe, expect, it } from 'vitest'
-import { ConfigService } from '@kreeya/config'
+import { ConfigService, parseJsonc } from '@kreeya/config'
 import { CONFIG_SCHEMA_URL, KreeyaConfigSchema } from '@kreeya/protocol'
 
 const schemaPath = path.resolve(import.meta.dirname, '../../schema/config.schema.json')
@@ -118,6 +118,12 @@ describe('config.json JSON Schema', () => {
 
     expect(schema.$schema).toBe('https://json-schema.org/draft/2020-12/schema')
     expect(schema.$id).toBe(CONFIG_SCHEMA_URL)
+    expect(typeof schema.$comment).toBe('string')
+    expect(schema.$comment.length).toBeGreaterThan(0)
+    expect(typeof schema.$defs.security.$comment).toBe('string')
+    expect(typeof schema.$defs.preferences.$comment).toBe('string')
+    expect(typeof schema.$defs.rootServices.$comment).toBe('string')
+    expect(typeof schema.$defs.tools.$comment).toBe('string')
     expect(schema.type).toBe('object')
     expect(schema.additionalProperties).toBe(false)
     expect(schema.properties.$schema.type).toBe('string')
@@ -181,6 +187,68 @@ describe('config.json JSON Schema', () => {
         await fs.readFile(path.join(repo, '.kreeya', 'config.json'), 'utf8'),
       ) as Record<string, any>
       expect(repoWritten.$schema).toBe(CONFIG_SCHEMA_URL)
+    } finally {
+      await fs.rm(home, { recursive: true, force: true })
+      await fs.rm(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('parses JSONC comments and trailing commas while preserving URLs and /* inside strings', () => {
+    const raw = `{
+      // Canonical schema URL (must not be stripped by // comment handling)
+      "$schema": "${CONFIG_SCHEMA_URL}",
+      /* Multi-line collaborator note
+         explaining the model setting */
+      "preferences": {
+        "model": "openai/gpt-4.1", // inline comment
+      },
+      "security": {
+        "hardDeny": ["rm -rf /*",], // /* inside a string stays intact
+      },
+    }`
+    const parsed = parseJsonc(raw) as Record<string, any>
+    expect(parsed.$schema).toBe(CONFIG_SCHEMA_URL)
+    expect(parsed.preferences.model).toBe('openai/gpt-4.1')
+    expect(parsed.security.hardDeny).toEqual(['rm -rf /*'])
+  })
+
+  it('loads JSONC comments in both config.json and config.jsonc via ConfigService', async () => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-jsonc-home-'))
+    const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-jsonc-repo-'))
+    try {
+      // Global config as config.jsonc with comments & trailing commas
+      await fs.writeFile(
+        path.join(home, 'config.jsonc'),
+        `{
+          // Global host config
+          "$schema": "${CONFIG_SCHEMA_URL}",
+          "security": {
+            "timeoutMs": 45000,
+          },
+          "preferences": {
+            "model": "openai/gpt-4.1",
+          },
+        }\n`,
+        'utf8',
+      )
+
+      // Repo overlay as config.json with block comment
+      await fs.mkdir(path.join(repo, '.kreeya'), { recursive: true })
+      await fs.writeFile(
+        path.join(repo, '.kreeya', 'config.json'),
+        `{
+          /* Tighten timeout for this repo */
+          "security": { "timeoutMs": 30000, },
+        }\n`,
+        'utf8',
+      )
+
+      const ctx = new Context()
+      const cfg = new ConfigService(ctx, { kreeyaHome: home, repoRoot: repo })
+      const res = await cfg.loadAndStage(repo)
+      expect(res.ok).toBe(true)
+      expect(res.snapshot.config.preferences.model).toBe('openai/gpt-4.1')
+      expect(res.snapshot.config.security.timeoutMs).toBe(30_000)
     } finally {
       await fs.rm(home, { recursive: true, force: true })
       await fs.rm(repo, { recursive: true, force: true })

@@ -40,6 +40,106 @@ export function hashConfig(cfg: KreeyaConfig): string {
   return crypto.createHash('sha256').update(JSON.stringify(cfg)).digest('hex')
 }
 
+/**
+ * Strips JSONC single-line (`// ...`), block (`/* ... *\/`), and trailing commas outside
+ * double-quoted strings while preserving newlines so JSON parse error positions stay accurate.
+ */
+export function stripJsonComments(input: string): string {
+  let out = ''
+  let i = 0
+  let inString = false
+  let escaped = false
+
+  while (i < input.length) {
+    const ch = input[i]
+    const next = input[i + 1]
+
+    if (inString) {
+      out += ch
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      i++
+      continue
+    }
+
+    if (ch === '"') {
+      inString = true
+      out += ch
+      i++
+      continue
+    }
+
+    if (ch === '/' && next === '/') {
+      i += 2
+      while (i < input.length && input[i] !== '\n' && input[i] !== '\r') i++
+      continue
+    }
+
+    if (ch === '/' && next === '*') {
+      i += 2
+      while (i < input.length && !(input[i] === '*' && input[i + 1] === '/')) {
+        if (input[i] === '\n' || input[i] === '\r') out += input[i]
+        i++
+      }
+      i += 2
+      continue
+    }
+
+    out += ch
+    i++
+  }
+
+  // Strip trailing commas before `}` or `]` outside strings
+  let cleaned = ''
+  inString = false
+  escaped = false
+  for (let j = 0; j < out.length; j++) {
+    const ch = out[j]
+    if (inString) {
+      cleaned += ch
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      cleaned += ch
+      continue
+    }
+    if (ch === ',') {
+      let k = j + 1
+      while (k < out.length && /\s/.test(out[k])) k++
+      if (out[k] === '}' || out[k] === ']') {
+        continue
+      }
+    }
+    cleaned += ch
+  }
+  return cleaned
+}
+
+/** Parses strict JSON or JSONC (single-line/block comments and trailing commas). */
+export function parseJsonc(raw: string): unknown {
+  return JSON.parse(stripJsonComments(raw))
+}
+
+const CONFIG_FILENAMES = ['config.json', 'config.jsonc'] as const
+
+/** Resolves an existing `config.json` or `config.jsonc` inside `dir`, defaulting to `config.json`. */
+function resolveConfigFileInDir(dir: string): string {
+  for (const name of CONFIG_FILENAMES) {
+    const candidate = path.join(dir, name)
+    if (fs.existsSync(candidate)) return candidate
+  }
+  return path.join(dir, 'config.json')
+}
+
 function deepFreeze<T>(obj: T): Readonly<T> {
   if (obj && typeof obj === 'object' && !Object.isFrozen(obj)) {
     Object.freeze(obj)
@@ -98,7 +198,7 @@ export class ConfigService extends Service {
       throw err
     })
     if (raw === null) return null
-    const parsed = JSON.parse(raw)
+    const parsed = parseJsonc(raw)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error(`Config file must contain a JSON object: ${filePath}`)
     }
@@ -175,8 +275,8 @@ export class ConfigService extends Service {
   }
 
   /**
-   * Resolves the nearest existing `.kreeya/config.json` walking upward from `repoRoot`,
-   * falling back to `~/.kreeya/config.json` when no repo/parent config exists.
+   * Resolves the nearest existing `.kreeya/config.json` (or `config.jsonc`) walking upward
+   * from `repoRoot`, falling back to `~/.kreeya/config.json` (or `config.jsonc`) when none exists.
    */
   resolveNearestConfigTarget(repoRoot = this.opts.repoRoot): {
     scope: 'global' | 'repo'
@@ -187,9 +287,14 @@ export class ConfigService extends Service {
       let cur = path.resolve(repoRoot)
       const homeKreeya = path.resolve(this.opts.kreeyaHome)
       while (true) {
-        const candidate = path.join(cur, '.kreeya', 'config.json')
-        if (path.dirname(candidate) !== homeKreeya && fs.existsSync(candidate)) {
-          return { scope: 'repo', path: candidate, repoDir: cur }
+        const dir = path.join(cur, '.kreeya')
+        if (dir !== homeKreeya) {
+          for (const name of CONFIG_FILENAMES) {
+            const candidate = path.join(dir, name)
+            if (fs.existsSync(candidate)) {
+              return { scope: 'repo', path: candidate, repoDir: cur }
+            }
+          }
         }
         const parent = path.dirname(cur)
         if (parent === cur) break
@@ -198,7 +303,7 @@ export class ConfigService extends Service {
     }
     return {
       scope: 'global',
-      path: path.join(this.opts.kreeyaHome, 'config.json'),
+      path: resolveConfigFileInDir(this.opts.kreeyaHome),
     }
   }
 
@@ -317,12 +422,12 @@ export class ConfigService extends Service {
   async loadAndStage(repoRoot = this.opts.repoRoot): Promise<ConfigReloadResult> {
     const warnings: string[] = []
     try {
-      const globalPath = path.join(this.opts.kreeyaHome, 'config.json')
+      const globalPath = resolveConfigFileInDir(this.opts.kreeyaHome)
       const globalRaw = await this.readJsonFile(globalPath)
       let staged = KreeyaConfigSchema.parse(globalRaw ?? {})
 
       if (repoRoot) {
-        const repoConfigPath = path.join(repoRoot, '.kreeya', 'config.json')
+        const repoConfigPath = resolveConfigFileInDir(path.join(repoRoot, '.kreeya'))
         const repoRaw = await this.readJsonFile(repoConfigPath)
         if (repoRaw) {
           const trusted = await this.isTrustedRepo(repoRoot)
@@ -366,7 +471,7 @@ export class ConfigService extends Service {
 
     const debounceMs = this.opts.watchDebounceMs ?? 150
     this.watcher = fs.watch(dir, (_eventType, filename) => {
-      if (filename && filename !== 'config.json') return
+      if (filename && filename !== 'config.json' && filename !== 'config.jsonc') return
       if (this.debounceTimer) clearTimeout(this.debounceTimer)
       this.debounceTimer = setTimeout(async () => {
         const result = await this.loadAndStage()
