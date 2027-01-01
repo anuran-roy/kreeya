@@ -28,6 +28,17 @@ Exports shared Zod schemas and TypeScript types (`packages/protocol/src/types.ts
     - `providers` (`Record<string, unknown>`, default `{}`)
     - `mcpServers` (reserved; not wired yet)
     - `plugins` (`string[]`; only loaded if also listed in `security.allowedPlugins`; see [Loading user Cordis plugins](../diving-deeper/extending/loading-cordis-plugins.md))
+  - `tools` (host-level network-tool policy; stripped from untrusted repo overlays; `enabled` may only narrow `true -> false`):
+    - `webSearch`:
+      - `enabled` (`false`)
+      - `provider: 'native' | 'brave' | 'tavily' | 'exa' | 'searxng'` (default `'searxng'`)
+      - `searxngBaseUrl` (default `'http://127.0.0.1:8888'`; must be `https:`, or `http:` only for `localhost`/`127.0.0.1`)
+      - `maxResults` (`5`), `maxTotalChars` (`8_000`), `timeoutMs` (`15_000`)
+    - `browse`:
+      - `enabled` (`false`)
+      - `backend: 'camoufox' | 'patchright' | 'clearcote' | 'nodriver' | 'cloakbrowser' | 'playwright' | 'extension'` (default `'camoufox'`; host-level only — repo overlays cannot switch drivers)
+      - `allowedSites` (`string[]`, default `[]`; strict set intersection in overlays)
+      - `maxPageChars` (`20_000`), `maxTotalChars` (`40_000`), `timeoutMs` (`30_000`)
 - **`SkillSourceSchema`** / **`SkillSource`**: `'host-global' | 'repo-locked' | 'repo-committed' | 'worktree-untracked'`.
 - **`ApprovedSkillPinSchema`** / **`ApprovedSkillPin`**: `{ id, canonicalDir, sha256, source, approvedAtTurn, description?, extraFileCount? }`.
 - **`PendingSkillSummarySchema`** / **`PendingSkillSummary`**: `{ id, canonicalDir, sha256, source, description, extraFiles?, extraFileCount? }`.
@@ -72,7 +83,7 @@ Exports monotonic config merging, diff classification, and staged file watching 
 ### Functions
 
 - **`stripUntrustedRepoFields(raw: Record<string, unknown>): Record<string, unknown>`**
-  Removes `rootServices` from untrusted repository config objects.
+  Removes `rootServices`, `tools`, and `preferences.ui` from untrusted repository config objects.
 - **`mergeMonotonic(parent: KreeyaConfig, rawChild: Record<string, unknown>, isTrustedRepo: boolean): KreeyaConfig`**
   Parses `rawChild` with a deep-partial overlay schema (preserving omitted parent fields), intersects allowlists strictly (throwing on escalation), unions denylists, takes `Math.min` on numeric budgets, and applies last-writer-wins on `preferences`.
 - **`classifyConfigDiff(prev: KreeyaConfig, next: KreeyaConfig): ConfigDiffSignal`**

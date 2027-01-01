@@ -12,12 +12,20 @@ This guide takes you from a fresh clone to running `kreeya`, executing a kernel-
 
 > **Note:** `nono` is the OS-enforced capability sandbox at [nono.sh](https://nono.sh) — **not** the unrelated `nono-cli` package on npm. `bootstrap.sh` verifies that `nono` supports `nono run --block-net` and fails with install instructions if it is missing or the wrong binary is on `PATH`.
 
-Run the repository bootstrap script to install workspace dependencies, create `~/.kreeya/` with mode `0700`, write a default `~/.kreeya/config.json` in `shadow` classifier mode, and symlink `kreeya`, `kreeyad`, and `kreeya-classifier` onto your `PATH`:
+Run the one-line installer (which installs missing prerequisites, fetches Kreeya, runs `bootstrap.sh`, and offers an optional `web_search` setup defaulting to a local SearXNG Docker instance, or Brave/Tavily/Exa API keys):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/anuran-roy/kreeya/main/install.sh | sh
+```
+
+Or, from a clone, run the repository bootstrap script to install workspace dependencies, create `~/.kreeya/` with mode `0700`, write a default `~/.kreeya/config.json` in `shadow` classifier mode, and symlink `kreeya`, `kreeyad`, and `kreeya-classifier` onto your `PATH`:
 
 ```bash
 ./bootstrap.sh
 which kreeya
 ```
+
+> **Optional web tools:** Both `web_search` (default provider: `searxng` at `http://127.0.0.1:8888`) and `browse` (default backend: `camoufox`, with `patchright`, `clearcote`, `nodriver`, `cloakbrowser`, and `playwright` also supported) are opt-in in `~/.kreeya/config.json` (`tools.webSearch.enabled` / `tools.browse.enabled`) and only exposed in trusted workspaces. See [README.md](../README.md#tools) for per-backend install commands.
 
 If `~/.local/bin` is not yet on your `PATH`, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile and open a new terminal.
 
