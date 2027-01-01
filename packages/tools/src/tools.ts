@@ -11,8 +11,13 @@ import {
 import { InstructionEntry } from '@kreeya/instructions'
 import { PolicyDecision, validateSearxngBaseUrl } from '@kreeya/policy'
 import { BrowseBackendId, KreeyaConfig } from '@kreeya/protocol'
-import { ExecResult } from '@kreeya/sandbox-nono'
-import { runHardenedGit, runHardenedWorktreeGit, SKILL_EXCLUDE_PATHSPECS } from '@kreeya/workspace'
+import { ExecResult, reachableSkillDirs } from '@kreeya/sandbox-nono'
+import {
+  hideSkillDirsInWorktree,
+  runHardenedGit,
+  runHardenedWorktreeGit,
+  SKILL_EXCLUDE_PATHSPECS,
+} from '@kreeya/workspace'
 import {
   BrowseRequest,
   formatUntrustedPageBlock,
@@ -56,6 +61,15 @@ function isBlockedSkillPath(relFromWorktree: string): boolean {
     norm === '.agents/skills' ||
     norm.startsWith('.agents/skills/')
   )
+}
+
+/** Same wording as the session-start backup notice shown by the CLI. */
+function formatSkillBackupNotice(backups: ReadonlyArray<{ from: string; to: string }>): string {
+  return [
+    `Moved ${backups.length} skill folder${backups.length === 1 ? '' : 's'} with uncommitted changes out of the session worktree (shells can't read skill folders). Nothing was deleted:`,
+    ...backups.map((b) => `  ${b.from} -> ${b.to}`),
+    'Kreeya uses the committed versions. To use your changes, commit them in the repo and start a new session.',
+  ].join('\n')
 }
 
 export class SessionToolsService extends Service {
@@ -569,7 +583,35 @@ export class SessionToolsService extends Service {
       return { decision }
     }
 
-    const exec = await this.ctx.sandbox.run({
+    const paths = this.ctx.workspace.paths
+    // A command can recreate a skill folder inside a Kreeya-managed worktree. Move it out of
+    // the way before the next command, exactly as session start does. If the move fails we
+    // leave it exposed and sandbox.run refuses to execute (fail closed).
+    let skillBackups: Array<{ from: string; to: string }> = []
+    if (
+      isInsideOrEqual(paths.worktreePath, paths.scratchRoot) &&
+      reachableSkillDirs(paths.worktreePath).length > 0
+    ) {
+      const kreeyaHome = path.dirname(path.dirname(paths.scratchRoot))
+      const backupRoot = path.join(
+        kreeyaHome,
+        'skill-backups',
+        paths.sessionId,
+        String(Date.now()),
+      )
+      try {
+        const hidden = await hideSkillDirsInWorktree(
+          paths.worktreeGitDir,
+          paths.worktreePath,
+          backupRoot,
+        )
+        skillBackups = hidden.backedUp
+      } catch {
+        // Keep refusing: sandbox.run re-checks and will not run while the folder is reachable.
+      }
+    }
+
+    let exec = await this.ctx.sandbox.run({
       sessionId: this.ctx.workspace.paths.sessionId,
       command: req.command,
       scratchRoot: this.ctx.workspace.paths.scratchRoot,
@@ -588,6 +630,14 @@ export class SessionToolsService extends Service {
       maxOutputBytes: cfg.security.maxOutputBytes,
       signal: opts?.signal,
     })
+
+    if (skillBackups.length > 0) {
+      const notice = formatSkillBackupNotice(skillBackups)
+      exec = {
+        ...exec,
+        stderr: `${exec.stderr}${exec.stderr && !exec.stderr.endsWith('\n') ? '\n' : ''}${notice}\n`,
+      }
+    }
 
     if (exec.code !== 0 && /\bgit\s+push\b/.test(req.command)) {
       const hint =
