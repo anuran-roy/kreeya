@@ -677,7 +677,7 @@ setup_web_search() {
 # package.json, so the three cannot drift apart.
 browse_install_command() {
   case "$1" in
-    camoufox)     printf '%s' 'pnpm add camoufox-js && pnpm exec camoufox-js fetch' ;;
+    camoufox)     printf '%s' 'pnpm add camoufox-js "playwright-core@<1.63.0" && pnpm exec camoufox-js fetch' ;;
     patchright)   printf '%s' 'pnpm add patchright && pnpm exec patchright install chromium' ;;
     playwright)   printf '%s' 'pnpm exec playwright install chromium' ;;
     cloakbrowser) printf '%s' 'pnpm add cloakbrowser playwright-core' ;;

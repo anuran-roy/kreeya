@@ -264,7 +264,7 @@ export class PlaywrightBackend implements BrowseBackend {
     }
     opts.signal?.removeEventListener('abort', onAbort)
 
-    return new PlaywrightPage(page, context, timeoutMs, () => {
+    return new PlaywrightPage(page, context, timeoutMs, this.id, () => {
       this.contexts.delete(context)
     })
   }
@@ -288,6 +288,7 @@ class PlaywrightPage implements BrowsePage {
     private readonly page: PwPage,
     private readonly context: PwContext,
     private readonly timeoutMs: number,
+    private readonly backendId: BrowseBackend['id'],
     private readonly onClose: () => void,
   ) {}
 
@@ -301,10 +302,20 @@ class PlaywrightPage implements BrowsePage {
 
   async text(): Promise<string> {
     // String expression (not a function) so this file needs no DOM lib types.
-    const raw = await this.page
-      .evaluate('document.body ? document.body.innerText : ""')
-      .catch(() => '')
-    return typeof raw === 'string' ? raw : ''
+    // Do NOT swallow evaluation failures into an empty string: a broken driver/protocol
+    // mismatch (such as camoufox-js with playwright-core >= 1.63.0) would otherwise look
+    // like a successful read of an empty page.
+    try {
+      const raw = await this.page.evaluate('document.body ? document.body.innerText : ""')
+      return typeof raw === 'string' ? raw : ''
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err)
+      const camoufoxHint =
+        this.backendId === 'camoufox' && /Execution context was destroyed|navigating/i.test(detail)
+          ? ' (camoufox-js requires playwright-core <1.63.0; install with `pnpm add camoufox-js "playwright-core@<1.63.0"`)'
+          : ''
+      throw new BrowsePageError(`Failed to read page text from ${this.page.url()}: ${detail}${camoufoxHint}`)
+    }
   }
 
   async click(selector: string): Promise<void> {

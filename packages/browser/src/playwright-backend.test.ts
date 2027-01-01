@@ -20,7 +20,13 @@ type RouteHandler = (route: {
 
 /** Records everything the backend asks of the driver so the security contract is testable. */
 function makeFakePlaywright(
-  opts: { gotoError?: string; text?: string; title?: string; omitWebSocketRoute?: boolean } = {},
+  opts: {
+    gotoError?: string
+    evaluateError?: string
+    text?: string
+    title?: string
+    omitWebSocketRoute?: boolean
+  } = {},
 ) {
   const state = {
     launchOptions: null as Record<string, unknown> | null,
@@ -59,7 +65,10 @@ function makeFakePlaywright(
     },
     url: () => state.currentUrl,
     title: async () => opts.title ?? 'Example',
-    evaluate: async () => opts.text ?? 'hello page',
+    evaluate: async () => {
+      if (opts.evaluateError) throw new Error(opts.evaluateError)
+      return opts.text ?? 'hello page'
+    },
     click: async (selector: string) => {
       state.clicked.push(selector)
     },
@@ -345,5 +354,21 @@ describe('PlaywrightBackend', () => {
     ).rejects.toBeInstanceOf(BrowseBackendUnavailableError)
     // The context is torn down rather than left running without a WS gate.
     expect(fake.state.closed.context).toBe(1)
+  })
+
+  it('surfaces page.evaluate() failures as BrowsePageError instead of returning empty text', async () => {
+    const fake = makeFakePlaywright({
+      evaluateError: 'Execution context was destroyed, most likely because of a navigation.',
+    })
+    const backend = new PlaywrightBackend({
+      id: 'camoufox',
+      loadModule: async () => fake.mod,
+    })
+    const page = await backend.open('https://docs.example.com/a', {
+      authorizeNavigation: () => ({ allow: true }),
+    })
+    await expect(page.text()).rejects.toThrow(BrowsePageError)
+    await expect(page.text()).rejects.toThrow(/playwright-core <1\.63\.0/)
+    await backend.close()
   })
 })
