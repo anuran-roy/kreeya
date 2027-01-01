@@ -13,6 +13,7 @@ function sortSubagents(list: SubagentSummary[]): SubagentSummary[] {
 function statusBadge(status: SubagentSummary['status']): string {
   if (status === 'running') return '● running'
   if (status === 'interrupted') return '✕ stopped'
+  if (status === 'failed') return '✗ failed '
   return '✓ done   '
 }
 
@@ -104,7 +105,11 @@ export class AgentsModalController {
   ): string[] {
     const cursor = selected ? '▸' : ' '
     const badge = padEndToWidth(statusBadge(a.status), 9)
-    const modeRole = a.role ? `${a.mode}/${a.role}` : a.mode
+    const modeRole = a.fleet
+      ? 'fleet'
+      : a.role
+        ? `${a.mode}/${a.role}`
+        : a.mode
     const rel = formatRelativeTime(a.updatedAt, nowMs)
     const task = a.task.replace(/\s+/g, ' ').trim()
     // Shrink the fixed columns on narrow terminals so the task preview always has room.
@@ -248,9 +253,11 @@ export class SubagentInspectController {
   }
 
   renderHeader(width = 90): string {
-    const modeRole = this.summary.role
-      ? `${this.summary.mode}/${this.summary.role}`
-      : this.summary.mode
+    const modeRole = this.summary.fleet
+      ? `fleet${this.summary.model ? ` · ${this.summary.model}` : ''}`
+      : this.summary.role
+        ? `${this.summary.mode}/${this.summary.role}`
+        : this.summary.mode
     const status = this.summary.status.toUpperCase()
     const prefix = `Subagent ${this.summary.sessionId} [${status}] (${modeRole}) · `
     const taskBudget = Math.max(12, width - prefix.length - 2)
@@ -264,7 +271,12 @@ export class SubagentInspectController {
         ? `Interrupting ${this.summary.sessionId}… · Esc/Backspace Back to main session · PgUp/PgDn Scroll`
         : `READ-ONLY SUBAGENT VIEW · Typing disabled · Esc/Backspace Back to main session · x Interrupt subagent · PgUp/PgDn Scroll`
     } else {
-      raw = `READ-ONLY SUBAGENT VIEW [${this.summary.status}] · Typing disabled · Esc/Backspace Back to main session · PgUp/PgDn Scroll`
+      const usage = this.summary.usage
+      const usageText =
+        usage && usage.reportedBy !== 'unavailable'
+          ? ` · tokens in=${usage.inputTokens ?? '?'} out=${usage.outputTokens ?? '?'}${usage.costUsd !== undefined ? ` cost=$${usage.costUsd.toFixed(4)}` : ''}`
+          : ''
+      raw = `READ-ONLY SUBAGENT VIEW [${this.summary.status}]${usageText} · Typing disabled · Esc/Backspace Back to main session · PgUp/PgDn Scroll`
     }
     return truncateToWidth(raw, Math.max(20, width - 2))
   }

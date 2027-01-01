@@ -6,7 +6,7 @@ import { mergeMonotonic } from '@kreeya/config'
 import { ControlSignal } from '@kreeya/control-bus'
 import { SessionInstructionsService } from '@kreeya/instructions'
 import { ExecPolicyService, RootBreakerBridge } from '@kreeya/policy'
-import { KreeyaConfig, SessionState } from '@kreeya/protocol'
+import { FleetUsage, KreeyaConfig, SessionState } from '@kreeya/protocol'
 import { SessionStore } from '@kreeya/session-store'
 import { SessionSkillsService } from '@kreeya/skills'
 import { SessionToolsService } from '@kreeya/tools'
@@ -20,6 +20,8 @@ export interface SubagentSpec {
   worktreePath?: string
   readOnlyWorktreePath?: string
   policyOverrides?: Record<string, unknown>
+  /** True when this subagent is a `/fleet` member (a Kreeya instance with its own model). */
+  fleet?: boolean
 }
 
 export interface SubagentRuntimeContext {
@@ -32,7 +34,12 @@ export interface SubagentRuntimeContext {
 
 export type SubagentRunner = (
   rt: SubagentRuntimeContext,
-) => Promise<{ finalOutput: string; patchRef?: string }>
+) => Promise<{
+  finalOutput: string
+  patchRef?: string
+  usage?: FleetUsage
+  failed?: boolean
+}>
 
 export interface SubagentResult {
   sessionId: string
@@ -42,6 +49,8 @@ export interface SubagentResult {
   interrupted: boolean
   finalOutput: string
   patchRef?: string
+  usage?: FleetUsage
+  failed?: boolean
   model: string
   worktreePath: string
   worktreeGitDir?: string
@@ -90,11 +99,14 @@ export interface SpawnSubagentOptions {
     baseSha?: string
     model: string
     abort: (reason: string) => void
+    cleanupWorktree?: () => Promise<void>
   }) => void
   onComplete?: (info: {
     sessionId: string
     interrupted: boolean
     finalOutput: string
+    usage?: FleetUsage
+    failed?: boolean
   }) => void
 }
 
@@ -150,7 +162,16 @@ export async function spawnSubagent(
 
   let interrupted = false
   let provisionedWorkspace: WorkspaceService | null = null
+  let cleanupTransferred = false
+  let cleanupPromise: Promise<void> | null = null
   const ownsWorktree = !spec.worktreePath && spec.mode === 'isolated-write'
+  const runCleanupOnce = (): Promise<void> => {
+    if (!ownsWorktree || !provisionedWorkspace) return Promise.resolve()
+    if (!cleanupPromise) {
+      cleanupPromise = provisionedWorkspace.cleanup()
+    }
+    return cleanupPromise
+  }
 
   // Tie child lifecycle directly to parent Cordis fiber
   const disposeLink = parentCtx.effect(() => {
@@ -381,6 +402,8 @@ export async function spawnSubagent(
       role: spec.role,
       task: spec.task,
       baseSha: effectiveBaseSha,
+      ...(spec.fleet ? { fleet: true } : {}),
+      model: childConfig.preferences.model,
       ts: new Date().toISOString(),
     })
 
@@ -397,10 +420,14 @@ export async function spawnSubagent(
         abortController.abort(reason)
         parentCtx.sandbox?.killBySession(childId)
       },
+      cleanupWorktree: ownsWorktree && provisionedWorkspace ? runCleanupOnce : undefined,
     })
+    cleanupTransferred = true
 
     let finalOutput = ''
     let patchRef: string | undefined
+    let usage: FleetUsage | undefined
+    let failed = false
 
     try {
       if (opts?.runner) {
@@ -413,19 +440,24 @@ export async function spawnSubagent(
         })
         finalOutput = res.finalOutput
         patchRef = res.patchRef
+        usage = res.usage
+        failed = res.failed === true
       }
     } finally {
       unregisterBus?.()
+      const wasInterrupted = interrupted || abortController.signal.aborted
       if (childStore && childState) {
-        childState.status = interrupted || abortController.signal.aborted ? 'interrupted' : 'closed'
+        childState.status = wasInterrupted ? 'interrupted' : 'closed'
         childState.breaker = childPolicy.getBreakerState()
         childState.updatedAt = new Date().toISOString()
         await childStore.writeStateAtomic(childState)
       }
       opts?.onComplete?.({
         sessionId: childId,
-        interrupted: interrupted || abortController.signal.aborted,
+        interrupted: wasInterrupted,
         finalOutput,
+        usage,
+        failed: wasInterrupted ? false : failed,
       })
     }
 
@@ -474,24 +506,17 @@ export async function spawnSubagent(
       }
     }
 
+    const wasInterrupted = interrupted || abortController.signal.aborted
     await parentCtx.sessionStore?.appendEvent({
       type: 'subagent_complete',
       childId,
-      ok: !interrupted && !abortController.signal.aborted,
+      ok: !wasInterrupted && !failed,
       summary: finalOutput.slice(0, 500),
       patchRef: patchRef ?? patchPath,
+      ...(usage ? { usage } : {}),
+      ...(failed && !wasInterrupted ? { failed: true } : {}),
       ts: new Date().toISOString(),
     })
-
-    const workspaceToCleanup = provisionedWorkspace
-    let cleanupPromise: Promise<void> | null = null
-    const runCleanupOnce = (): Promise<void> => {
-      if (!ownsWorktree || !workspaceToCleanup) return Promise.resolve()
-      if (!cleanupPromise) {
-        cleanupPromise = workspaceToCleanup.cleanup()
-      }
-      return cleanupPromise
-    }
 
     // Decide whether to clean up immediately via explicit hook/opt-out, or retain until signaled
     const explicitDelete = opts?.keepWorktree === false
@@ -509,7 +534,7 @@ export async function spawnSubagent(
 
     if (explicitDelete || hookSaysCleanup || signalAlreadyAborted) {
       await runCleanupOnce()
-    } else if (opts?.cleanupSignal && ownsWorktree && workspaceToCleanup) {
+    } else if (opts?.cleanupSignal && ownsWorktree && provisionedWorkspace) {
       opts.cleanupSignal.addEventListener(
         'abort',
         () => {
@@ -524,9 +549,11 @@ export async function spawnSubagent(
       childConfig,
       signal: abortController.signal,
       rootBreaker,
-      interrupted: interrupted || abortController.signal.aborted,
+      interrupted: wasInterrupted,
       finalOutput,
       patchRef: patchRef ?? patchPath,
+      usage,
+      failed: wasInterrupted ? false : failed,
       model: childConfig.preferences.model,
       worktreePath,
       worktreeGitDir: effectiveWorktreeGitDir,
@@ -535,8 +562,15 @@ export async function spawnSubagent(
       untrackedFiles,
       diff,
       patchPath,
-      cleanupWorktree: ownsWorktree && workspaceToCleanup ? runCleanupOnce : undefined,
+      cleanupWorktree: ownsWorktree && provisionedWorkspace ? runCleanupOnce : undefined,
     }
+  } catch (err) {
+    // If setup failed after provisioning a worktree but before ownership was transferred
+    // to the parent record via onSpawn, clean it up so it is never orphaned on disk.
+    if (!cleanupTransferred && ownsWorktree && provisionedWorkspace) {
+      await runCleanupOnce().catch(() => {})
+    }
+    throw err
   } finally {
     disposeLink()
     activeChildren.delete(childId)

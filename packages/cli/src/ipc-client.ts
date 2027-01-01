@@ -310,7 +310,15 @@ export class KreeyaIpcClient {
     return this.request({ op: 'list_models', provider, refresh })
   }
 
-  slash(sessionId: string, raw: string): Promise<{ kind: string; output?: string; openModal?: string }> {
+  slash(
+    sessionId: string,
+    raw: string,
+  ): Promise<{
+    kind: string
+    output?: string
+    openModal?: string
+    showOutputWithModal?: boolean
+  }> {
     return this.request({ op: 'slash', sessionId, raw })
   }
 

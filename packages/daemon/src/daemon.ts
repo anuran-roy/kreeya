@@ -74,6 +74,12 @@ import {
   shortSha,
   validatePushTargetBranch,
 } from './usability/git-push'
+import {
+  FLEET_USAGE,
+  formatFleetComparison,
+  formatFleetModels,
+  parseFleetStartArgs,
+} from './usability/fleet'
 
 /** Re-exported from @kreeya/protocol: derived from the shared SLASH_COMMANDS catalog. */
 export { isControlOnlySlashCommand }
@@ -819,6 +825,67 @@ export class KreeyaDaemon {
                 .map((a) => `${a.sessionId} [${a.status}] (${a.mode}${a.role ? `/${a.role}` : ''}) — ${a.task}`)
                 .join('\n')
             : 'No subagents spawned in this session yet.',
+      }
+    })
+
+    reg('fleet', async (args, session, argv) => {
+      const trimmed = args.trim()
+      if (!trimmed || trimmed === 'help') {
+        return { kind: 'control', output: FLEET_USAGE }
+      }
+      const first = argv[0]?.toLowerCase()
+      if (first === 'models' && argv.length === 1) {
+        const { models, currentModel } = session.listFleetModels()
+        return { kind: 'control', output: formatFleetModels(models, currentModel) }
+      }
+      if ((first === 'compare' || first === 'status') && argv.length === 1) {
+        const members = await session.compareFleet()
+        return { kind: 'control', output: formatFleetComparison(members) }
+      }
+      if (first === 'diff') {
+        const ref = argv[1]
+        if (!ref) return { kind: 'control', output: 'Usage: /fleet diff <session-id|model>' }
+        return { kind: 'control', output: await session.getFleetMemberDiff(ref) }
+      }
+      if (first === 'merge') {
+        const ref = argv[1]
+        if (!ref) {
+          return {
+            kind: 'control',
+            output: 'Usage: /fleet merge <session-id|model> [--cleanup]',
+          }
+        }
+        const cleanup = argv.includes('--cleanup')
+        return {
+          kind: 'control',
+          output: await session.mergeFleetMember(ref, { cleanupAfterApply: cleanup }),
+        }
+      }
+      if (first === 'cleanup') {
+        const force = argv.includes('--force')
+        const ref = argv[1] && !argv[1].startsWith('--') ? argv[1] : undefined
+        return {
+          kind: 'control',
+          output: ref
+            ? await session.cleanupFleetMember(ref, force)
+            : await session.cleanupAllFleet(force),
+        }
+      }
+
+      const parsed = parseFleetStartArgs(args)
+      if (!parsed.task) {
+        return { kind: 'control', output: FLEET_USAGE }
+      }
+      const res = await session.startFleet({
+        task: parsed.task,
+        models: parsed.models,
+      })
+      return {
+        kind: 'control',
+        output: res.output,
+        ...(res.started
+          ? { openModal: 'agents' as const, showOutputWithModal: true }
+          : {}),
       }
     })
 

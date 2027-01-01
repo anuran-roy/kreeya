@@ -11,6 +11,8 @@ export interface CommandExecutionResult {
   shouldExit?: boolean
   shouldRedraw?: boolean
   openModal?: 'settings' | 'models' | 'sessions' | 'agents'
+  /** When true, the TUI appends `output` before opening `openModal`. */
+  showOutputWithModal?: boolean
   startNewSession?: boolean
   state?: SessionState
   pendingSkills?: PendingSkillSummary[]
@@ -183,6 +185,7 @@ export async function dispatchCliInput(
         res.openModal === 'agents'
           ? res.openModal
           : undefined,
+      showOutputWithModal: res.showOutputWithModal,
     }
   }
 

@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { ApprovedSkillPinSchema, KreeyaConfigSchema, ReviewVerdictSchema, SessionStateSchema, SkillSourceSchema, UiPreferencesSchema } from './types'
+import { ApprovedSkillPinSchema, FleetUsageSchema, KreeyaConfigSchema, ReviewVerdictSchema, SessionStateSchema, SkillSourceSchema, UiPreferencesSchema } from './types'
 
 export const PendingSkillSummarySchema = z.object({
   id: z.string(),
@@ -34,10 +34,14 @@ export const SubagentSummarySchema = z.object({
   mode: z.enum(['readonly', 'isolated-write']),
   role: z.enum(['coder', 'reviewer']).optional(),
   task: z.string(),
-  status: z.enum(['running', 'completed', 'interrupted']),
+  status: z.enum(['running', 'completed', 'interrupted', 'failed']),
   startedAt: z.string(),
   updatedAt: z.string(),
   outputPreview: z.string(),
+  /** True when this subagent is a `/fleet` member (a Kreeya instance with its own model). */
+  fleet: z.boolean().optional(),
+  model: z.string().optional(),
+  usage: FleetUsageSchema.optional(),
 })
 
 export type SubagentSummary = z.infer<typeof SubagentSummarySchema>

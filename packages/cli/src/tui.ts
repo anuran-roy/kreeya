@@ -3709,6 +3709,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       } else if (res.openModal) {
         // Interactive dialogs only make sense on the tab the user is looking at.
         if (onScreen) {
+          if (res.showOutputWithModal && res.output) {
+            appendToTab(tab, { role: 'assistant', text: res.output })
+          }
           if (res.openModal === 'settings') openSettingsModal()
           else if (res.openModal === 'models') openModelPickerModal(false)
           else if (res.openModal === 'sessions') await openSessionsModal(tab)
