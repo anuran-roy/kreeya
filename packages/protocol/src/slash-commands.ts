@@ -70,6 +70,7 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
   { name: 'export', args: '[path]', description: 'Export session transcript to a Markdown file', runsIn: 'daemon', controlOnly: true, noEcho: true },
   { name: 'skills', args: '[refresh]', description: 'List active and pending skills (turn-boundary scan)', runsIn: 'client', controlOnly: true, argChoices: ['refresh'] },
   { name: 'approve', args: '<skill-id>', description: 'Approve a pending skill with SHA-256 pin verification', runsIn: 'client', controlOnly: false },
+  { name: 'revoke', args: '<skill-id>', description: 'Revoke a skill approval and remove its saved host approval', runsIn: 'client', controlOnly: true },
   { name: 'cycle', args: '<verify> -- <task>', description: 'Run the opt-in coder/reviewer workflow cycle', runsIn: 'client', controlOnly: false },
   { name: 'reload', description: 'Reload ~/.kreeya/config.json via ControlBus', runsIn: 'client', controlOnly: true },
   { name: 'redraw', description: 'Clear and redraw the entire terminal window (Ctrl+L)', runsIn: 'client', controlOnly: true, noEcho: true },

@@ -1397,6 +1397,22 @@ export class KreeyaDaemon {
       }
     })
 
+    reg('revoke', async (args, session) => {
+      const skillId = args.trim()
+      if (!skillId) {
+        return { kind: 'control', output: 'Usage: /revoke <skill-id>' }
+      }
+      const revoked = await session.revokeSkill(skillId)
+      if (!revoked) {
+        return { kind: 'control', output: `Skill "${skillId}" is not approved.` }
+      }
+      this.pushToSessionClients(session.sessionId, this.buildUiStateSync(session))
+      return {
+        kind: 'control',
+        output: `Revoked skill "${skillId}". It is pending approval again if still present.`,
+      }
+    })
+
     reg('reload', async (_args, session) => {
       const res = await this.reloadConfig(session.workspace.paths.repoRoot)
       return { kind: 'control', output: `Reloaded config (gen=${res.snapshot.generation}).` }

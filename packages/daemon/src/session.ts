@@ -51,6 +51,12 @@ import {
   FleetComparison,
   resolveFleetMemberRef,
 } from './usability/fleet'
+import {
+  loadRestorableHostSkillApprovals,
+  realRepoPath,
+  revokeHostSkillApproval,
+  saveHostSkillApproval,
+} from './usability/skill-approvals'
 
 declare module 'cordis' {
   interface Events {
@@ -2465,6 +2471,17 @@ export class ManagedSession {
       existingWorktreePath: opts.rehydratedState?.worktreePath,
     })
 
+    const repoRealPath = await realRepoPath(workspace.paths.repoRoot)
+    const repoTrustedForSkills =
+      opts.ephemeralTrust === true ||
+      (!workspace.paths.isForeignBranch &&
+        (sessionCtx.config?.isTrustedRepoSync(workspace.paths.repoRoot) ?? false))
+    const hostSkillApprovals = await loadRestorableHostSkillApprovals(
+      opts.kreeyaHome,
+      repoRealPath,
+      repoTrustedForSkills,
+    )
+
     const sessionDir = path.join(opts.kreeyaHome, 'sessions', sessionId)
     const store = new SessionStore(sessionCtx, sessionDir)
 
@@ -2561,6 +2578,13 @@ export class ManagedSession {
       sessionCtx,
       getSkillRoots,
       async (pin) => {
+        await saveHostSkillApproval(opts.kreeyaHome, {
+          repoRealPath,
+          skillId: pin.id,
+          sha256: pin.sha256,
+          source: pin.source,
+          approvedAt: new Date().toISOString(),
+        })
         if (!managedRef) return
         managedRef.state.approvedSkills = skills.getApprovedPins()
         managedRef.state.updatedAt = new Date().toISOString()
@@ -2585,6 +2609,7 @@ export class ManagedSession {
         }
       },
       async (id, reason) => {
+        await revokeHostSkillApproval(opts.kreeyaHome, repoRealPath, id)
         if (!managedRef) return
         managedRef.state.approvedSkills = skills.getApprovedPins()
         managedRef.state.updatedAt = new Date().toISOString()
@@ -2598,6 +2623,27 @@ export class ManagedSession {
       },
       state.approvedSkills,
     )
+
+    if (hostSkillApprovals.length > 0) {
+      await skills.scanAtUserTurn()
+      let restoredAny = false
+      for (const approval of hostSkillApprovals) {
+        const restored = skills.restoreApprovedPin(approval.skillId, approval.sha256)
+        if (restored) {
+          restoredAny = true
+          continue
+        }
+        const pending = skills.getPendingSkills().find((p) => p.id === approval.skillId)
+        if (pending && pending.sha256 !== approval.sha256) {
+          await revokeHostSkillApproval(opts.kreeyaHome, repoRealPath, approval.skillId)
+        }
+      }
+      if (restoredAny) {
+        state.approvedSkills = skills.getApprovedPins()
+        state.updatedAt = new Date().toISOString()
+        await store.writeStateAtomic(state)
+      }
+    }
 
     const instructions = new SessionInstructionsService(sessionCtx, {
       hostGlobalPath: path.join(opts.kreeyaHome, 'AGENTS.md'),
@@ -3970,6 +4016,20 @@ export class ManagedSession {
 
   async enableSkill(skillId: string, expectedSha256: string): Promise<ApprovedSkillPin> {
     return this.skills.enableByUser(skillId, expectedSha256, this.state.turnCount)
+  }
+
+  async revokeSkill(skillId: string): Promise<boolean> {
+    const wasActive = this.skills.getApprovedPins().some((p) => p.id === skillId)
+    const revokedActive = await this.skills.revokeByUser(skillId)
+    const revokedHost = await revokeHostSkillApproval(
+      this.kreeyaHome,
+      await realRepoPath(this.workspace.paths.repoRoot),
+      skillId,
+    )
+    if (revokedActive) {
+      await this.skills.scanAtUserTurn()
+    }
+    return wasActive || revokedActive || revokedHost
   }
 
   async runReviewCycle(
