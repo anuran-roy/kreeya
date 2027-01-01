@@ -1084,7 +1084,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     }
     if (modelPickerCtrl && modelPickerBox.visible) {
       const innerWidth = Math.max(44, Math.floor(termWidth * 0.8) - 6)
-      const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
+      const baseMaxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
+      const maxVisibleRows = modelPickerCtrl.effectiveMaxVisibleRows(
+        innerWidth,
+        baseMaxVisibleRows,
+      )
       modelPickerText.content = modelPickerCtrl.renderBody({
         activeModel,
         configuredProviders,
@@ -3445,7 +3449,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       visible: modelPickerBox.visible && Boolean(modelPickerCtrl),
       onKey: async (key) => {
         if (!modelPickerCtrl) return
-        const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
+        const innerWidth = Math.max(44, Math.floor(termWidth * 0.8) - 6)
+        const baseMaxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
+        const maxVisibleRows = modelPickerCtrl.effectiveMaxVisibleRows(
+          innerWidth,
+          baseMaxVisibleRows,
+        )
         if (key.name === 'escape') {
           closeModelPickerModal()
           return

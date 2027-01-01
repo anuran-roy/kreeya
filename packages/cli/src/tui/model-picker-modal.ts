@@ -4,7 +4,7 @@ import {
   SUPPORTED_PROVIDERS,
   SupportedProviderId,
 } from '@kreeya/llm'
-import { formatCompactCount, padEndToWidth, truncateToWidth } from './layout'
+import { formatCompactCount, padEndToWidth, truncateToWidth, wrapTokensToWidth } from './layout'
 
 export type ProviderFilter = 'all' | SupportedProviderId
 
@@ -179,6 +179,28 @@ export class ModelPickerController {
     return filtered[this.selectedIndex] ?? null
   }
 
+  /** Provider filter pills wrapped to fit `width`, so no provider is ever cut off-screen. */
+  getPillLines(width: number, configuredProviders?: readonly string[]): string[] {
+    const configuredSet = new Set(configuredProviders ?? [...this.configuredProviders])
+    const tokens = PROVIDER_FILTERS.map((f) => {
+      const keyDot =
+        f.id !== 'all' && configuredProviders
+          ? configuredSet.has(f.id)
+            ? ' ✓'
+            : ' ○'
+          : ''
+      return f.id === this.providerFilter ? `[${f.label}${keyDot}]` : ` ${f.label}${keyDot} `
+    })
+    return wrapTokensToWidth(tokens, width)
+  }
+
+  /** Rows that fit in the modal after accounting for wrapped provider pills. */
+  effectiveMaxVisibleRows(innerWidth: number, baseMaxRows: number): number {
+    const width = Math.max(44, innerWidth)
+    const extraPillLines = Math.max(0, this.getPillLines(width).length - 1)
+    return Math.max(4, baseMaxRows - extraPillLines)
+  }
+
   renderBody(params: {
     activeModel: string
     configuredProviders?: readonly string[]
@@ -186,22 +208,11 @@ export class ModelPickerController {
     maxVisibleRows?: number
   }): string {
     const width = Math.max(44, params.innerWidth ?? 70)
-    const maxRows = Math.max(4, params.maxVisibleRows ?? 10)
     const rule = '─'.repeat(Math.min(width, 96))
     const configuredSet = new Set(params.configuredProviders ?? [...this.configuredProviders])
 
-    const pills = truncateToWidth(
-      PROVIDER_FILTERS.map((f) => {
-        const keyDot =
-          f.id !== 'all' && params.configuredProviders
-            ? configuredSet.has(f.id)
-              ? ' ✓'
-              : ' ○'
-            : ''
-        return f.id === this.providerFilter ? `[${f.label}${keyDot}]` : ` ${f.label}${keyDot} `
-      }).join(' '),
-      width,
-    )
+    const pillLines = this.getPillLines(width, params.configuredProviders)
+    const maxRows = Math.max(4, params.maxVisibleRows ?? 10)
 
     const filtered = this.getFilteredEntries()
     const visibleSlice = filtered.slice(this.scrollOffset, this.scrollOffset + maxRows)
@@ -232,7 +243,7 @@ export class ModelPickerController {
         : `${filtered.length} model${filtered.length === 1 ? '' : 's'}`
 
     const lines = [
-      pills,
+      ...pillLines,
       rule,
       ...rows,
       rule,

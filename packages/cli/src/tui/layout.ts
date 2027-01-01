@@ -123,6 +123,43 @@ export function truncateToWidth(input: string, maxCells: number): string {
   return `${acc}…`
 }
 
+/**
+ * Wraps atomic tokens (e.g. provider pills) into lines that each fit within `maxCells`.
+ * Tokens are never split across lines; a token wider than `maxCells` is truncated on its own line.
+ */
+export function wrapTokensToWidth(tokens: readonly string[], maxCells: number): string[] {
+  if (maxCells <= 0) return ['']
+  const lines: string[] = []
+  let current = ''
+  let currentWidth = 0
+
+  const startLine = (token: string) => {
+    const tokenWidth = displayWidth(token)
+    if (tokenWidth <= maxCells) {
+      current = token
+      currentWidth = tokenWidth
+    } else {
+      current = truncateToWidth(token, maxCells)
+      currentWidth = displayWidth(current)
+    }
+  }
+
+  for (const token of tokens) {
+    const tokenWidth = displayWidth(token)
+    if (currentWidth === 0) {
+      startLine(token)
+    } else if (currentWidth + 1 + tokenWidth <= maxCells) {
+      current += ` ${token}`
+      currentWidth += 1 + tokenWidth
+    } else {
+      lines.push(current)
+      startLine(token)
+    }
+  }
+  if (currentWidth > 0 || lines.length === 0) lines.push(current)
+  return lines
+}
+
 export function padEndToWidth(input: string, targetCells: number): string {
   const truncated = truncateToWidth(input, targetCells)
   const w = displayWidth(truncated)

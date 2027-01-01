@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { dispatchCliInput, KreeyaIpcClient, ModelPickerController } from '@kreeya/cli'
+import { displayWidth, dispatchCliInput, KreeyaIpcClient, ModelPickerController } from '@kreeya/cli'
 
 describe('Nested OpenCode-style Model Picker Dialog (ModelPickerController)', () => {
   it('filters across all 5 providers with multi-token search and provider pills', () => {
@@ -71,5 +71,47 @@ describe('Nested OpenCode-style Model Picker Dialog (ModelPickerController)', ()
       output: '',
       openModal: 'models',
     })
+  })
+
+  it('wraps provider pills across lines so no provider is cut off at narrow widths', () => {
+    const picker = new ModelPickerController()
+    const width = 44
+    const body = picker.renderBody({
+      activeModel: 'default',
+      configuredProviders: ['openrouter'],
+      innerWidth: width,
+      maxVisibleRows: 5,
+    })
+
+    // Every provider label must appear in full somewhere in the rendered body.
+    for (const label of [
+      'All',
+      'OpenRouter',
+      'OpenAI',
+      'Anthropic',
+      'Google (Gemini Studio)',
+      'Google (Vertex AI)',
+      'Amazon Bedrock',
+      'OpenAI-compatible endpoint',
+      'Azure OpenAI',
+      'Mistral',
+      'Groq',
+      'DeepSeek',
+      'xAI',
+      'Ollama (local)',
+      'LM Studio (local)',
+      'vLLM (local)',
+    ]) {
+      expect(body).toContain(label)
+    }
+
+    // No rendered line may exceed the modal width.
+    for (const line of body.split('\n')) {
+      expect(displayWidth(line)).toBeLessThanOrEqual(width)
+    }
+
+    // Wrapping consumes extra lines, so the effective row budget shrinks accordingly.
+    expect(picker.getPillLines(width).length).toBeGreaterThan(1)
+    expect(picker.effectiveMaxVisibleRows(width, 5)).toBeLessThan(5)
   })
 })
