@@ -213,7 +213,9 @@ describe('PatchrightBackend', () => {
 
     const page = await backend.open('https://docs.example.com/', {
       authorizeNavigation: (url) =>
-        url.includes('docs.example.com') ? { allow: true } : { allow: false, reason: 'denied' },
+        new URL(url).hostname === 'docs.example.com'
+          ? { allow: true }
+          : { allow: false, reason: 'denied' },
     })
     expect(launchOpts?.channel).toBe('chrome')
     expect(launchOpts?.headless).toBe(true)
@@ -334,8 +336,9 @@ describe('NodriverBackend', () => {
 
     const page = await backend.open('https://docs.example.com/', {
       authorizeNavigation: (url) => {
-        if (url.includes('throw.example')) throw new Error('boom')
-        return url.startsWith('https://docs.example.com/')
+        const host = new URL(url).hostname
+        if (host === 'throw.example') throw new Error('boom')
+        return host === 'docs.example.com'
           ? { allow: true }
           : { allow: false, reason: 'blocked' }
       },
