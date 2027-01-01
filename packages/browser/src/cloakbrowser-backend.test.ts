@@ -23,6 +23,7 @@ function makeFakeModule(): { mod: PlaywrightModuleLike; launched: Array<Record<s
               screenshot: async () => new Uint8Array([1]),
               close: async () => {},
               isClosed: () => false,
+              routeWebSocket: async () => {},
             }),
             close: async () => {},
           }),

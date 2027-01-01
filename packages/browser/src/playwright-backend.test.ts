@@ -19,7 +19,9 @@ type RouteHandler = (route: {
 }) => Promise<void> | void
 
 /** Records everything the backend asks of the driver so the security contract is testable. */
-function makeFakePlaywright(opts: { gotoError?: string; text?: string; title?: string } = {}) {
+function makeFakePlaywright(
+  opts: { gotoError?: string; text?: string; title?: string; omitWebSocketRoute?: boolean } = {},
+) {
   const state = {
     launchOptions: null as Record<string, unknown> | null,
     contextOptions: null as Record<string, unknown> | null,
@@ -34,6 +36,16 @@ function makeFakePlaywright(opts: { gotoError?: string; text?: string; title?: s
     filled: [] as Array<{ selector: string; value: string }>,
     closed: { page: 0, context: 0, browser: 0 },
     currentUrl: 'about:blank',
+    wsRoutePattern: null as string | null,
+    wsRouteHandler: null as
+      | ((ws: {
+          url: () => string
+          close: (o?: { code?: number; reason?: string }) => void
+          connectToServer: () => unknown
+        }) => Promise<void> | void)
+      | null,
+    wsClosed: [] as Array<{ url: string; code?: number; reason?: string }>,
+    wsConnected: [] as string[],
   }
 
   const page = {
@@ -59,6 +71,21 @@ function makeFakePlaywright(opts: { gotoError?: string; text?: string; title?: s
       state.closed.page += 1
     },
     isClosed: () => false,
+    ...(opts.omitWebSocketRoute
+      ? {}
+      : {
+          routeWebSocket: async (
+            pattern: string,
+            handler: (ws: {
+              url: () => string
+              close: (o?: { code?: number; reason?: string }) => void
+              connectToServer: () => unknown
+            }) => Promise<void> | void,
+          ) => {
+            state.wsRoutePattern = pattern
+            state.wsRouteHandler = handler
+          },
+        }),
   }
 
   const context = {
@@ -113,7 +140,24 @@ function makeFakePlaywright(opts: { gotoError?: string; text?: string; title?: s
     return allowed
   }
 
-  return { mod, state, attemptRequest }
+  /** Simulate the page opening a WebSocket; returns whether it was allowed to connect. */
+  const attemptWebSocket = async (url: string): Promise<boolean> => {
+    if (!state.wsRouteHandler) throw new Error('ws route handler was never installed')
+    let connected = false
+    await state.wsRouteHandler({
+      url: () => url,
+      close: (o?: { code?: number; reason?: string }) => {
+        state.wsClosed.push({ url, ...(o ?? {}) })
+      },
+      connectToServer: () => {
+        connected = true
+        state.wsConnected.push(url)
+      },
+    })
+    return connected
+  }
+
+  return { mod, state, attemptRequest, attemptWebSocket }
 }
 
 describe('PlaywrightBackend', () => {
@@ -252,5 +296,42 @@ describe('PlaywrightBackend', () => {
     await backend.close()
     expect(fake.state.closed.context).toBe(1)
     expect(fake.state.closed.browser).toBe(1)
+  })
+
+  it('gates WebSocket upgrades through the same authorize callback', async () => {
+    const fake = makeFakePlaywright()
+    const backend = new PlaywrightBackend({ loadModule: async () => fake.mod })
+    const seen: string[] = []
+    await backend.open('https://docs.example.com/a', {
+      authorizeNavigation: (url) => {
+        seen.push(url)
+        return url.startsWith('https://docs.example.com') ||
+          url.startsWith('wss://docs.example.com')
+          ? { allow: true }
+          : { allow: false, reason: 'host not allowlisted' }
+      },
+    })
+    expect(fake.state.wsRoutePattern).toBe('**/*')
+
+    // An allowlisted socket connects.
+    expect(await fake.attemptWebSocket('wss://docs.example.com/live')).toBe(true)
+    // A non-allowlisted socket is closed and never connected.
+    expect(await fake.attemptWebSocket('wss://attacker.example/exfil')).toBe(false)
+    expect(fake.state.wsClosed).toEqual([
+      { url: 'wss://attacker.example/exfil', code: 1008, reason: 'blocked by network policy' },
+    ])
+    expect(fake.state.wsConnected).toEqual(['wss://docs.example.com/live'])
+    expect(seen).toContain('wss://attacker.example/exfil')
+    await backend.close()
+  })
+
+  it('refuses a driver that cannot gate WebSockets', async () => {
+    const fake = makeFakePlaywright({ omitWebSocketRoute: true })
+    const backend = new PlaywrightBackend({ loadModule: async () => fake.mod })
+    await expect(
+      backend.open('https://docs.example.com/a', { authorizeNavigation: () => ({ allow: true }) }),
+    ).rejects.toBeInstanceOf(BrowseBackendUnavailableError)
+    // The context is torn down rather than left running without a WS gate.
+    expect(fake.state.closed.context).toBe(1)
   })
 })

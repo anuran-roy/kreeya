@@ -26,6 +26,12 @@ interface PwRoute {
   continue(): Promise<void>
 }
 
+interface PwWebSocketRoute {
+  url(): string
+  close(opts?: { code?: number; reason?: string }): void
+  connectToServer(): unknown
+}
+
 interface PwPage {
   goto(url: string, opts?: { waitUntil?: string; timeout?: number }): Promise<unknown>
   url(): string
@@ -36,6 +42,14 @@ interface PwPage {
   screenshot(opts?: { type?: string; fullPage?: boolean }): Promise<Uint8Array>
   close(): Promise<void>
   isClosed(): boolean
+  /**
+   * Playwright >= 1.48. `route()` does not intercept WebSocket upgrades, so this is the
+   * only way to gate them. Required: a driver without it cannot enforce the egress policy.
+   */
+  routeWebSocket?(
+    url: string,
+    handler: (ws: PwWebSocketRoute) => Promise<void> | void,
+  ): Promise<void> | void
 }
 
 interface PwContext {
@@ -124,9 +138,10 @@ const DEFAULT_TIMEOUT_MS = 30_000
  * all handed to `opts.authorizeNavigation` and aborted unless allowed. Service workers are
  * blocked because a service worker can serve requests that `route()` never sees.
  *
- * Known gap: `route()` does not intercept WebSocket upgrades. A page can therefore still
- * open a WebSocket to a host the policy never saw. Tracked as a follow-up; the mitigation
- * today is that only allowlisted hosts are ever loaded in the first place.
+ * WebSockets: `route()` does not intercept WebSocket upgrades, so `page.routeWebSocket()`
+ * is installed as well and every socket is authorized before it is allowed to connect. A
+ * driver that does not expose `routeWebSocket()` is rejected, because it cannot enforce
+ * the egress policy.
  */
 export class PlaywrightBackend implements BrowseBackend {
   readonly id: BrowseBackend['id']
@@ -154,9 +169,9 @@ export class PlaywrightBackend implements BrowseBackend {
       )
     }
     this.browser = await pw.chromium.launch({
+      ...(this.opts.launchOptions ?? {}),
       headless: this.opts.headless ?? true,
       args: this.opts.args ?? ['--disable-dev-shm-usage', '--no-first-run'],
-      ...(this.opts.launchOptions ?? {}),
     })
     return this.browser
   }
@@ -165,13 +180,14 @@ export class PlaywrightBackend implements BrowseBackend {
     const timeoutMs = opts.timeoutMs ?? this.opts.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS
     const browser = await this.ensureBrowser()
     const context = await browser.newContext({
+      ...(this.opts.contextOptions ?? {}),
       // A service worker can serve requests that route() never sees, which would be an
-      // out-of-band fetch path. Block them.
+      // out-of-band fetch path. Block them. These security fields are pinned last so a
+      // caller cannot override them.
       serviceWorkers: 'block',
       acceptDownloads: false,
       bypassCSP: false,
       javaScriptEnabled: true,
-      ...(this.opts.contextOptions ?? {}),
     })
     this.contexts.add(context)
 
@@ -208,6 +224,34 @@ export class PlaywrightBackend implements BrowseBackend {
     }
 
     const page = await context.newPage()
+
+    // `route()` does not intercept WebSocket upgrades. Gate them too, or a page served
+    // from an allowlisted host could open a socket to a host the policy never saw.
+    if (typeof page.routeWebSocket !== 'function') {
+      opts.signal?.removeEventListener('abort', onAbort)
+      await context.close().catch(() => {})
+      this.contexts.delete(context)
+      throw new BrowseBackendUnavailableError(
+        this.id,
+        `The "${this.id}" browse driver does not expose page.routeWebSocket(); it cannot enforce the network policy for WebSocket connections.`,
+      )
+    }
+    await page.routeWebSocket('**/*', async (ws) => {
+      let allowed = false
+      try {
+        const decision = await opts.authorizeNavigation(ws.url(), 'subresource')
+        allowed = decision.allow === true
+      } catch {
+        // Fail closed, same as the HTTP route handler.
+        allowed = false
+      }
+      if (!allowed) {
+        ws.close({ code: 1008, reason: 'blocked by network policy' })
+        return
+      }
+      ws.connectToServer()
+    })
+
     try {
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs })
     } catch (err) {

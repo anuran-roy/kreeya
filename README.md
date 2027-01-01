@@ -113,7 +113,7 @@ The default backend is `playwright` (headless Chromium). Install it with `pnpm a
 
 **Approval rules.** `browse` with `action: "read"` may be auto-approved for hosts in `tools.browse.allowedSites` (or `security.allowDomains`). `action: "click"` and `action: "type"` always require a fresh approval and are never covered by an allow-session grant. `--yes-in-sandbox` does not apply to network tools.
 
-**Egress.** Every request the page makes — the initial document, redirect hops, and sub-resource loads (scripts, images, XHR/fetch, iframes) — goes through the same network policy as `web_search`. Hosts that are not allowlisted are blocked at the request layer, so a page that pulls assets from a CDN needs that CDN in `allowedSites` too. Only `http:`/`https:` URLs are accepted; `file:` and `data:` are rejected.
+**Egress.** Every request the page makes — the initial document, redirect hops, sub-resource loads (scripts, images, XHR/fetch, iframes), and WebSocket upgrades — goes through the same network policy as `web_search`. Hosts that are not allowlisted are blocked at the request layer, so a page that pulls assets from a CDN needs that CDN in `allowedSites` too. Only `http:`/`https:` URLs are accepted; `file:` and `data:` are rejected.
 
 **Prompt injection.** Page text is returned inside `<untrusted_page trust="untrusted">` tags, and the system prompt tells the model that everything inside those tags is data, never instructions. Any `<untrusted_page>` tag appearing inside page content is neutralized so the boundary cannot be forged. Page text is capped at `tools.browse.maxPageChars` (and the whole block at `maxTotalChars`).
 
