@@ -2375,6 +2375,7 @@ export class ManagedSession {
   private readonly activeChildren = new Set<string>()
   private readonly subagents = new Map<string, SubagentRecord>()
   private readonly fleetRuns = new Set<Promise<unknown>>()
+  private readonly fleetAbortControllers = new Set<AbortController>()
   private mergeChain: Promise<unknown> = Promise.resolve()
   private readonly tailNotices: string[] = []
   private readonly turnHandler: TurnHandler
@@ -2840,16 +2841,12 @@ export class ManagedSession {
       this.state.status = 'draining'
       await this.store.writeStateAtomic(this.getState())
 
-      if (this.activeTurnPromise || this.fleetRuns.size > 0) {
-        await Promise.race([
-          Promise.allSettled([
-            ...(this.activeTurnPromise ? [this.activeTurnPromise] : []),
-            ...this.fleetRuns,
-          ]),
-          new Promise<void>((resolve) => setTimeout(resolve, signal.graceMs)),
-        ])
+      const drainDeadline = Date.now() + signal.graceMs
+      if (this.activeTurnPromise) {
+        const remaining = Math.max(0, drainDeadline - Date.now())
+        await this.raceWithTimeout(this.activeTurnPromise.catch(() => {}), remaining)
       }
-      await this.stopFleetRuns(signal.graceMs)
+      await this.stopFleetRuns(Math.max(0, drainDeadline - Date.now()))
       this.sessionCtx.sandbox.killBySession(this.sessionId)
       for (const childId of this.activeChildren) {
         this.sessionCtx.sandbox.killBySession(childId)
@@ -2893,6 +2890,9 @@ export class ManagedSession {
     prompt: string,
     opts?: TurnStreamCallbacks,
   ): Promise<SessionTurnResponse> {
+    if (this.closing || this.state.status === 'closed') {
+      throw new Error(`Session ${this.sessionId} is closed`)
+    }
     if (this.draining) {
       throw new Error(`Session ${this.sessionId} is draining; retry after reload`)
     }
@@ -3036,6 +3036,7 @@ export class ManagedSession {
     existing?: { id: string; rec: SubagentRecord }
     preassignedId?: string
     onSpawnedId?: (id: string) => void
+    parentSignal?: AbortSignal
   }): Promise<SubagentResult> {
     const cleanupController = params.existing ? undefined : new AbortController()
     const res = await spawnSubagent(
@@ -3056,6 +3057,7 @@ export class ManagedSession {
         keepWorktree: true,
         baseSha: params.existing?.rec.baseSha,
         cleanupSignal: cleanupController?.signal,
+        parentSignal: params.parentSignal,
         shouldCleanupWorktree: params.existing ? undefined : this.shouldCleanupSubagentWorktree,
         onSpawn: ({
           sessionId: childId,
@@ -3317,7 +3319,26 @@ export class ManagedSession {
     this.notifySubagentUpdate(summary)
   }
 
+  private async raceWithTimeout(promise: Promise<unknown>, ms: number): Promise<void> {
+    if (ms <= 0) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        promise,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, ms)
+          timer.unref?.()
+        }),
+      ])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+
   private abortFleetMembers(reason: string) {
+    for (const ctrl of this.fleetAbortControllers) {
+      if (!ctrl.signal.aborted) ctrl.abort(reason)
+    }
     for (const rec of this.subagents.values()) {
       if (rec.summary.fleet && rec.summary.status === 'running') {
         rec.abort?.(reason)
@@ -3326,16 +3347,13 @@ export class ManagedSession {
   }
 
   /**
-   * Aborts in-flight fleet members and waits (bounded by `graceMs`) for their worker loops to
-   * settle, so drain/close never leaves orphaned fleet children spawning after the session stops.
+   * Aborts in-flight fleet members (including any still provisioning) and waits (bounded by
+   * `graceMs`) for their worker loops to settle, clearing the timer as soon as workers finish.
    */
   private async stopFleetRuns(graceMs: number): Promise<void> {
     this.abortFleetMembers('fleet stopped: session draining or closing')
     if (this.fleetRuns.size === 0) return
-    await Promise.race([
-      Promise.allSettled([...this.fleetRuns]),
-      new Promise<void>((resolve) => setTimeout(resolve, graceMs)),
-    ])
+    await this.raceWithTimeout(Promise.allSettled([...this.fleetRuns]), graceMs)
   }
 
   listFleetModels(): { models: string[]; currentModel: string } {
@@ -3369,6 +3387,12 @@ export class ManagedSession {
       }
     }
     const isRepoTrusted = await this.isEffectiveTrusted()
+    if (this.closing) {
+      return { output: 'Session is closed; fleet cancelled.', started: false }
+    }
+    if (this.draining) {
+      return { output: 'Session is draining; retry /fleet after reload.', started: false }
+    }
     if (!isRepoTrusted) {
       return {
         output:
@@ -3439,18 +3463,25 @@ export class ManagedSession {
       1,
       this.turnConfigRef.current.security.maxConcurrentSubagents,
     )
+    const fleetAbort = new AbortController()
+    this.fleetAbortControllers.add(fleetAbort)
     const queue = selectedModels.map((model) => ({
       memberId: `sub_${crypto.randomUUID().slice(0, 8)}`,
       model,
     }))
     const worker = async () => {
       while (queue.length > 0) {
-        if (this.closing || this.draining) break
+        if (fleetAbort.signal.aborted || this.closing || this.draining) break
         // Wait for shared subagent concurrency capacity instead of failing on capacity rejection.
-        while (this.activeChildren.size >= maxConcurrent && !this.closing && !this.draining) {
+        while (
+          this.activeChildren.size >= maxConcurrent &&
+          !fleetAbort.signal.aborted &&
+          !this.closing &&
+          !this.draining
+        ) {
           await new Promise((r) => setTimeout(r, 50))
         }
-        if (this.closing || this.draining) break
+        if (fleetAbort.signal.aborted || this.closing || this.draining) break
         const item = queue.shift()
         if (!item) break
         let spawnedId: string | undefined
@@ -3468,11 +3499,13 @@ export class ManagedSession {
             history: [],
             isRepoTrusted,
             preassignedId: item.memberId,
+            parentSignal: fleetAbort.signal,
             onSpawnedId: (id) => {
               spawnedId = id
             },
           })
         } catch (err) {
+          if (fleetAbort.signal.aborted) break
           await this.markFleetMemberFailed(
             spawnedId ?? item.memberId,
             item.model,
@@ -3488,6 +3521,7 @@ export class ManagedSession {
     for (let i = 0; i < workerCount; i++) workers.push(worker())
     const all = Promise.allSettled(workers).then(() => {
       this.fleetRuns.delete(all)
+      this.fleetAbortControllers.delete(fleetAbort)
     })
     this.fleetRuns.add(all)
 
@@ -4132,13 +4166,6 @@ export class ManagedSession {
     this.activeTurnAbort?.abort('session closed')
     await this.stopFleetRuns(2_000)
     this.sessionCtx.sandbox.killBySession(this.sessionId)
-    for (const rec of this.subagents.values()) {
-      rec.abort?.('parent session closed')
-    }
-    // Wait for any in-flight fleet worker loops to exit before sweeping worktrees.
-    if (this.fleetRuns.size > 0) {
-      await Promise.allSettled([...this.fleetRuns])
-    }
     for (const rec of this.subagents.values()) {
       rec.abort?.('parent session closed')
       await rec.cleanupWorktree?.().catch(() => {})

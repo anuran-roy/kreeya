@@ -77,6 +77,8 @@ export interface SpawnSubagentOptions {
    * Optional signal that triggers worktree cleanup when aborted.
    */
   cleanupSignal?: AbortSignal
+  /** Optional parent abort signal (e.g. fleet run cancellation) honoured even during provisioning. */
+  parentSignal?: AbortSignal
   /**
    * Optional policy hook evaluated after worktree diff capture.
    * Return true to clean up the worktree immediately; return false to retain it.
@@ -182,7 +184,23 @@ export async function spawnSubagent(
     }
   })
 
+  const onParentAbort = () => {
+    interrupted = true
+    abortController.abort(opts?.parentSignal?.reason ?? 'parent fleet cancelled')
+    parentCtx.sandbox?.killBySession(childId)
+  }
+  if (opts?.parentSignal) {
+    if (opts.parentSignal.aborted) {
+      onParentAbort()
+    } else {
+      opts.parentSignal.addEventListener('abort', onParentAbort, { once: true })
+    }
+  }
+
   try {
+    if (abortController.signal.aborted) {
+      throw new Error(`Subagent ${childId} aborted before provisioning`)
+    }
     // 1. Provision ~/.kreeya/scratch/<childId>/ (reuse worktreePath for multi-round coder).
     // For fresh isolated-write children, branch from the parent worktree's current HEAD
     // (not repoRoot's HEAD) so commits already made in the parent session are visible to the child.
@@ -212,6 +230,9 @@ export async function spawnSubagent(
             ? spec.readOnlyWorktreePath ?? parentCtx.workspace.paths.worktreePath
             : spec.worktreePath,
       })
+      if (abortController.signal.aborted) {
+        throw new Error(`Subagent ${childId} aborted during provisioning`)
+      }
 
       // If the parent worktree also has uncommitted edits, mirror them into the fresh child
       // worktree and record a detached baseline commit so diff capture and apply_subagent_changes
@@ -572,6 +593,7 @@ export async function spawnSubagent(
     }
     throw err
   } finally {
+    opts?.parentSignal?.removeEventListener('abort', onParentAbort)
     disposeLink()
     activeChildren.delete(childId)
   }
