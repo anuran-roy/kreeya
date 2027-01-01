@@ -160,6 +160,19 @@ function makeFakePlaywright(
   return { mod, state, attemptRequest, attemptWebSocket }
 }
 
+/**
+ * Exact host match, not a substring check: `startsWith('wss://docs.example.com')` would
+ * also accept `wss://docs.example.com.attacker.example`, which is the bug CodeQL flags as
+ * "incomplete URL substring sanitization".
+ */
+function isAllowlistedHost(url: string): boolean {
+  try {
+    return new URL(url).host === 'docs.example.com'
+  } catch {
+    return false
+  }
+}
+
 describe('PlaywrightBackend', () => {
   it('installs the egress gate before the first navigation and blocks service workers', async () => {
     const fake = makeFakePlaywright()
@@ -183,7 +196,7 @@ describe('PlaywrightBackend', () => {
     const seen: Array<{ url: string; kind: string }> = []
     const authorize = (url: string, kind: string) => {
       seen.push({ url, kind })
-      return url.startsWith('https://docs.example.com')
+      return isAllowlistedHost(url)
         ? { allow: true as const }
         : { allow: false as const, reason: 'not allowlisted' }
     }
@@ -305,8 +318,7 @@ describe('PlaywrightBackend', () => {
     await backend.open('https://docs.example.com/a', {
       authorizeNavigation: (url) => {
         seen.push(url)
-        return url.startsWith('https://docs.example.com') ||
-          url.startsWith('wss://docs.example.com')
+        return isAllowlistedHost(url)
           ? { allow: true }
           : { allow: false, reason: 'host not allowlisted' }
       },

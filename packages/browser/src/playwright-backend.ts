@@ -85,10 +85,11 @@ function asPlaywrightModule(mod: unknown): PlaywrightModuleLike | null {
 }
 
 /**
- * Default loader. `playwright` is an optional runtime dependency: it is declared in
- * package.json but may not be installed (and is not resolvable at typecheck time), so the
- * specifier is deliberately non-literal and the failure is reported as a helpful error
- * rather than a module-resolution crash.
+ * Default loader. `playwright` is an optional runtime dependency: it is deliberately NOT
+ * declared in package.json (it pulls a ~150MB Chromium binary and is only needed when
+ * tools.browse.backend is 'playwright'), so it may not be installed and is not resolvable
+ * at typecheck time. The specifier is therefore non-literal and the failure is reported as
+ * a helpful error rather than a module-resolution crash.
  */
 async function defaultLoadPlaywright(): Promise<PlaywrightModuleLike> {
   let mod: unknown

@@ -9,7 +9,6 @@
     }
   },
   "dependencies": {
-    "@kreeya/protocol": "workspace:*",
-    "playwright": "^1.49.0"
+    "@kreeya/protocol": "workspace:*"
   }
 }
