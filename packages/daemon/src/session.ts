@@ -51,6 +51,12 @@ import {
   FleetComparison,
   resolveFleetMemberRef,
 } from './usability/fleet'
+import {
+  loadRestorableHostSkillApprovals,
+  realRepoPath,
+  revokeHostSkillApproval,
+  saveHostSkillApproval,
+} from './usability/skill-approvals'
 
 declare module 'cordis' {
   interface Events {
@@ -914,23 +920,40 @@ export async function executeLlmToolCall(
           typeof input.maxResults === 'number' && Number.isFinite(input.maxResults)
             ? input.maxResults
             : undefined
+        // Strip ANSI escape sequences and control characters from untrusted LLM query text
+        // so it cannot spoof or alter the terminal approval prompt.
+        const sanitizeApprovalText = (raw: string): string =>
+          raw
+            .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+            .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+            .replace(/[\r\n\t]+/g, ' ')
+            .replace(/[\x00-\x1f\x7f-\x9f]/g, '')
+
         let res = await tools.webSearch(query, {
           signal,
           trusted: extraCtx?.isRepoTrusted === true,
           maxResults,
           nativeSearchAvailable: extraCtx?.nativeSearchAvailable,
+          requireApproval: true,
         })
         if (res.meta?.decision === 'ask') {
           // Deliberately do NOT honour autoApproveInSandbox for network tools: that flag is
           // about nono confinement, not egress consent.
           if (extraCtx?.sessionCtx.approvalBroker) {
+            const approvedProvider = res.meta.provider ?? 'unknown'
+            const approvedUrl = res.meta.url
+            const safeProvider = sanitizeApprovalText(approvedProvider)
+            const safeQuery = sanitizeApprovalText(query)
             const approval = await extraCtx.sessionCtx.approvalBroker.requestApproval({
               sessionId: extraCtx.rootSessionId,
               tool: 'web_search',
-              command: res.meta.url ?? query,
-              reason: res.meta.reason ?? 'network access requires approval',
+              command: `web_search (${safeProvider}): ${safeQuery}`,
+              reason: sanitizeApprovalText(res.meta.reason ?? 'network access requires approval'),
               repoRoot: extraCtx.sessionCtx.workspace?.paths.repoRoot,
               isRepoTrusted: extraCtx.isRepoTrusted,
+              // Every search must be approved on its own: never reuse a session grant or a
+              // saved project rule, and never save one for web_search.
+              skipAllowlist: true,
               signal,
             })
             if (approval.decision === 'allow-once' || approval.decision === 'allow-session') {
@@ -940,7 +963,16 @@ export async function executeLlmToolCall(
                 maxResults,
                 approvedByUser: true,
                 nativeSearchAvailable: extraCtx.nativeSearchAvailable,
+                requireApproval: true,
+                expectedProvider: approvedProvider,
+                expectedUrl: approvedUrl,
               })
+              if (res.meta?.decision === 'ask') {
+                return {
+                  output: `[policy:ask] ${res.meta.reason ?? 'web_search destination changed; approval required again'}`,
+                  isError: true,
+                }
+              }
             } else {
               return { output: formatApprovalDenialMessage(approval.denialReason), isError: true }
             }
@@ -2459,6 +2491,17 @@ export class ManagedSession {
       existingWorktreePath: opts.rehydratedState?.worktreePath,
     })
 
+    const repoRealPath = await realRepoPath(workspace.paths.repoRoot)
+    const repoTrustedForSkills =
+      opts.ephemeralTrust === true ||
+      (!workspace.paths.isForeignBranch &&
+        (sessionCtx.config?.isTrustedRepoSync(workspace.paths.repoRoot) ?? false))
+    const hostSkillApprovals = await loadRestorableHostSkillApprovals(
+      opts.kreeyaHome,
+      repoRealPath,
+      repoTrustedForSkills,
+    )
+
     const sessionDir = path.join(opts.kreeyaHome, 'sessions', sessionId)
     const store = new SessionStore(sessionCtx, sessionDir)
 
@@ -2555,6 +2598,13 @@ export class ManagedSession {
       sessionCtx,
       getSkillRoots,
       async (pin) => {
+        await saveHostSkillApproval(opts.kreeyaHome, {
+          repoRealPath,
+          skillId: pin.id,
+          sha256: pin.sha256,
+          source: pin.source,
+          approvedAt: new Date().toISOString(),
+        })
         if (!managedRef) return
         managedRef.state.approvedSkills = skills.getApprovedPins()
         managedRef.state.updatedAt = new Date().toISOString()
@@ -2579,6 +2629,7 @@ export class ManagedSession {
         }
       },
       async (id, reason) => {
+        await revokeHostSkillApproval(opts.kreeyaHome, repoRealPath, id)
         if (!managedRef) return
         managedRef.state.approvedSkills = skills.getApprovedPins()
         managedRef.state.updatedAt = new Date().toISOString()
@@ -2592,6 +2643,27 @@ export class ManagedSession {
       },
       state.approvedSkills,
     )
+
+    if (hostSkillApprovals.length > 0) {
+      await skills.scanAtUserTurn()
+      let restoredAny = false
+      for (const approval of hostSkillApprovals) {
+        const restored = skills.restoreApprovedPin(approval.skillId, approval.sha256)
+        if (restored) {
+          restoredAny = true
+          continue
+        }
+        const pending = skills.getPendingSkills().find((p) => p.id === approval.skillId)
+        if (pending && pending.sha256 !== approval.sha256) {
+          await revokeHostSkillApproval(opts.kreeyaHome, repoRealPath, approval.skillId)
+        }
+      }
+      if (restoredAny) {
+        state.approvedSkills = skills.getApprovedPins()
+        state.updatedAt = new Date().toISOString()
+        await store.writeStateAtomic(state)
+      }
+    }
 
     const instructions = new SessionInstructionsService(sessionCtx, {
       hostGlobalPath: path.join(opts.kreeyaHome, 'AGENTS.md'),
@@ -3964,6 +4036,20 @@ export class ManagedSession {
 
   async enableSkill(skillId: string, expectedSha256: string): Promise<ApprovedSkillPin> {
     return this.skills.enableByUser(skillId, expectedSha256, this.state.turnCount)
+  }
+
+  async revokeSkill(skillId: string): Promise<boolean> {
+    const wasActive = this.skills.getApprovedPins().some((p) => p.id === skillId)
+    const revokedActive = await this.skills.revokeByUser(skillId)
+    const revokedHost = await revokeHostSkillApproval(
+      this.kreeyaHome,
+      await realRepoPath(this.workspace.paths.repoRoot),
+      skillId,
+    )
+    if (revokedActive) {
+      await this.skills.scanAtUserTurn()
+    }
+    return wasActive || revokedActive || revokedHost
   }
 
   async runReviewCycle(

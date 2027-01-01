@@ -199,7 +199,8 @@ describe('Phase 2: Host-Owned Git (real git repos)', () => {
     const s = await client.createSession(repo, 'p2-push')
     await client.slash('p2-push', '/trust')
     await fs.writeFile(path.join(s.worktreePath, 'new-feature.ts'), 'export const a = 1\n', 'utf8')
-    await fs.writeFile(path.join(s.worktreePath, '.env'), 'SECRET=123\n', 'utf8')
+    // Modify .env relative to the user's starting dirty copy so /commit includes it and /push warns on it.
+    await fs.writeFile(path.join(s.worktreePath, '.env'), 'SECRET=123\nSESSION_EDIT=1\n', 'utf8')
     await client.slash('p2-push', '/commit add feature and env')
 
     // 1. Headless (no attached client): must refuse

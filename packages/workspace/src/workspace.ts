@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import { execFile } from 'node:child_process'
 import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { Context, Service } from 'cordis'
@@ -443,6 +444,8 @@ export async function applyWorktreeChanges(opts: {
   targetGitDir?: string
   scratchDir: string
   patchPrefix?: string
+  /** When true, skip blocked git control files (.git, .gitattributes, .gitmodules) instead of reporting conflicts. */
+  skipBlockedControlFiles?: boolean
 }): Promise<ApplyWorktreeChangesResult> {
   const appliedFiles: string[] = []
   const skippedFiles: string[] = []
@@ -531,7 +534,11 @@ export async function applyWorktreeChanges(opts: {
       continue
     }
     if (isBlockedControlFile(normRel)) {
-      conflicts.push(`${rel} (git control file blocked)`)
+      if (opts.skipBlockedControlFiles) {
+        skippedFiles.push(rel)
+      } else {
+        conflicts.push(`${rel} (git control file blocked)`)
+      }
       continue
     }
     const unsafeUntracked = await checkSafeTargetPath(normRel)
@@ -599,7 +606,11 @@ export async function applyWorktreeChanges(opts: {
     const rel = line.slice(tabIdx + 1).trim()
     if (!rel || rel === 'node_modules' || rel.startsWith('node_modules/')) continue
     if (isBlockedControlFile(rel)) {
-      conflicts.push(`${rel} (git control file blocked)`)
+      if (opts.skipBlockedControlFiles) {
+        skippedFiles.push(rel)
+      } else {
+        conflicts.push(`${rel} (git control file blocked)`)
+      }
       continue
     }
     const unsafeTracked = await checkSafeTargetPath(rel)
@@ -730,6 +741,8 @@ export interface SessionWorkspacePaths {
   /** Skill dirs whose on-disk contents differed from git and were moved here instead of deleted. */
   skillDirBackups: Array<{ from: string; to: string }>
   baseSha: string
+  /** Files that differed from HEAD in the user's checkout when the session started. */
+  userDirtyFiles: string[]
   sessionBranch?: string
   baseBranch?: string
   isForeignBranch: boolean
@@ -1014,6 +1027,8 @@ export interface ChildWorktreeHandle {
   parentGitDir: string
   worktreeGitDir: string
   gitViewDir: string
+  /** Baseline snapshot commit SHA capturing the child worktree's starting state (including copied parent edits). */
+  baseSha: string
   cleanup: () => Promise<void>
 }
 
@@ -1026,6 +1041,133 @@ async function isKreeyaScratchWorktree(kreeyaHome: string, worktreePath: string)
   if (!real) return false
   const rel = path.relative(scratchBase, real)
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)
+}
+
+function baselineRefName(sessionId: string): string {
+  return `refs/kreeya/sessions/${sessionId}/base`
+}
+
+async function resolveBaselineRef(
+  worktreeGitDir: string,
+  worktreePath: string,
+  sessionId: string,
+): Promise<string | null> {
+  try {
+    const { stdout } = await runHardenedWorktreeGit(worktreeGitDir, worktreePath, [
+      'rev-parse',
+      '--verify',
+      '--quiet',
+      `${baselineRefName(sessionId)}^{commit}`,
+    ])
+    return stdout.trim() || null
+  } catch {
+    return null
+  }
+}
+
+async function listSnapshotDirtyFiles(
+  worktreeGitDir: string,
+  worktreePath: string,
+  snapshotSha: string,
+): Promise<string[]> {
+  const { stdout: parentOut } = await runHardenedWorktreeGit(worktreeGitDir, worktreePath, [
+    'rev-parse',
+    `${snapshotSha}^`,
+  ])
+  const parent = parentOut.trim()
+  if (!parent) return []
+  // Use NUL-delimited output (`-z`) without trimming so filenames containing newlines
+  // or surrounding whitespace are preserved intact, and propagate diff errors rather
+  // than silently treating them as an empty dirty-file list.
+  const { stdout } = await runHardenedWorktreeGit(worktreeGitDir, worktreePath, [
+    'diff',
+    '--name-only',
+    '--no-renames',
+    '-z',
+    parent,
+    snapshotSha,
+  ])
+  return stdout.split('\0').filter((entry) => entry.length > 0)
+}
+
+async function unstageNodeModulesInIndex(
+  git: (args: string[], env?: NodeJS.ProcessEnv) => Promise<{ stdout: string; stderr: string }>,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  await git(['reset', '-q', '--', 'node_modules'], env).catch(() => {})
+  try {
+    const { stdout } = await git(['diff', '--cached', '--name-only'], env)
+    const nmPaths = stdout
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((p) => p === 'node_modules' || p.endsWith('/node_modules'))
+    if (nmPaths.length > 0) {
+      await git(['reset', '-q', '--', ...nmPaths], env).catch(() => {})
+    }
+  } catch {
+    // Best effort: node_modules is never part of a baseline snapshot.
+  }
+}
+
+async function createBaselineSnapshot(
+  worktreeGitDir: string,
+  worktreePath: string,
+  parentSha: string,
+  refName: string,
+): Promise<string> {
+  const git = (args: string[], env?: NodeJS.ProcessEnv) =>
+    runHardenedWorktreeGit(worktreeGitDir, worktreePath, args, env)
+  const tmpIndex = path.join(os.tmpdir(), `kreeya-base-idx-${crypto.randomUUID().slice(0, 8)}`)
+  const env: NodeJS.ProcessEnv = { GIT_INDEX_FILE: tmpIndex }
+  try {
+    await git(['read-tree', 'HEAD'], env)
+    await git(['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS], env)
+    await unstageNodeModulesInIndex(git, env)
+    const { stdout: treeShaOut } = await git(['write-tree'], env)
+    const treeSha = treeShaOut.trim()
+    const { stdout: commitShaOut } = await git(
+      ['commit-tree', treeSha, '-p', parentSha, '-m', `kreeya baseline ${refName}`],
+      {
+        ...env,
+        GIT_AUTHOR_NAME: 'kreeya',
+        GIT_AUTHOR_EMAIL: 'kreeya@local',
+        GIT_COMMITTER_NAME: 'kreeya',
+        GIT_COMMITTER_EMAIL: 'kreeya@local',
+      },
+    )
+    const commitSha = commitShaOut.trim()
+    await git(['update-ref', refName, commitSha])
+    return commitSha
+  } finally {
+    await fs.rm(tmpIndex, { force: true }).catch(() => {})
+  }
+}
+
+async function copyUncommittedChanges(opts: {
+  sourceWorktreePath: string
+  sourceWorktreeGitDir?: string
+  targetWorktreePath: string
+  targetWorktreeGitDir: string
+  baseSha: string
+  scratchDir: string
+}): Promise<void> {
+  const res = await applyWorktreeChanges({
+    sourceWorktreePath: opts.sourceWorktreePath,
+    sourceWorktreeGitDir: opts.sourceWorktreeGitDir,
+    baseSha: opts.baseSha,
+    targetDir: opts.targetWorktreePath,
+    targetGitDir: opts.targetWorktreeGitDir,
+    scratchDir: opts.scratchDir,
+    patchPrefix: 'baseline',
+    // Leave dirty .gitattributes / .gitmodules out of the writable session worktree
+    // without aborting session startup.
+    skipBlockedControlFiles: true,
+  })
+  if (res.conflicts.length > 0) {
+    throw new Error(
+      `Could not copy uncommitted changes into session worktree: ${res.conflicts.join('; ')}`,
+    )
+  }
 }
 
 export class WorkspaceService extends Service {
@@ -1045,6 +1187,8 @@ export class WorkspaceService extends Service {
       mode: 'root' | 'readonly' | 'isolated-write'
       baseRef?: string
       existingWorktreePath?: string
+      /** Source whose uncommitted changes should be copied into a fresh worktree. */
+      uncommittedSource?: { worktreePath: string; worktreeGitDir?: string }
     },
   ): Promise<WorkspaceService> {
     const scratchRoot = path.join(opts.kreeyaHome, 'scratch', opts.sessionId)
@@ -1073,6 +1217,7 @@ export class WorkspaceService extends Service {
     const readOnly = opts.mode === 'readonly'
     let extraReadPaths: string[] = []
     let sessionBranch: string | undefined
+    let freshWorktree = false
     const baseBranch = opts.baseRef?.trim() || undefined
 
     // Determine main repo's currently checked-out branch so we know if --branch targets a foreign branch
@@ -1132,6 +1277,7 @@ export class WorkspaceService extends Service {
         if (branchExists) {
           await runHardenedGit(opts.repoRoot, ['worktree', 'add', worktreePath, sessionBranch])
         } else {
+          freshWorktree = true
           await runHardenedGit(opts.repoRoot, [
             'worktree',
             'add',
@@ -1142,6 +1288,7 @@ export class WorkspaceService extends Service {
           ])
         }
       } else {
+        freshWorktree = true
         await runHardenedGit(opts.repoRoot, ['worktree', 'add', '--detach', worktreePath, ref])
       }
       extraReadPaths = await hydrateWorktreeExtras(opts.repoRoot, worktreePath)
@@ -1151,11 +1298,62 @@ export class WorkspaceService extends Service {
     const worktreeGitDir = path.resolve(worktreePath, wtGitDirRaw.trim())
     const gitViewDir = path.join(opts.kreeyaHome, 'git-views', opts.sessionId)
     await buildReadOnlyGitView(parentGitDir, gitViewDir)
-    const { stdout: baseShaRaw } = await runHardenedWorktreeGit(worktreeGitDir, worktreePath, [
-      'rev-parse',
-      'HEAD',
-    ])
-    const baseSha = baseShaRaw.trim()
+    let baseSha: string
+    let userDirtyFiles: string[] = []
+    if (readOnly) {
+      const { stdout: baseShaRaw } = await runHardenedWorktreeGit(worktreeGitDir, worktreePath, [
+        'rev-parse',
+        'HEAD',
+      ])
+      baseSha = baseShaRaw.trim()
+    } else if (freshWorktree) {
+      const { stdout: headRaw } = await runHardenedWorktreeGit(worktreeGitDir, worktreePath, [
+        'rev-parse',
+        'HEAD',
+      ])
+      const realHead = headRaw.trim()
+      const source =
+        opts.uncommittedSource ?? (baseBranch ? undefined : { worktreePath: opts.repoRoot })
+      if (source) {
+        const sourceHead = await runHardenedGit(source.worktreePath, ['rev-parse', 'HEAD'])
+          .then((r) => r.stdout.trim())
+          .catch(() => '')
+        if (sourceHead === realHead) {
+          await copyUncommittedChanges({
+            sourceWorktreePath: source.worktreePath,
+            sourceWorktreeGitDir: source.worktreeGitDir,
+            targetWorktreePath: worktreePath,
+            targetWorktreeGitDir: worktreeGitDir,
+            baseSha: realHead,
+            scratchDir: scratchRoot,
+          })
+        }
+      }
+      baseSha = await createBaselineSnapshot(
+        worktreeGitDir,
+        worktreePath,
+        realHead,
+        baselineRefName(opts.sessionId),
+      )
+      userDirtyFiles = await listSnapshotDirtyFiles(worktreeGitDir, worktreePath, baseSha)
+    } else {
+      const existingBaseline = await resolveBaselineRef(
+        worktreeGitDir,
+        worktreePath,
+        opts.sessionId,
+      )
+      if (existingBaseline) {
+        baseSha = existingBaseline
+        userDirtyFiles = await listSnapshotDirtyFiles(worktreeGitDir, worktreePath, baseSha)
+      } else {
+        const { stdout: baseShaRaw } = await runHardenedWorktreeGit(
+          worktreeGitDir,
+          worktreePath,
+          ['rev-parse', 'HEAD'],
+        )
+        baseSha = baseShaRaw.trim()
+      }
+    }
 
     // Build the host-owned skill view from git objects, then keep skill dirs out of
     // any writable Kreeya worktree so sandboxed shells cannot read them on any OS.
@@ -1193,6 +1391,7 @@ export class WorkspaceService extends Service {
       skillDirsHidden,
       skillDirBackups,
       baseSha,
+      userDirtyFiles,
       sessionBranch,
       baseBranch,
       isForeignBranch,
@@ -1222,6 +1421,35 @@ export class WorkspaceService extends Service {
     await runHardenedGit(this.paths.repoRoot, ['worktree', 'add', '--detach', worktreePath, ref])
     const { stdout: wtGitDirRaw } = await runHardenedGit(worktreePath, ['rev-parse', '--git-dir'])
     const worktreeGitDir = path.resolve(worktreePath, wtGitDirRaw.trim())
+    const { stdout: headRaw } = await runHardenedWorktreeGit(worktreeGitDir, worktreePath, [
+      'rev-parse',
+      'HEAD',
+    ])
+    const realHead = headRaw.trim()
+    const parentHead = await runHardenedWorktreeGit(
+      this.paths.worktreeGitDir,
+      this.paths.worktreePath,
+      ['rev-parse', 'HEAD'],
+    )
+      .then((r) => r.stdout.trim())
+      .catch(() => '')
+    if (parentHead === realHead) {
+      await copyUncommittedChanges({
+        sourceWorktreePath: this.paths.worktreePath,
+        sourceWorktreeGitDir: this.paths.worktreeGitDir,
+        targetWorktreePath: worktreePath,
+        targetWorktreeGitDir: worktreeGitDir,
+        baseSha: realHead,
+        scratchDir: scratchRoot,
+      })
+    }
+    const childBaselineRef = baselineRefName(childId)
+    const childBaselineSha = await createBaselineSnapshot(
+      worktreeGitDir,
+      worktreePath,
+      realHead,
+      childBaselineRef,
+    )
     const gitViewDir = path.join(kreeyaHome, 'git-views', childId)
     await buildReadOnlyGitView(this.paths.parentGitDir, gitViewDir)
     await hideSkillDirsInWorktree(
@@ -1237,12 +1465,18 @@ export class WorkspaceService extends Service {
       parentGitDir: this.paths.parentGitDir,
       worktreeGitDir,
       gitViewDir,
+      baseSha: childBaselineSha,
       cleanup: async () => {
         await runHardenedGit(this.paths.repoRoot, [
           'worktree',
           'remove',
           '--force',
           worktreePath,
+        ]).catch(() => {})
+        await runHardenedGit(this.paths.repoRoot, [
+          'update-ref',
+          '-d',
+          childBaselineRef,
         ]).catch(() => {})
         await fs.rm(gitViewDir, { recursive: true, force: true }).catch(() => {})
         await fs.rm(scratchRoot, { recursive: true, force: true }).catch(() => {})
@@ -1260,6 +1494,7 @@ export class WorkspaceService extends Service {
       ]).catch(() => {})
     }
     // Delete session branch kreeya/<session-id> ONLY if it has zero commits of its own
+    let removeBaseline = !this.paths.sessionBranch
     if (this.paths.sessionBranch) {
       try {
         const { stdout } = await runHardenedGit(this.paths.repoRoot, [
@@ -1273,10 +1508,18 @@ export class WorkspaceService extends Service {
             '-D',
             this.paths.sessionBranch,
           ]).catch(() => {})
+          removeBaseline = true
         }
       } catch {
         // Branch already removed or unreachable
       }
+    }
+    if (removeBaseline) {
+      await runHardenedGit(this.paths.repoRoot, [
+        'update-ref',
+        '-d',
+        baselineRefName(this.paths.sessionId),
+      ]).catch(() => {})
     }
     await fs.rm(this.paths.gitViewDir, { recursive: true, force: true }).catch(() => {})
     await removeSkillView(this.paths.skillViewDir)
@@ -1285,14 +1528,6 @@ export class WorkspaceService extends Service {
 }
 
 async function resolveBaseRef(repoOrWorktree: string): Promise<string> {
-  // Capture uncommitted changes via git stash create if dirty
-  const { stdout: statusOut } = await runHardenedGit(repoOrWorktree, ['status', '--porcelain'])
-  if (statusOut.trim().length > 0) {
-    const { stdout: stashSha } = await runHardenedGit(repoOrWorktree, ['stash', 'create'])
-    if (stashSha.trim().length > 0) {
-      return stashSha.trim()
-    }
-  }
   const { stdout: headSha } = await runHardenedGit(repoOrWorktree, ['rev-parse', 'HEAD'])
   return headSha.trim()
 }

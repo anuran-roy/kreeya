@@ -1,5 +1,5 @@
 import { BUILTIN_MODEL_CATALOG } from '@kreeya/llm'
-import { findSlashCommand, PendingSkillSummary, SLASH_COMMANDS } from '@kreeya/protocol'
+import { ApprovedSkillPin, findSlashCommand, PendingSkillSummary, SLASH_COMMANDS } from '@kreeya/protocol'
 import { HistoryEntry } from './history-navigator'
 import { displayWidth, padEndToWidth, wrapTextToWidth } from './layout'
 import { BUILTIN_THEMES } from './theme'
@@ -13,6 +13,7 @@ export interface SuggestionItem {
 
 export interface AutoSuggestContext {
   pendingSkills: PendingSkillSummary[]
+  activeSkills?: ApprovedSkillPin[]
   themes?: string[]
   models?: string[]
   workspaceFiles?: string[]
@@ -92,7 +93,13 @@ export class AutoSuggestEngine {
       const files = ctx.workspaceFiles ?? []
       this.items = this.computeFileSuggestions(prefixBeforeAt, fileQuery, files)
     } else if (input.startsWith('/')) {
-      this.items = this.computeSlashSuggestions(input, themes, models, ctx.pendingSkills)
+      this.items = this.computeSlashSuggestions(
+        input,
+        themes,
+        models,
+        ctx.pendingSkills,
+        ctx.activeSkills ?? [],
+      )
     } else if (input.length >= 2) {
       this.items = this.computeHistorySuggestions(input, ctx.history).slice(0, 8)
     } else {
@@ -110,6 +117,7 @@ export class AutoSuggestEngine {
     themes: string[],
     models: string[],
     pendingSkills: PendingSkillSummary[],
+    activeSkills: ApprovedSkillPin[],
   ): SuggestionItem[] {
     const spaceIdx = input.indexOf(' ')
     if (spaceIdx === -1) {
@@ -156,6 +164,17 @@ export class AutoSuggestEngine {
           value: `/approve ${s.id}`,
           label: `/approve ${s.id}`,
           description: `${s.source} — ${s.description}`,
+          kind: 'arg',
+        }))
+    }
+
+    if (cmd === '/unapprove') {
+      return activeSkills
+        .filter((s) => s.id.toLowerCase().startsWith(argPrefix))
+        .map((s) => ({
+          value: `/unapprove ${s.id}`,
+          label: `/unapprove ${s.id}`,
+          description: `${s.source} — ${s.description ?? 'approved skill'}`,
           kind: 'arg',
         }))
     }

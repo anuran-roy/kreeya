@@ -11,8 +11,13 @@ import {
 import { InstructionEntry } from '@kreeya/instructions'
 import { PolicyDecision, validateSearxngBaseUrl } from '@kreeya/policy'
 import { BrowseBackendId, KreeyaConfig } from '@kreeya/protocol'
-import { ExecResult } from '@kreeya/sandbox-nono'
-import { runHardenedGit, runHardenedWorktreeGit, SKILL_EXCLUDE_PATHSPECS } from '@kreeya/workspace'
+import { ExecResult, reachableSkillDirs } from '@kreeya/sandbox-nono'
+import {
+  hideSkillDirsInWorktree,
+  runHardenedGit,
+  runHardenedWorktreeGit,
+  SKILL_EXCLUDE_PATHSPECS,
+} from '@kreeya/workspace'
 import {
   BrowseRequest,
   formatUntrustedPageBlock,
@@ -56,6 +61,15 @@ function isBlockedSkillPath(relFromWorktree: string): boolean {
     norm === '.agents/skills' ||
     norm.startsWith('.agents/skills/')
   )
+}
+
+/** Same wording as the session-start backup notice shown by the CLI. */
+function formatSkillBackupNotice(backups: ReadonlyArray<{ from: string; to: string }>): string {
+  return [
+    `Moved ${backups.length} skill folder${backups.length === 1 ? '' : 's'} with uncommitted changes out of the session worktree (shells can't read skill folders). Nothing was deleted:`,
+    ...backups.map((b) => `  ${b.from} -> ${b.to}`),
+    'Kreeya uses the committed versions. To use your changes, commit them in the repo and start a new session.',
+  ].join('\n')
 }
 
 export class SessionToolsService extends Service {
@@ -394,19 +408,92 @@ export class SessionToolsService extends Service {
     return stdout
   }
 
-  private async unstageNodeModules(cwd: string): Promise<void> {
-    await this.runWtGit(cwd, ['reset', '-q', '--', 'node_modules']).catch(() => {})
+  private async unstageNodeModules(cwd: string, env?: NodeJS.ProcessEnv): Promise<void> {
+    await this.runWtGit(cwd, ['reset', '-q', '--', 'node_modules'], env).catch(() => {})
     try {
-      const { stdout: staged } = await this.runWtGit(cwd, ['diff', '--cached', '--name-only'])
+      const { stdout: staged } = await this.runWtGit(cwd, ['diff', '--cached', '--name-only'], env)
       const nmPaths = staged
         .split('\n')
         .map((s) => s.trim())
         .filter((p) => p === 'node_modules' || p.endsWith('/node_modules'))
       if (nmPaths.length > 0) {
-        await this.runWtGit(cwd, ['reset', '-q', '--', ...nmPaths]).catch(() => {})
+        await this.runWtGit(cwd, ['reset', '-q', '--', ...nmPaths], env).catch(() => {})
       }
     } catch {
       // Ignore
+    }
+  }
+
+  private async revParseBlob(
+    cwd: string,
+    rev: string,
+    relPath: string,
+  ): Promise<string | null> {
+    try {
+      const { stdout } = await this.runWtGit(cwd, [
+        'rev-parse',
+        '--verify',
+        '--quiet',
+        `${rev}:${relPath}`,
+      ])
+      return stdout.trim() || null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Paths the session should commit: every working-tree change relative to HEAD except files
+   * that still match the user's starting dirty state and have never been committed by the session.
+   */
+  private async sessionCommitPaths(cwd: string): Promise<string[] | null> {
+    const baseSha = this.ctx.workspace.paths.baseSha
+    if (!baseSha) return null
+    const tmpIndex = path.join(
+      os.tmpdir(),
+      `kreeya-commit-idx-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+    )
+    const env: NodeJS.ProcessEnv = { GIT_INDEX_FILE: tmpIndex }
+    try {
+      await this.runWtGit(cwd, ['read-tree', 'HEAD'], env)
+      await this.runWtGit(cwd, ['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS], env)
+      await this.unstageNodeModules(cwd, env)
+      const { stdout: treeShaOut } = await this.runWtGit(cwd, ['write-tree'], env)
+      const workingTreeSha = treeShaOut.trim()
+      const { stdout: changedOut } = await this.runWtGit(cwd, [
+        'diff',
+        '--name-only',
+        '--no-renames',
+        '-z',
+        'HEAD',
+        workingTreeSha,
+      ])
+      const workingChanged = changedOut.split('\0').filter(Boolean)
+      const userDirty = new Set(this.ctx.workspace.paths.userDirtyFiles ?? [])
+      if (userDirty.size === 0) return workingChanged
+
+      const originalHead = await this.runWtGit(cwd, ['rev-parse', `${baseSha}^`])
+        .then((r) => r.stdout.trim())
+        .catch(() => '')
+      const included: string[] = []
+      for (const rel of workingChanged) {
+        if (!userDirty.has(rel)) {
+          included.push(rel)
+          continue
+        }
+        const workingBlob = await this.revParseBlob(cwd, workingTreeSha, rel)
+        const baselineBlob = await this.revParseBlob(cwd, baseSha, rel)
+        const headBlob = await this.revParseBlob(cwd, 'HEAD', rel)
+        const originalHeadBlob = originalHead
+          ? await this.revParseBlob(cwd, originalHead, rel)
+          : null
+        // Untouched user dirty file: still matches the baseline and the session never committed it.
+        if (workingBlob === baselineBlob && headBlob === originalHeadBlob) continue
+        included.push(rel)
+      }
+      return included
+    } finally {
+      await fs.rm(tmpIndex, { force: true }).catch(() => {})
     }
   }
 
@@ -440,8 +527,23 @@ export class SessionToolsService extends Service {
     if (this.opts.readOnly) {
       throw new Error('Mutating git tools are stripped in readonly mode')
     }
-    await this.runWtGit(cwd, ['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS])
-    await this.unstageNodeModules(cwd)
+    const commitPaths = await this.sessionCommitPaths(cwd)
+    if (commitPaths !== null) {
+      // Reset any pre-staged index entries (for example from a snapshot commit) so only the
+      // session's own paths are committed.
+      await this.runWtGit(cwd, ['read-tree', 'HEAD'])
+      if (commitPaths.length > 0) {
+        // Pass GIT_LITERAL_PATHSPECS=1 so filenames containing git pathspec magic
+        // (e.g. `:(glob)**`) are treated strictly as literal paths and cannot stage
+        // untouched user edits outside `commitPaths`.
+        await this.runWtGit(cwd, ['add', '-A', '--', ...commitPaths], {
+          GIT_LITERAL_PATHSPECS: '1',
+        })
+      }
+    } else {
+      await this.runWtGit(cwd, ['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS])
+      await this.unstageNodeModules(cwd)
+    }
 
     // Use the user's configured git name and email from the host repo/global config
     const repoRoot = this.ctx.workspace.paths.repoRoot
@@ -486,7 +588,35 @@ export class SessionToolsService extends Service {
       return { decision }
     }
 
-    const exec = await this.ctx.sandbox.run({
+    const paths = this.ctx.workspace.paths
+    // A command can recreate a skill folder inside a Kreeya-managed worktree. Move it out of
+    // the way before the next command, exactly as session start does. If the move fails we
+    // leave it exposed and sandbox.run refuses to execute (fail closed).
+    let skillBackups: Array<{ from: string; to: string }> = []
+    if (
+      isInsideOrEqual(paths.worktreePath, paths.scratchRoot) &&
+      reachableSkillDirs(paths.worktreePath).length > 0
+    ) {
+      const kreeyaHome = path.dirname(path.dirname(paths.scratchRoot))
+      const backupRoot = path.join(
+        kreeyaHome,
+        'skill-backups',
+        paths.sessionId,
+        String(Date.now()),
+      )
+      try {
+        const hidden = await hideSkillDirsInWorktree(
+          paths.worktreeGitDir,
+          paths.worktreePath,
+          backupRoot,
+        )
+        skillBackups = hidden.backedUp
+      } catch {
+        // Keep refusing: sandbox.run re-checks and will not run while the folder is reachable.
+      }
+    }
+
+    let exec = await this.ctx.sandbox.run({
       sessionId: this.ctx.workspace.paths.sessionId,
       command: req.command,
       scratchRoot: this.ctx.workspace.paths.scratchRoot,
@@ -505,6 +635,14 @@ export class SessionToolsService extends Service {
       maxOutputBytes: cfg.security.maxOutputBytes,
       signal: opts?.signal,
     })
+
+    if (skillBackups.length > 0) {
+      const notice = formatSkillBackupNotice(skillBackups)
+      exec = {
+        ...exec,
+        stderr: `${exec.stderr}${exec.stderr && !exec.stderr.endsWith('\n') ? '\n' : ''}${notice}\n`,
+      }
+    }
 
     if (exec.code !== 0 && /\bgit\s+push\b/.test(req.command)) {
       const hint =
@@ -529,6 +667,11 @@ export class SessionToolsService extends Service {
       trusted?: boolean
       maxResults?: number
       nativeSearchAvailable?: boolean
+      /** When true, every query requires explicit approval even if the host is allowlisted. */
+      requireApproval?: boolean
+      /** Destination binding for an approved retry: if provider/url changed, require fresh approval. */
+      expectedProvider?: string
+      expectedUrl?: string
     },
   ): Promise<NetworkToolResult> {
     const cfg = this.opts.getTurnConfig()
@@ -546,8 +689,24 @@ export class SessionToolsService extends Service {
     }
 
     const providerId = wsCfg.provider
+    if (opts?.expectedProvider && providerId !== opts.expectedProvider) {
+      const reason = `web_search provider changed from "${opts.expectedProvider}" to "${providerId}" while approval was pending`
+      return {
+        text: `[policy:ask] ${reason}`,
+        isError: true,
+        meta: { provider: providerId, decision: 'ask', reason },
+      }
+    }
     if (providerId === 'native') {
       if (opts?.nativeSearchAvailable) {
+        if (opts?.requireApproval && !opts?.approvedByUser) {
+          const reason = 'web_search requires approval for every query'
+          return {
+            text: `[policy:ask] ${reason}`,
+            isError: true,
+            meta: { provider: 'native', decision: 'ask', reason },
+          }
+        }
         return {
           text: 'Native web search is enabled for this model provider; the provider performs searches automatically. No third-party search provider is configured.',
           isError: false,
@@ -625,6 +784,22 @@ export class SessionToolsService extends Service {
         text: `[policy:ask] ${decision.reason}`,
         isError: true,
         meta: { provider: providerId, decision: 'ask', reason: decision.reason, url: request.url, host },
+      }
+    }
+    if (opts?.expectedUrl && request.url !== opts.expectedUrl) {
+      const reason = 'web_search destination URL changed while approval was pending'
+      return {
+        text: `[policy:ask] ${reason}`,
+        isError: true,
+        meta: { provider: providerId, decision: 'ask', reason, url: request.url, host },
+      }
+    }
+    if (decision.action === 'allow' && opts?.requireApproval && !opts?.approvedByUser) {
+      const reason = 'web_search requires approval for every query'
+      return {
+        text: `[policy:ask] ${reason}`,
+        isError: true,
+        meta: { provider: providerId, decision: 'ask', reason, url: request.url, host },
       }
     }
 

@@ -139,6 +139,20 @@ export async function dispatchCliInput(
     }
   }
 
+  if (input.startsWith('/unapprove ')) {
+    const res = await client.slash(sessionId, input)
+    const [state, skills] = await Promise.all([
+      client.getSession(sessionId),
+      client.listSkills(sessionId, false),
+    ])
+    return {
+      output: res.output ?? '',
+      state,
+      activeSkills: state.approvedSkills,
+      pendingSkills: skills.pending,
+    }
+  }
+
   if (input.startsWith('/cycle ')) {
     const rest = input.slice('/cycle '.length).trim()
     const sep = rest.indexOf(' -- ')

@@ -426,6 +426,46 @@ export class SessionSkillsService extends Service {
     return pin
   }
 
+  /**
+   * Restores a host-persisted approval only when the currently discovered skill has the exact
+   * approved SHA-256. The current canonical directory is used so approvals survive new sessions.
+   */
+  restoreApprovedPin(skillId: string, sha256: string): ApprovedSkillPin | null {
+    const existing = this.approved.get(skillId)
+    if (existing) return existing.sha256 === sha256 ? existing : null
+
+    const candidate = this.pending.get(skillId)
+    if (!candidate || candidate.sha256 !== sha256) return null
+
+    const pin: ApprovedSkillPin = {
+      id: candidate.id,
+      canonicalDir: candidate.canonicalDir,
+      sha256: candidate.sha256,
+      source: candidate.source,
+      approvedAtTurn: 0,
+      description: candidate.description,
+      extraFileCount: candidate.extraFileCount,
+    }
+    this.approved.set(skillId, pin)
+    this.pending.delete(skillId)
+    return pin
+  }
+
+  // Invoked ONLY by host CLI/UI over kreeyad.sock, never exposed as an LLM tool
+  async revokeByUser(skillId: string): Promise<boolean> {
+    const pin = this.approved.get(skillId)
+    if (!pin) return false
+    this.approved.delete(skillId)
+    try {
+      await this.revokePin(skillId, 'user_revoked')
+    } catch (err) {
+      // Restore the in-memory pin if persistence failed so session state stays consistent.
+      this.approved.set(skillId, pin)
+      throw err
+    }
+    return true
+  }
+
   // Called by the host-owned load_skill tool; re-verifies SHA-256 on every read
   async readApprovedSkill(skillId: string): Promise<string> {
     const pin = this.approved.get(skillId)

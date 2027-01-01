@@ -120,6 +120,7 @@ export class SettingsModalController {
   activeTab: SettingsTab = 'appearance'
   scope: 'global' | 'repo' = 'global'
   selectedIndex = 0
+  scrollOffset = 0
   readonly availableThemes = Object.keys(BUILTIN_THEMES)
   previewTheme: string
   readonly originalTheme: string
@@ -132,6 +133,7 @@ export class SettingsModalController {
   selectTab(tab: SettingsTab) {
     this.activeTab = tab
     this.selectedIndex = 0
+    this.scrollOffset = 0
   }
 
   nextTab(delta: 1 | -1 = 1) {
@@ -140,9 +142,35 @@ export class SettingsModalController {
     this.selectTab(SETTINGS_TABS[next].id)
   }
 
-  moveSelection(delta: 1 | -1, rowCount: number) {
+  moveSelection(delta: 1 | -1, rowCount: number, maxVisibleRows = 10) {
     if (rowCount <= 0) return
     this.selectedIndex = (this.selectedIndex + delta + rowCount) % rowCount
+    if (this.selectedIndex < this.scrollOffset) {
+      this.scrollOffset = this.selectedIndex
+    } else if (this.selectedIndex >= this.scrollOffset + maxVisibleRows) {
+      this.scrollOffset = this.selectedIndex - maxVisibleRows + 1
+    }
+  }
+
+  ensureSelectionVisible(rowCount: number, maxVisibleRows = 10) {
+    if (rowCount <= 0) {
+      this.selectedIndex = 0
+      this.scrollOffset = 0
+      return
+    }
+    this.selectedIndex = Math.max(0, Math.min(this.selectedIndex, rowCount - 1))
+    if (this.scrollOffset > this.selectedIndex) {
+      this.scrollOffset = this.selectedIndex
+    } else if (this.selectedIndex >= this.scrollOffset + maxVisibleRows) {
+      this.scrollOffset = this.selectedIndex - maxVisibleRows + 1
+    }
+    this.scrollOffset = Math.max(0, Math.min(this.scrollOffset, rowCount - 1))
+  }
+
+  getSelectedRow(data: SettingsModalViewData, maxVisibleRows = 10): SettingsRow | null {
+    const rows = this.getRows(data)
+    this.ensureSelectionVisible(rows.length, maxVisibleRows)
+    return rows[this.selectedIndex] ?? null
   }
 
   cycleThemePreview(direction: 1 | -1): string {
@@ -266,28 +294,30 @@ export class SettingsModalController {
     }
   }
 
-  renderContent(data: SettingsModalViewData, innerWidth = 72): string {
-    const safeWidth = Math.max(40, innerWidth)
+  private renderRowLines(row: SettingsRow, idx: number, safeWidth: number): string[] {
+    const labelCol = Math.min(28, Math.floor(safeWidth * 0.42))
+    const marker = idx === this.selectedIndex ? '▸' : ' '
+    const hint = row.hint ? `  (${row.hint})` : ''
+    // Never truncate the label: pad short labels for alignment, let long ones wrap.
+    const labelText =
+      displayWidth(row.label) <= labelCol ? padEndToWidth(row.label, labelCol) : row.label
+    const line = `${marker} ${labelText} ${row.value}${hint}`
+    return wrapTextToWidth(line, safeWidth, { continuationPrefix: '  ' })
+  }
+
+  private renderChrome(data: SettingsModalViewData, safeWidth: number, rowCount: number) {
     const tabLines = wrapTokensToWidth(
       SETTINGS_TABS.map((t) => (t.id === this.activeTab ? `[${t.label}]` : ` ${t.label} `)),
       safeWidth,
     )
-
-    const rows = this.getRows(data)
-    if (this.selectedIndex >= rows.length) this.selectedIndex = 0
-
-    const labelCol = Math.min(28, Math.floor(safeWidth * 0.42))
-    const rowLines = rows.flatMap((row, idx) => {
-      const marker = idx === this.selectedIndex ? '▸' : ' '
-      const hint = row.hint ? `  (${row.hint})` : ''
-      // Never truncate the label: pad short labels for alignment, let long ones wrap.
-      const labelText =
-        displayWidth(row.label) <= labelCol ? padEndToWidth(row.label, labelCol) : row.label
-      const line = `${marker} ${labelText} ${row.value}${hint}`
-      return wrapTextToWidth(line, safeWidth, { continuationPrefix: '  ' })
-    })
-
     const rule = '─'.repeat(Math.min(safeWidth, 100))
+    const selected = rowCount > 0 ? Math.max(0, Math.min(this.selectedIndex, rowCount - 1)) : 0
+    const positionLines =
+      this.activeTab === 'skills' && rowCount > 0
+        ? wrapTextToWidth(`Skills ${selected + 1}/${rowCount}`, safeWidth, {
+            continuationPrefix: '  ',
+          })
+        : []
     const statusLines = data.statusMessage
       ? wrapTextToWidth(`✓ ${data.statusMessage}`, safeWidth, { continuationPrefix: '  ' })
       : ['']
@@ -296,14 +326,95 @@ export class SettingsModalController {
       safeWidth,
       { continuationPrefix: '  ' },
     )
+    return { tabLines, rule, positionLines, statusLines, footerLines }
+  }
+
+  /** Rows that fit in the modal after accounting for wrapped chrome and row lines. */
+  private computeVisibleWindow(
+    data: SettingsModalViewData,
+    innerWidth: number,
+    innerHeight: number,
+  ): { start: number; count: number; lineBudget: number } {
+    const safeWidth = Math.max(40, innerWidth)
+    const rows = this.getRows(data)
+    if (rows.length === 0) return { start: 0, count: 1, lineBudget: 1 }
+    const chrome = this.renderChrome(data, safeWidth, rows.length)
+    const beforeRows = [...chrome.tabLines, chrome.rule, '', ...chrome.positionLines, '']
+    const afterRows = ['', ...chrome.statusLines, ...chrome.footerLines]
+    const fixedLines =
+      [...beforeRows, 'ROW', ...afterRows].filter(
+        (l, i, arr) => !(l === '' && arr[i - 1] === ''),
+      ).length - 1
+    const lineBudget = Math.max(1, innerHeight - fixedLines)
+
+    let start = Math.max(0, Math.min(this.scrollOffset, rows.length - 1))
+    let count = 0
+    for (let pass = 0; pass < 3; pass++) {
+      let used = 0
+      count = 0
+      for (let i = start; i < rows.length; i++) {
+        const rowLines = this.renderRowLines(rows[i], i, safeWidth)
+        if (used + rowLines.length > lineBudget) {
+          // If even the first row exceeds the budget, include it (capped in renderContent)
+          // so the selected row stays visible without pushing out status/hints.
+          if (count === 0) count = 1
+          break
+        }
+        used += rowLines.length
+        count++
+      }
+      if (this.selectedIndex < start) {
+        start = this.selectedIndex
+        continue
+      }
+      if (this.selectedIndex >= start + count) {
+        start = Math.max(0, this.selectedIndex - count + 1)
+        continue
+      }
+      break
+    }
+    this.scrollOffset = start
+    return { start, count: Math.max(1, count), lineBudget }
+  }
+
+  effectiveMaxVisibleRows(
+    data: SettingsModalViewData,
+    innerWidth: number,
+    innerHeight: number,
+  ): number {
+    return this.computeVisibleWindow(data, innerWidth, innerHeight).count
+  }
+
+  renderContent(
+    data: SettingsModalViewData,
+    innerWidth = 72,
+    maxVisibleRows = 10,
+    maxRowLines?: number,
+  ): string {
+    const safeWidth = Math.max(40, innerWidth)
+    const rows = this.getRows(data)
+    this.ensureSelectionVisible(rows.length, maxVisibleRows)
+    const chrome = this.renderChrome(data, safeWidth, rows.length)
+
+    const start = Math.max(0, Math.min(this.scrollOffset, Math.max(0, rows.length - 1)))
+    const end = Math.min(rows.length, start + maxVisibleRows)
+    let rowLines = rows
+      .slice(start, end)
+      .flatMap((row, i) => this.renderRowLines(row, start + i, safeWidth))
+    if (typeof maxRowLines === 'number' && maxRowLines > 0 && rowLines.length > maxRowLines) {
+      rowLines = rowLines.slice(0, maxRowLines)
+    }
+
     const lines = [
-      ...tabLines,
-      rule,
+      ...chrome.tabLines,
+      chrome.rule,
+      '',
+      ...chrome.positionLines,
       '',
       ...rowLines,
       '',
-      ...statusLines,
-      ...footerLines,
+      ...chrome.statusLines,
+      ...chrome.footerLines,
     ].filter((l, i, arr) => !(l === '' && arr[i - 1] === ''))
 
     return lines.join('\n')

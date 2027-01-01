@@ -40,7 +40,7 @@ import {
   uiTogglePatch,
 } from '@kreeya/protocol'
 import { NonoCliSandbox } from '@kreeya/sandbox-nono'
-import { rehydrateAllSessions } from '@kreeya/session-store'
+import { rehydrateAllSessions, SessionStore } from '@kreeya/session-store'
 import { ReviewCycleRunners, ReviewWorkflowService } from '@kreeya/workflow-review'
 import { applyWorktreeChanges, runHardenedGit, runHardenedWorktreeGit } from '@kreeya/workspace'
 import {
@@ -53,6 +53,7 @@ import { ApprovalBrokerService } from './usability/approval-broker'
 import { AuthStoreService } from './usability/auth-store'
 import { CommandRegistryService, SlashCommandResult } from './usability/command-registry'
 import { HistoryStoreService } from './usability/history-store'
+import { realRepoPath, revokeHostSkillApproval } from './usability/skill-approvals'
 import {
   CheckpointManager,
   CompactionManager,
@@ -1126,6 +1127,7 @@ export class KreeyaDaemon {
           baseSha: session.workspace.paths.baseSha,
           sourceBranch,
           targetBranch,
+          userDirtyFiles: session.workspace.paths.userDirtyFiles,
         })
       } catch (err) {
         return {
@@ -1393,6 +1395,62 @@ export class KreeyaDaemon {
       return {
         kind: 'control',
         output: `Approved skill "${pin.id}" (sha256:${pin.sha256.slice(0, 12)}, source=${pin.source}${extraNote}).`,
+      }
+    })
+
+    reg('unapprove', async (args, session) => {
+      const skillId = args.trim()
+      if (!skillId) {
+        return { kind: 'control', output: 'Usage: /unapprove <skill-id>' }
+      }
+      const targetRepoReal = await realRepoPath(session.workspace.paths.repoRoot)
+      let revokedAny = await session.revokeSkill(skillId)
+      if (!revokedAny) {
+        // Also revoke any host-level grant even if this specific session did not hold a pin.
+        revokedAny = await revokeHostSkillApproval(this.kreeyaHome, targetRepoReal, skillId)
+      }
+
+      // Propagate revocation to every other live session for this repository.
+      for (const other of this.sessions.values()) {
+        if (other.sessionId === session.sessionId) continue
+        const otherRepoReal = await realRepoPath(other.workspace.paths.repoRoot)
+        if (otherRepoReal !== targetRepoReal) continue
+        const otherRevoked = await other.revokeSkill(skillId)
+        if (otherRevoked) {
+          revokedAny = true
+          this.pushToSessionClients(other.sessionId, this.buildUiStateSync(other))
+        }
+      }
+
+      // Propagate revocation to persisted session.json files for this repository so
+      // resuming an older session never reactivates the revoked skill.
+      const sessionsDir = path.join(this.kreeyaHome, 'sessions')
+      const persisted = await rehydrateAllSessions(sessionsDir).catch(() => [])
+      for (const { state: saved } of persisted) {
+        if (this.sessions.has(saved.sessionId)) continue
+        if (!saved.approvedSkills.some((p) => p.id === skillId)) continue
+        const savedRepoReal = await realRepoPath(saved.repoRoot)
+        if (savedRepoReal !== targetRepoReal) continue
+        const store = new SessionStore(this.rootCtx, path.join(sessionsDir, saved.sessionId))
+        saved.approvedSkills = saved.approvedSkills.filter((p) => p.id !== skillId)
+        saved.updatedAt = new Date().toISOString()
+        await store.writeStateAtomic(saved)
+        await store.appendEvent({
+          type: 'skill_revoked',
+          id: skillId,
+          reason: 'user_revoked',
+          ts: saved.updatedAt,
+        })
+        revokedAny = true
+      }
+
+      if (!revokedAny) {
+        return { kind: 'control', output: `Skill "${skillId}" is not approved.` }
+      }
+      this.pushToSessionClients(session.sessionId, this.buildUiStateSync(session))
+      return {
+        kind: 'control',
+        output: `Revoked skill "${skillId}". It is pending approval again if still present.`,
       }
     })
 
