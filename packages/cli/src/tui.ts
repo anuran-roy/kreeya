@@ -1207,7 +1207,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   }
 
   const loadLiveModelsIntoPicker = async (
-    targetProvider?: 'openrouter' | 'openai' | 'anthropic' | 'google-studio' | 'google-vertex' | 'bedrock',
+    targetProvider?: Parameters<ModelPickerController['replaceProviderModels']>[0],
   ) => {
     if (!modelPickerCtrl) return
     modelPickerCtrl.statusMessage = 'Fetching live /models...'

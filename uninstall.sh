@@ -4,6 +4,12 @@ set -euo pipefail
 REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KREEYA_HOME="${KREEYA_HOME:-$HOME/.kreeya}"
 
+# Where install.sh puts its managed checkout, and the marker file it writes
+# there. A directory without the marker is treated as a hand-made clone and is
+# never deleted.
+KREEYA_SRC_DIR="${KREEYA_SRC_DIR:-$HOME/.local/share/kreeya}"
+INSTALLER_MARKER=".kreeya-installer"
+
 log() {
   printf '[kreeya-uninstall] %s\n' "$*"
 }
@@ -33,7 +39,14 @@ for dir in "${BIN_DIRS[@]}"; do
   done
 done
 
-# 3. Remove everything in $KREEYA_HOME except sessions/
+# 3. Remove the browser cache if a previous install provisioned one
+#    (reserved for the future browse() feature; ~150MB Chromium lives here).
+if [[ -d "$KREEYA_HOME/browsers" ]]; then
+  rm -rf "$KREEYA_HOME/browsers"
+  log "Removed browser cache: $KREEYA_HOME/browsers"
+fi
+
+# 4. Remove everything in $KREEYA_HOME except sessions/
 if [[ -d "$KREEYA_HOME" ]]; then
   shopt -s dotglob nullglob
   for entry in "$KREEYA_HOME"/*; do
@@ -50,4 +63,20 @@ else
   log "No $KREEYA_HOME directory found; nothing to clean."
 fi
 
-log "Uninstall complete. Source checkout ($REPO_ROOT) and $KREEYA_HOME/sessions were preserved."
+# 5. Remove the installer-managed checkout created by install.sh, if any.
+#    Only directories carrying the installer marker are touched, so a
+#    hand-made clone is never deleted. The directory this script is running
+#    from is left alone (deleting it mid-run is unsafe).
+if [[ -d "$KREEYA_SRC_DIR" && -f "$KREEYA_SRC_DIR/$INSTALLER_MARKER" ]]; then
+  src_dir_real="$(cd -P "$KREEYA_SRC_DIR" 2>/dev/null && pwd || printf '%s' "$KREEYA_SRC_DIR")"
+  if [[ "$REPO_ROOT" == "$src_dir_real" ]]; then
+    log "This uninstall.sh is running from the installer-managed checkout ($src_dir_real)."
+    log "Leaving it in place; remove it yourself once this script exits:"
+    log "  rm -rf \"$src_dir_real\""
+  else
+    rm -rf "$KREEYA_SRC_DIR"
+    log "Removed installer-managed checkout: $KREEYA_SRC_DIR"
+  fi
+fi
+
+log "Uninstall complete. $KREEYA_HOME/sessions and any source checkout outside $KREEYA_SRC_DIR were preserved."

@@ -57,6 +57,8 @@ interface PendingEntry extends PendingApproval {
 export interface ProjectAllowlistRule {
   tool: string
   prefix: string
+  /** Defaults to 'prefix'. 'host' matches an exact URL host (for network tools). */
+  match?: 'prefix' | 'host'
 }
 
 export interface ProjectAllowlistFile {
@@ -99,9 +101,11 @@ export function loadProjectAllowlist(repoRoot: string): ProjectAllowlistRule[] {
         typeof entry.prefix === 'string' &&
         entry.prefix.trim()
       ) {
+        const match = (entry as { match?: unknown }).match === 'host' ? 'host' : undefined
         rules.push({
           tool: typeof entry.tool === 'string' && entry.tool.trim() ? entry.tool.trim() : 'run_shell',
           prefix: entry.prefix.trim(),
+          ...(match ? { match } : {}),
         })
       }
     }
@@ -111,12 +115,27 @@ export function loadProjectAllowlist(repoRoot: string): ProjectAllowlistRule[] {
   }
 }
 
-export function saveProjectAllowlistRule(repoRoot: string, tool: string, prefix: string): void {
+export function saveProjectAllowlistRule(
+  repoRoot: string,
+  tool: string,
+  prefix: string,
+  match?: 'prefix' | 'host',
+): void {
   const trimmed = prefix.trim()
   if (!trimmed) return
+  const normalizedMatch = match === 'host' ? 'host' : undefined
   const existing = loadProjectAllowlist(repoRoot)
-  if (existing.some((r) => r.tool === tool && r.prefix === trimmed)) return
-  existing.push({ tool, prefix: trimmed })
+  if (
+    existing.some(
+      (r) =>
+        r.tool === tool &&
+        r.prefix === trimmed &&
+        (r.match ?? 'prefix') === (normalizedMatch ?? 'prefix'),
+    )
+  ) {
+    return
+  }
+  existing.push({ tool, prefix: trimmed, ...(normalizedMatch ? { match: normalizedMatch } : {}) })
   existing.sort((a, b) => `${a.tool}:${a.prefix}`.localeCompare(`${b.tool}:${b.prefix}`))
   const filePath = path.join(repoRoot, PROJECT_ALLOWLIST_REL_PATH)
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
@@ -125,6 +144,18 @@ export function saveProjectAllowlistRule(repoRoot: string, tool: string, prefix:
     commands: existing,
   }
   fs.writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
+}
+
+function ruleMatches(rule: ProjectAllowlistRule, tool: string, command: string): boolean {
+  if (rule.tool !== tool) return false
+  if ((rule.match ?? 'prefix') === 'host') {
+    try {
+      return new URL(command).host === rule.prefix
+    } catch {
+      return false
+    }
+  }
+  return commandMatchesPrefix(command, rule.prefix)
 }
 
 export class ApprovalBrokerService extends Service {
@@ -153,12 +184,12 @@ export class ApprovalBrokerService extends Service {
     opts?: { repoRoot?: string; isRepoTrusted?: boolean },
   ): boolean {
     const grants = this.sessionGrants.get(sessionId) ?? []
-    if (grants.some((g) => g.tool === tool && commandMatchesPrefix(command, g.prefix))) {
+    if (grants.some((g) => ruleMatches(g, tool, command))) {
       return true
     }
     if (opts?.repoRoot && opts.isRepoTrusted) {
       const projectRules = loadProjectAllowlist(opts.repoRoot)
-      if (projectRules.some((r) => r.tool === tool && commandMatchesPrefix(command, r.prefix))) {
+      if (projectRules.some((r) => ruleMatches(r, tool, command))) {
         return true
       }
     }
@@ -259,13 +290,31 @@ export class ApprovalBrokerService extends Service {
             list = []
             this.sessionGrants.set(params.sessionId, list)
           }
-          const prefix = params.command.trim()
-          if (!list.some((g) => g.tool === params.tool && g.prefix === prefix)) {
-            list.push({ tool: params.tool, prefix })
+          // Network tools are granted per exact host, not per URL prefix: URLs carry query
+          // strings with '&' which commandMatchesPrefix deliberately rejects.
+          let prefix = params.command.trim()
+          let match: 'prefix' | 'host' = 'prefix'
+          if (params.tool === 'web_search' || params.tool === 'browse') {
+            try {
+              prefix = new URL(params.command).host
+              match = 'host'
+            } catch {
+              // Fall back to prefix matching if the command is not a URL.
+            }
+          }
+          if (
+            !list.some(
+              (g) =>
+                g.tool === params.tool &&
+                g.prefix === prefix &&
+                (g.match ?? 'prefix') === match,
+            )
+          ) {
+            list.push({ tool: params.tool, prefix, ...(match === 'host' ? { match } : {}) })
           }
           if (params.repoRoot && params.isRepoTrusted) {
             try {
-              saveProjectAllowlistRule(params.repoRoot, params.tool, prefix)
+              saveProjectAllowlistRule(params.repoRoot, params.tool, prefix, match)
             } catch {
               // Non-fatal if repoRoot is read-only
             }

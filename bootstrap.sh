@@ -4,6 +4,11 @@ set -euo pipefail
 REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KREEYA_HOME="${KREEYA_HOME:-$HOME/.kreeya}"
 
+# Reserved hook: a future browse() feature may need a ~150MB Chromium binary.
+# Default OFF in this wave; nothing downloads a browser yet. install.sh passes
+# this through, and uninstall.sh removes $KREEYA_HOME/browsers if present.
+KREEYA_INSTALL_BROWSER="${KREEYA_INSTALL_BROWSER:-0}"
+
 log() {
   printf '[kreeya-bootstrap] %s\n' "$*"
 }
@@ -83,6 +88,16 @@ log "Installing workspace dependencies with pnpm..."
 # 4. Initialize host-only ~/.kreeya directory layout (mode 0700)
 log "Initializing $KREEYA_HOME..."
 mkdir -p -m 0700 "$KREEYA_HOME" "$KREEYA_HOME/run" "$KREEYA_HOME/sessions" "$KREEYA_HOME/scratch" "$KREEYA_HOME/skills"
+
+# Browser provisioning hook for browse() (off by default). browse() is opt-in
+# (tools.browse.enabled) and its default backend is Playwright/Chromium, whose
+# ~150MB browser binary is installed separately with
+#   pnpm add playwright && pnpm exec playwright install chromium
+# so this script only provisions the directory and never downloads anything.
+if [[ "$KREEYA_INSTALL_BROWSER" != "0" ]]; then
+  log "KREEYA_INSTALL_BROWSER=$KREEYA_INSTALL_BROWSER: creating $KREEYA_HOME/browsers. The Chromium binary itself is not downloaded here — install it with 'pnpm add playwright && pnpm exec playwright install chromium' before enabling tools.browse."
+  mkdir -p -m 0700 "$KREEYA_HOME/browsers"
+fi
 
 if [[ ! -f "$KREEYA_HOME/config.json" ]]; then
   cat >"$KREEYA_HOME/config.json" <<'EOF'

@@ -281,7 +281,22 @@ export class KreeyaIpcClient {
   }
 
   listModels(
-    provider?: 'openrouter' | 'openai' | 'anthropic' | 'google-studio' | 'google-vertex' | 'bedrock',
+    provider?:
+      | 'openrouter'
+      | 'openai'
+      | 'anthropic'
+      | 'google-studio'
+      | 'google-vertex'
+      | 'bedrock'
+      | 'openai-compatible'
+      | 'azure-openai'
+      | 'mistral'
+      | 'groq'
+      | 'deepseek'
+      | 'xai'
+      | 'ollama'
+      | 'lm-studio'
+      | 'vllm',
     refresh = false,
   ): Promise<{
     providers: Array<{ id: string; label: string }>

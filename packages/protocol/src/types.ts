@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { WebToolsConfigSchema } from './web-tools'
 
 export const DEFAULT_PACKAGE_REGISTRY_DOMAINS = [
   'registry.npmjs.org',
@@ -84,6 +85,7 @@ export const KreeyaConfigSchema = z.object({
       plugins: z.array(z.string()).default([]),
     })
     .default({}),
+  tools: WebToolsConfigSchema.default({}),
 })
 
 export type KreeyaConfig = z.infer<typeof KreeyaConfigSchema>

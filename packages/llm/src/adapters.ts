@@ -217,6 +217,16 @@ export function buildAnthropicPayload(req: LlmRequest, stream = true): Record<st
       ? { cache_control: { type: 'ephemeral' } }
       : {}),
   }))
+  const nativeToolDefs = req.nativeSearch?.enabled
+    ? [
+        {
+          type: 'web_search_20250305',
+          name: 'web_search',
+          ...(req.nativeSearch.maxUses ? { max_uses: req.nativeSearch.maxUses } : {}),
+        },
+      ]
+    : []
+  const allToolDefs = [...toolDefs, ...nativeToolDefs]
 
   return {
     model: req.model.id.startsWith('anthropic/')
@@ -230,7 +240,7 @@ export function buildAnthropicPayload(req: LlmRequest, stream = true): Record<st
     ...(enableThinking
       ? { thinking: { type: 'enabled', budget_tokens: thinkingBudgets[req.thinkingLevel!] ?? 4096 } }
       : {}),
-    ...(toolDefs.length > 0 ? { tools: toolDefs } : {}),
+    ...(allToolDefs.length > 0 ? { tools: allToolDefs } : {}),
   }
 }
 
@@ -248,6 +258,19 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     const modelName = req.model.id.startsWith(prefix) ? req.model.id.slice(prefix.length) : req.model.id
     const isOpenAiReasoning =
       this.id === 'openai' && /(^|\/)(o1|o3|o4|gpt-5)(-|$)/i.test(modelName)
+    const openAiTools: Array<Record<string, unknown>> = req.tools.map((t) => ({
+      type: 'function',
+      function: {
+        name: t.name,
+        description: t.description,
+        parameters: t.inputSchema,
+      },
+    }))
+    // Chat Completions does not accept the Responses-API `web_search_preview` tool type in
+    // `tools` (only `function`/`custom`). Native web search on this endpoint is the
+    // top-level `web_search_options` field, and only the `*-search-preview` models support
+    // it. For every other model we simply do not inject anything.
+    const supportsOpenAiWebSearch = /search-preview/i.test(modelName)
 
     const res = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
@@ -265,18 +288,8 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         stream_options: { include_usage: true },
         ...(this.id === 'openrouter' ? { usage: { include: true } } : {}),
         messages: buildOpenAiMessages(req),
-        ...(req.tools.length > 0
-          ? {
-              tools: req.tools.map((t) => ({
-                type: 'function',
-                function: {
-                  name: t.name,
-                  description: t.description,
-                  parameters: t.inputSchema,
-                },
-              })),
-            }
-          : {}),
+        ...(req.nativeSearch?.enabled && supportsOpenAiWebSearch ? { web_search_options: {} } : {}),
+        ...(openAiTools.length > 0 ? { tools: openAiTools } : {}),
       }),
     })
 
@@ -729,22 +742,24 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
       ? `${req.systemPrefix}\n\n${req.tailContext}`
       : req.systemPrefix
 
+    const googleTools: Array<Record<string, unknown>> = []
+    if (req.tools.length > 0) {
+      googleTools.push({
+        functionDeclarations: req.tools.map((t) => ({
+          name: t.name,
+          description: t.description,
+          parameters: t.inputSchema,
+        })),
+      })
+    }
+    if (req.nativeSearch?.enabled) {
+      googleTools.push({ google_search: {} })
+    }
+
     const payload = {
       ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
       contents,
-      ...(req.tools.length > 0
-        ? {
-            tools: [
-              {
-                functionDeclarations: req.tools.map((t) => ({
-                  name: t.name,
-                  description: t.description,
-                  parameters: t.inputSchema,
-                })),
-              },
-            ],
-          }
-        : {}),
+      ...(googleTools.length > 0 ? { tools: googleTools } : {}),
       generationConfig: {
         temperature: req.temperature ?? 0.2,
         maxOutputTokens: req.model.maxOutputTokens,
@@ -938,13 +953,17 @@ export function buildBedrockConversePayload(req: LlmRequest): Record<string, unk
     }
   }
 
+  // Bedrock Converse rejects empty text blocks with a ValidationException. Keep the turn
+  // structure but substitute a non-empty placeholder when a message/tool result is empty.
+  const nonEmptyText = (value: string) => (value.trim().length > 0 ? value : '(empty)')
+
   for (const msg of safe) {
     if (msg.role === 'user') {
       const text =
         typeof msg.content === 'string'
           ? msg.content
           : msg.content.map((c) => c.text).join('\n')
-      pushMsg('user', [{ text }])
+      pushMsg('user', [{ text: nonEmptyText(text) }])
     } else if (msg.role === 'assistant') {
       const blocks: Array<Record<string, unknown>> = []
       for (const b of msg.content) {
@@ -976,7 +995,7 @@ export function buildBedrockConversePayload(req: LlmRequest): Record<string, unk
         {
           toolResult: {
             toolUseId: msg.toolCallId,
-            content: [{ text: msg.output }],
+            content: [{ text: nonEmptyText(msg.output) }],
             status: msg.isError ? 'error' : 'success',
           },
         },
@@ -984,18 +1003,46 @@ export function buildBedrockConversePayload(req: LlmRequest): Record<string, unk
     }
   }
 
-  const system: Array<{ text: string }> = [{ text: req.systemPrefix }]
-  if (req.tailContext) {
+  // Omit empty system blocks: Bedrock rejects `system: [{ text: '' }]`.
+  const system: Array<{ text: string }> = []
+  if (req.systemPrefix.trim().length > 0) {
+    system.push({ text: req.systemPrefix })
+  }
+  if (req.tailContext && req.tailContext.trim().length > 0) {
     system.push({ text: req.tailContext })
   }
 
+  const thinkingBudgets: Record<string, number> = { low: 2048, medium: 6144, high: 12288 }
+  const enableThinking = Boolean(
+    req.model.supportsThinking && req.thinkingLevel && req.thinkingLevel !== 'off',
+  )
+  const isClaude = /claude/i.test(req.model.id)
+  const maxTokens = req.model.maxOutputTokens
+  let thinkingBudget = enableThinking ? (thinkingBudgets[req.thinkingLevel!] ?? 4096) : 0
+  if (enableThinking && isClaude) {
+    // Bedrock requires maxTokens > budget_tokens and budget_tokens >= 1024.
+    thinkingBudget = Math.min(thinkingBudget, Math.max(1024, maxTokens - 1024))
+  }
+  const thinkingEnabled =
+    enableThinking && isClaude && thinkingBudget >= 1024 && maxTokens > thinkingBudget
+
   const payload: Record<string, unknown> = {
-    system,
     messages,
     inferenceConfig: {
-      maxTokens: req.model.maxOutputTokens,
-      temperature: req.temperature ?? 0.2,
+      maxTokens,
+      // Claude extended thinking requires temperature=1.
+      temperature: thinkingEnabled ? 1 : (req.temperature ?? 0.2),
     },
+  }
+
+  if (system.length > 0) {
+    payload.system = system
+  }
+
+  if (thinkingEnabled) {
+    payload.additionalModelRequestFields = {
+      thinking: { type: 'enabled', budget_tokens: thinkingBudget },
+    }
   }
 
   if (req.tools.length > 0) {
@@ -1042,8 +1089,11 @@ export async function* readAwsEventStream(
         const headersLength = view.getUint32(4, false)
         if (totalLength < 16 || buf.length < totalLength) break
 
-        // Parse event headers to extract `:event-type`
+        // Parse event headers to extract `:event-type` (and exception metadata, which
+        // Bedrock uses for in-stream errors such as throttlingException).
         let eventType = ''
+        let exceptionType = ''
+        let messageType = ''
         let pos = 12
         const headersEnd = 12 + headersLength
         while (pos < headersEnd && pos < totalLength - 4) {
@@ -1060,6 +1110,8 @@ export async function* readAwsEventStream(
             const val = decoder.decode(buf.subarray(pos, pos + valLen))
             pos += valLen
             if (name === ':event-type') eventType = val
+            else if (name === ':exception-type') exceptionType = val
+            else if (name === ':message-type') messageType = val
           } else if (valType === 6) {
             // Byte array: uint16 length + bytes
             const valLen = view.getUint16(pos, false)
@@ -1080,6 +1132,9 @@ export async function* readAwsEventStream(
             break
           }
         }
+
+        if (!eventType && exceptionType) eventType = exceptionType
+        if (!eventType && messageType === 'exception') eventType = 'exception'
 
         const payloadBytes = buf.subarray(headersEnd, totalLength - 4)
         buf = buf.subarray(totalLength)
@@ -1116,9 +1171,16 @@ export class BedrockConverseAdapter implements ProviderAdapter {
       )
     }
 
-    const region = resolveBedrockRegion()
+    const region = resolveBedrockRegion() || 'us-east-1'
     const defaultBase = `https://bedrock-runtime.${region}.amazonaws.com`
-    const baseUrl = (req.model.baseUrl ?? defaultBase).replace(/\/$/, '')
+    const configuredBase = req.model.baseUrl?.replace(/\/$/, '')
+    // Built-in catalog entries hardcode us-east-1. If the user has not overridden the base URL
+    // (or left the catalog default in place), honour AWS_REGION instead of pinning to us-east-1.
+    const catalogDefault = 'https://bedrock-runtime.us-east-1.amazonaws.com'
+    const baseUrl =
+      configuredBase && !(configuredBase === catalogDefault && region !== 'us-east-1')
+        ? configuredBase
+        : defaultBase
     const modelName = req.model.id.startsWith('bedrock/')
       ? req.model.id.slice('bedrock/'.length)
       : req.model.id
@@ -1146,6 +1208,23 @@ export class BedrockConverseAdapter implements ProviderAdapter {
       const reasoningBlocks = new Map<number, { text: string; signature: string }>()
 
       for await (const { eventType, payload } of readAwsEventStream(res.body)) {
+        // Bedrock can report throttling/validation/model errors as in-stream exception frames.
+        // Previously these were silently ignored and the turn ended as if it had succeeded.
+        if (eventType.endsWith('Exception') || eventType === 'exception') {
+          const message =
+            typeof payload.message === 'string' && payload.message
+              ? payload.message
+              : eventType
+          const status =
+            eventType === 'throttlingException'
+              ? 429
+              : eventType === 'serviceUnavailableException'
+                ? 503
+                : eventType === 'accessDeniedException'
+                  ? 403
+                  : 400
+          throw classifyLlmHttpError(status, message)
+        }
         const idx = typeof payload.contentBlockIndex === 'number' ? payload.contentBlockIndex : 0
         if (eventType === 'contentBlockStart') {
           const start = payload.start as { toolUse?: { toolUseId?: string; name?: string } } | undefined
@@ -1179,8 +1258,13 @@ export class BedrockConverseAdapter implements ProviderAdapter {
             yield { type: 'text_delta', text: delta.text }
           }
           if (delta?.toolUse?.input) {
-            const tb = toolBlocks.get(idx)
-            if (tb) tb.partialJson += delta.toolUse.input
+            const tb = toolBlocks.get(idx) ?? {
+              id: `bedrock_tool_${idx}`,
+              name: '',
+              partialJson: '',
+            }
+            tb.partialJson += delta.toolUse.input
+            toolBlocks.set(idx, tb)
           }
         } else if (eventType === 'contentBlockStop') {
           const rb = reasoningBlocks.get(idx)

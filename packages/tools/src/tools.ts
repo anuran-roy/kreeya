@@ -2,11 +2,26 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { Context, Service } from 'cordis'
+import {
+  BrowseAuthorizeNavigation,
+  BrowseBackend,
+  BrowsePage,
+  createBrowseBackend,
+} from '@kreeya/browser'
 import { InstructionEntry } from '@kreeya/instructions'
-import { PolicyDecision } from '@kreeya/policy'
-import { KreeyaConfig } from '@kreeya/protocol'
+import { PolicyDecision, validateSearxngBaseUrl } from '@kreeya/policy'
+import { BrowseBackendId, KreeyaConfig } from '@kreeya/protocol'
 import { ExecResult } from '@kreeya/sandbox-nono'
 import { runHardenedGit, runHardenedWorktreeGit, SKILL_EXCLUDE_PATHSPECS } from '@kreeya/workspace'
+import {
+  BrowseRequest,
+  formatUntrustedPageBlock,
+  getWebSearchProvider,
+  NETWORK_TOOL_NAMES,
+  NetworkToolName,
+  NetworkToolResult,
+  truncateWithNotice,
+} from './network-tools'
 
 declare module 'cordis' {
   interface Context {
@@ -46,6 +61,10 @@ function isBlockedSkillPath(relFromWorktree: string): boolean {
 export class SessionToolsService extends Service {
   static readonly inject = ['execPolicy', 'sandbox', 'workspace'] as const
   private readonly loadedSkillIds = new Set<string>()
+  /** browse(): lazily created driver + the single page it currently has open. */
+  private browseBackend: BrowseBackend | null = null
+  private browseBackendId: BrowseBackendId | null = null
+  private browsePage: BrowsePage | null = null
 
   constructor(
     ctx: Context,
@@ -53,15 +72,30 @@ export class SessionToolsService extends Service {
       readOnly: boolean
       getTurnConfig: () => KreeyaConfig
       onLazyInstructions?: (entries: InstructionEntry[]) => void
+      resolveSecret?: (authRef: string) => Promise<string | undefined>
+      /** Test seam: override how the browse() driver is constructed. */
+      createBrowseBackend?: (id: BrowseBackendId) => BrowseBackend
     },
   ) {
     super(ctx, 'tools')
+    // Tear the browser down with the session so no headless Chromium outlives it.
+    this.ctx.effect(() => () => {
+      void this.closeBrowse()
+    })
+  }
+
+  private isNetworkToolEnabled(name: NetworkToolName): boolean {
+    const cfg = this.opts.getTurnConfig()
+    if (name === 'web_search') return cfg.tools.webSearch.enabled
+    if (name === 'browse') return cfg.tools.browse.enabled
+    return false
   }
 
   get availableToolNames(): string[] {
     const base = ['read', 'grep', 'glob', 'load_skill', 'shell', 'gitStatus', 'gitDiff', 'gitHeadSha']
-    if (this.opts.readOnly) return base
-    return [...base, 'edit', 'writeFile', 'gitSnapshotCommit', 'gitCommit']
+    const network = NETWORK_TOOL_NAMES.filter((n) => this.isNetworkToolEnabled(n))
+    if (this.opts.readOnly) return [...base, ...network]
+    return [...base, ...network, 'edit', 'writeFile', 'gitSnapshotCommit', 'gitCommit']
   }
 
   private async resolveExistingAncestorRealpath(target: string): Promise<string> {
@@ -486,6 +520,497 @@ export class SessionToolsService extends Service {
 
     return { decision, exec }
   }
+
+  async webSearch(
+    query: string,
+    opts?: {
+      signal?: AbortSignal
+      approvedByUser?: boolean
+      trusted?: boolean
+      maxResults?: number
+      nativeSearchAvailable?: boolean
+    },
+  ): Promise<NetworkToolResult> {
+    const cfg = this.opts.getTurnConfig()
+    const wsCfg = cfg.tools.webSearch
+    if (!wsCfg.enabled) {
+      return {
+        text: 'Web search is disabled in config (tools.webSearch.enabled=false).',
+        isError: true,
+        meta: { decision: 'deny', reason: 'web search disabled' },
+      }
+    }
+    const trimmedQuery = query.trim()
+    if (!trimmedQuery) {
+      return { text: 'web_search requires a non-empty query.', isError: true }
+    }
+
+    const providerId = wsCfg.provider
+    if (providerId === 'native') {
+      if (opts?.nativeSearchAvailable) {
+        return {
+          text: 'Native web search is enabled for this model provider; the provider performs searches automatically. No third-party search provider is configured.',
+          isError: false,
+          meta: { provider: 'native', decision: 'allow' },
+        }
+      }
+      return {
+        text: 'Web search is not configured. Set tools.webSearch.provider to "brave", "tavily", "exa", or "searxng" (and configure the API key), or use a model provider with native search (Anthropic, OpenAI, Gemini).',
+        isError: true,
+        meta: { provider: 'native', decision: 'deny', reason: 'not configured' },
+      }
+    }
+
+    const provider = getWebSearchProvider(providerId)
+    if (!provider) {
+      return { text: `Unknown web search provider: ${providerId}`, isError: true }
+    }
+
+    let apiKey: string | undefined
+    if (provider.requiresApiKey) {
+      apiKey = await this.resolveSearchApiKey(providerId)
+      if (!apiKey) {
+        return {
+          text: `Web search provider "${providerId}" is not configured: set ${providerId.toUpperCase()}_API_KEY or store the key in ~/.kreeya/auth.json.`,
+          isError: true,
+          meta: { provider: providerId, decision: 'deny', reason: 'missing api key' },
+        }
+      }
+    }
+
+    let baseUrl: string | undefined
+    if (providerId === 'searxng') {
+      if (!wsCfg.searxngBaseUrl) {
+        return {
+          text: 'Web search provider "searxng" is not configured: set tools.webSearch.searxngBaseUrl.',
+          isError: true,
+          meta: { provider: providerId, decision: 'deny', reason: 'missing searxngBaseUrl' },
+        }
+      }
+      const validated = validateSearxngBaseUrl(wsCfg.searxngBaseUrl)
+      if (!validated.ok) {
+        return {
+          text: `Invalid tools.webSearch.searxngBaseUrl: ${validated.reason}`,
+          isError: true,
+          meta: { provider: providerId, decision: 'deny', reason: validated.reason },
+        }
+      }
+      baseUrl = validated.url.toString().replace(/\/$/, '')
+    }
+
+    const maxResults = Math.max(1, Math.min(opts?.maxResults ?? wsCfg.maxResults, 20))
+    const request = provider.buildRequest({ query: trimmedQuery, maxResults, apiKey, baseUrl })
+    let host: string
+    try {
+      host = new URL(request.url).host
+    } catch {
+      return { text: `Invalid search request URL: ${request.url}`, isError: true }
+    }
+
+    // Every outbound request goes through the network policy (and the fail-closed exec gate).
+    const decision = this.ctx.execPolicy.evaluateNetwork({
+      tool: 'web_search',
+      url: request.url,
+      host,
+    })
+    if (decision.action === 'deny') {
+      return {
+        text: `[policy:deny] ${decision.reason}`,
+        isError: true,
+        meta: { provider: providerId, decision: 'deny', reason: decision.reason, url: request.url, host },
+      }
+    }
+    if (decision.action === 'ask' && !opts?.approvedByUser) {
+      return {
+        text: `[policy:ask] ${decision.reason}`,
+        isError: true,
+        meta: { provider: providerId, decision: 'ask', reason: decision.reason, url: request.url, host },
+      }
+    }
+
+    const timeoutMs = wsCfg.timeoutMs
+    const controller = new AbortController()
+    const onAbort = () => controller.abort(opts?.signal?.reason)
+    if (opts?.signal) {
+      if (opts.signal.aborted) controller.abort(opts.signal.reason)
+      else opts.signal.addEventListener('abort', onAbort, { once: true })
+    }
+    const timer = setTimeout(
+      () => controller.abort(new Error(`web search timed out after ${timeoutMs}ms`)),
+      timeoutMs,
+    )
+    timer.unref?.()
+
+    try {
+      const res = await fetch(request.url, { ...request.init, signal: controller.signal })
+      if (!res.ok) {
+        const body = await res.text().catch(() => '')
+        return {
+          text: `Web search provider "${providerId}" returned HTTP ${res.status}: ${body.slice(0, 300)}`,
+          isError: true,
+          meta: { provider: providerId, decision: 'allow', url: request.url, host },
+        }
+      }
+      const payload = await res.json()
+      const results = provider.parseResponse(payload).slice(0, maxResults)
+      if (results.length === 0) {
+        return {
+          text: `No web results for "${trimmedQuery}".`,
+          isError: false,
+          meta: { provider: providerId, decision: 'allow', url: request.url, host, results: [] },
+        }
+      }
+      const formatted = results
+        .map((r, i) => `${i + 1}. ${r.title}\n   ${r.url}\n   ${r.snippet}`)
+        .join('\n\n')
+      return {
+        text: truncateWithNotice(formatted, wsCfg.maxTotalChars),
+        isError: false,
+        meta: { provider: providerId, decision: 'allow', url: request.url, host, results },
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return {
+        text: `Web search failed: ${msg}`,
+        isError: true,
+        meta: { provider: providerId, decision: 'allow', url: request.url, host },
+      }
+    } finally {
+      clearTimeout(timer)
+      opts?.signal?.removeEventListener('abort', onAbort)
+    }
+  }
+
+  /** Tear down the browse() driver and any open page. Idempotent. */
+  async closeBrowse(): Promise<void> {
+    const page = this.browsePage
+    this.browsePage = null
+    if (page) await page.close().catch(() => {})
+    const backend = this.browseBackend
+    this.browseBackend = null
+    this.browseBackendId = null
+    if (backend) await backend.close().catch(() => {})
+  }
+
+  private ensureBrowseBackend(id: BrowseBackendId): BrowseBackend {
+    if (this.browseBackend && this.browseBackendId === id) return this.browseBackend
+    if (this.browseBackend) {
+      void this.browseBackend.close().catch(() => {})
+      this.browseBackend = null
+      this.browsePage = null
+    }
+    const factory = this.opts.createBrowseBackend ?? ((bid: BrowseBackendId) => createBrowseBackend(bid))
+    this.browseBackend = factory(id)
+    this.browseBackendId = id
+    return this.browseBackend
+  }
+
+  /**
+   * `browse()` — roadmap feature #40.
+   *
+   * Read vs act split:
+   *   - `read` may be auto-approved for an allowlisted host (the network policy returns
+   *     `allow`, so no prompt is needed).
+   *   - `click` / `type` ALWAYS require a fresh approval (`approvedByUser: true`). They are
+   *     never satisfied by an allow-session grant, even on an allowlisted host.
+   *
+   * Egress: every request the page makes — the initial document, redirect hops, and
+   * sub-resource loads — is handed to `authorizeNavigation`, which calls
+   * `execPolicy.evaluateNetwork({ tool: 'browse', ... })`. There is no out-of-band fetch
+   * path. Sub-resources and redirects must be on the allowlist; only the exact URL the user
+   * approved may be reached on an `ask` decision.
+   */
+  async browse(
+    req: BrowseRequest,
+    opts?: { signal?: AbortSignal; approvedByUser?: boolean; trusted?: boolean },
+  ): Promise<NetworkToolResult> {
+    const cfg = this.opts.getTurnConfig()
+    const bCfg = cfg.tools.browse
+    if (!bCfg.enabled) {
+      return {
+        text: 'browse is disabled in config (tools.browse.enabled=false).',
+        isError: true,
+        meta: { decision: 'deny', reason: 'browse disabled', action: req.action },
+      }
+    }
+
+    const action = req.action
+    if (action !== 'read' && action !== 'click' && action !== 'type') {
+      return {
+        text: `Unknown browse action: ${String(action)}. Use "read", "click", or "type".`,
+        isError: true,
+        meta: { decision: 'deny', reason: 'unknown action' },
+      }
+    }
+
+    // ---- act surface: always a fresh approval, never an allow-session grant ----------
+    if (action !== 'read' && opts?.approvedByUser !== true) {
+      const reason = `browse action "${action}" always requires fresh user approval (never covered by an allow-session grant)`
+      return {
+        text: `[policy:ask] ${reason}`,
+        isError: true,
+        meta: { decision: 'ask', reason, action, url: this.browsePage?.url },
+      }
+    }
+
+    if (action === 'click' || action === 'type') {
+      const selector = (req.selector ?? '').trim()
+      if (!selector) {
+        return {
+          text: `browse action "${action}" requires a non-empty selector.`,
+          isError: true,
+          meta: { decision: 'deny', reason: 'missing selector', action },
+        }
+      }
+      if (action === 'type' && typeof req.text !== 'string') {
+        return {
+          text: 'browse action "type" requires a text value.',
+          isError: true,
+          meta: { decision: 'deny', reason: 'missing text', action },
+        }
+      }
+      const page = this.browsePage
+      if (!page) {
+        return {
+          text: `No page is open. Call browse with action "read" and a url first.`,
+          isError: true,
+          meta: { decision: 'deny', reason: 'no open page', action },
+        }
+      }
+      // Defense in depth: re-check the current page against the policy before acting on it
+      // (a hardDeny rule may have been added since the page was opened).
+      const currentUrl = page.url
+      const currentHost = safeHost(currentUrl)
+      if (currentHost) {
+        const recheck = this.ctx.execPolicy.evaluateNetwork({
+          tool: 'browse',
+          url: currentUrl,
+          host: currentHost,
+        })
+        if (recheck.action === 'deny') {
+          return {
+            text: `[policy:deny] ${recheck.reason}`,
+            isError: true,
+            meta: { decision: 'deny', reason: recheck.reason, action, url: currentUrl, host: currentHost },
+          }
+        }
+      }
+      try {
+        if (action === 'click') await page.click(selector)
+        else await page.type(selector, req.text ?? '')
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return {
+          text: `browse ${action} failed: ${msg}`,
+          isError: true,
+          meta: { decision: 'allow', action, url: page.url, backend: bCfg.backend },
+        }
+      }
+      return this.readOpenPage(page, bCfg, action)
+    }
+
+    // ---- read surface ----------------------------------------------------------------
+    const explicitUrl = (req.url ?? '').trim()
+    if (!explicitUrl && this.browsePage) {
+      // Re-read the page that is already open, without navigating anywhere new.
+      const currentUrl = this.browsePage.url
+      const currentHost = safeHost(currentUrl)
+      if (currentHost) {
+        const recheck = this.ctx.execPolicy.evaluateNetwork({
+          tool: 'browse',
+          url: currentUrl,
+          host: currentHost,
+        })
+        if (recheck.action === 'deny') {
+          return {
+            text: `[policy:deny] ${recheck.reason}`,
+            isError: true,
+            meta: { decision: 'deny', reason: recheck.reason, action, url: currentUrl, host: currentHost },
+          }
+        }
+      }
+      return this.readOpenPage(this.browsePage, bCfg, action)
+    }
+    const rawUrl = explicitUrl
+    if (!rawUrl) {
+      return {
+        text: 'browse action "read" requires a url (no page is currently open).',
+        isError: true,
+        meta: { decision: 'deny', reason: 'missing url', action },
+      }
+    }
+    const normalized = normalizeBrowseUrl(rawUrl)
+    if (!normalized.ok) {
+      return {
+        text: `[policy:deny] ${normalized.reason}`,
+        isError: true,
+        meta: { decision: 'deny', reason: normalized.reason, action, url: rawUrl },
+      }
+    }
+    const targetUrl = normalized.url
+    const host = safeHost(targetUrl) ?? ''
+
+    const decision = this.ctx.execPolicy.evaluateNetwork({ tool: 'browse', url: targetUrl, host })
+    if (decision.action === 'deny') {
+      return {
+        text: `[policy:deny] ${decision.reason}`,
+        isError: true,
+        meta: { decision: 'deny', reason: decision.reason, action, url: targetUrl, host },
+      }
+    }
+    if (decision.action === 'ask' && opts?.approvedByUser !== true) {
+      return {
+        text: `[policy:ask] ${decision.reason}`,
+        isError: true,
+        meta: { decision: 'ask', reason: decision.reason, action, url: targetUrl, host },
+      }
+    }
+
+    // Every request the page makes goes through the network policy. Only the exact URL the
+    // user approved may be reached on an `ask` decision; redirects, click-triggered
+    // navigations, and sub-resources must be on the allowlist.
+    const authorizeNavigation: BrowseAuthorizeNavigation = (requestUrl, kind) => {
+      const requestHost = safeHost(requestUrl)
+      if (!requestHost) return { allow: false, reason: `invalid URL: ${requestUrl}` }
+      const d = this.ctx.execPolicy.evaluateNetwork({
+        tool: 'browse',
+        url: requestUrl,
+        host: requestHost,
+      })
+      if (d.action === 'allow') return { allow: true }
+      if (
+        d.action === 'ask' &&
+        opts?.approvedByUser === true &&
+        kind === 'document' &&
+        requestUrl === targetUrl
+      ) {
+        return { allow: true }
+      }
+      return { allow: false, reason: `[${kind}] ${d.action}: ${d.reason}` }
+    }
+
+    let page: BrowsePage
+    try {
+      const backend = this.ensureBrowseBackend(bCfg.backend)
+      // Close the previous page before opening a new one so only one page is ever live.
+      const previous = this.browsePage
+      this.browsePage = null
+      if (previous) await previous.close().catch(() => {})
+      page = await backend.open(targetUrl, {
+        authorizeNavigation,
+        timeoutMs: bCfg.timeoutMs,
+        signal: opts?.signal,
+      })
+      this.browsePage = page
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return {
+        text: `browse failed: ${msg}`,
+        isError: true,
+        meta: { decision: 'allow', action, url: targetUrl, host, backend: bCfg.backend },
+      }
+    }
+
+    return this.readOpenPage(page, bCfg, action)
+  }
+
+  /** Read the open page, wrap it in the trust boundary, and cap it. */
+  private async readOpenPage(
+    page: BrowsePage,
+    bCfg: KreeyaConfig['tools']['browse'],
+    action: BrowseRequest['action'],
+  ): Promise<NetworkToolResult> {
+    const finalUrl = page.url
+    const host = safeHost(finalUrl) ?? ''
+    const title = await page.title().catch(() => '')
+    const rawText = await page.text().catch(() => '')
+
+    // Cap the page text at maxPageChars, then make sure the whole block (trust-boundary
+    // tags included) also fits inside maxTotalChars. `truncateWithNotice` appends a notice
+    // on top of the limit, so shrink the budget until the block actually fits.
+    const overhead = formatUntrustedPageBlock({ url: finalUrl, title, text: '' }).length
+    const textBudget = Math.max(0, bCfg.maxTotalChars - overhead)
+    let pageText = truncateWithNotice(rawText, Math.min(bCfg.maxPageChars, textBudget))
+    for (let i = 0; i < 6 && pageText.length > textBudget; i++) {
+      const excess = pageText.length - textBudget
+      const next = Math.min(bCfg.maxPageChars, textBudget) - excess - 8
+      if (next < 1) {
+        // No room left for a notice: hard-slice so the cap still holds.
+        pageText = `${rawText.slice(0, Math.max(0, textBudget - 1))}…`
+        break
+      }
+      pageText = truncateWithNotice(rawText, next)
+    }
+    const block = formatUntrustedPageBlock({ url: finalUrl, title, text: pageText })
+
+    return {
+      text: block,
+      isError: false,
+      meta: {
+        decision: 'allow',
+        action,
+        url: finalUrl,
+        host,
+        title,
+        backend: bCfg.backend,
+      },
+    }
+  }
+
+  private async resolveSearchApiKey(provider: string): Promise<string | undefined> {
+    if (this.opts.resolveSecret) {
+      const key = await this.opts.resolveSecret(provider).catch(() => undefined)
+      if (key) return key
+    }
+    const authStore = (
+      this.ctx as unknown as {
+        authStore?: { resolveSecret(ref: string): Promise<string | undefined> }
+      }
+    ).authStore
+    if (authStore) {
+      const key = await authStore.resolveSecret(provider).catch(() => undefined)
+      if (key) return key
+    }
+    const envMap: Record<string, string[]> = {
+      brave: ['BRAVE_API_KEY'],
+      tavily: ['TAVILY_API_KEY'],
+      exa: ['EXA_API_KEY'],
+    }
+    for (const envVar of envMap[provider] ?? []) {
+      if (process.env[envVar]) return process.env[envVar]
+    }
+    return undefined
+  }
+}
+
+/** Lower-cased host of a URL, or null when it does not parse. */
+function safeHost(url: string): string | null {
+  try {
+    return new URL(url).host.toLowerCase()
+  } catch {
+    return null
+  }
+}
+
+/**
+ * `browse()` only speaks http(s). `file:`, `data:`, `javascript:`, `chrome:`, and friends are
+ * rejected before the policy is even consulted — a headless browser pointed at `file://`
+ * would read the host filesystem, which is outside the worktree boundary.
+ */
+function normalizeBrowseUrl(raw: string): { ok: true; url: string } | { ok: false; reason: string } {
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  } catch {
+    return { ok: false, reason: `not a valid URL: ${raw}` }
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      ok: false,
+      reason: `browse only supports http: and https: URLs (got ${parsed.protocol})`,
+    }
+  }
+  return { ok: true, url: parsed.toString() }
 }
 
 function globToRegex(glob: string): RegExp {

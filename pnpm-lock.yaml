@@ -21,6 +21,12 @@ importers:
         specifier: 5.1.2
         version: 5.1.2(@types/node@22.20.8)(vite@8.4.6(@types/node@22.20.8))
 
+  packages/browser:
+    dependencies:
+      '@kreeya/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+
   packages/classifier-daemon:
     dependencies:
       '@kreeya/protocol':
@@ -206,6 +212,9 @@ importers:
 
   packages/tools:
     dependencies:
+      '@kreeya/browser':
+        specifier: workspace:*
+        version: link:../browser
       '@kreeya/instructions':
         specifier: workspace:*
         version: link:../instructions

@@ -9,6 +9,7 @@
     }
   },
   "dependencies": {
+    "@kreeya/browser": "workspace:*",
     "@kreeya/instructions": "workspace:*",
     "@kreeya/policy": "workspace:*",
     "@kreeya/protocol": "workspace:*",

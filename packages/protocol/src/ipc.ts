@@ -155,7 +155,23 @@ export const IpcRequestSchema = z.discriminatedUnion('op', [
   z.object({
     op: z.literal('list_models'),
     provider: z
-      .enum(['openrouter', 'openai', 'anthropic', 'google-studio', 'google-vertex', 'bedrock'])
+      .enum([
+        'openrouter',
+        'openai',
+        'anthropic',
+        'google-studio',
+        'google-vertex',
+        'bedrock',
+        'openai-compatible',
+        'azure-openai',
+        'mistral',
+        'groq',
+        'deepseek',
+        'xai',
+        'ollama',
+        'lm-studio',
+        'vllm',
+      ])
       .optional(),
     refresh: z.boolean().default(false),
   }),

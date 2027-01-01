@@ -18,6 +18,7 @@ export default defineConfig({
       '@kreeya/skills': path.join(root, 'packages/skills/src/index.ts'),
       '@kreeya/instructions': path.join(root, 'packages/instructions/src/index.ts'),
       '@kreeya/tools': path.join(root, 'packages/tools/src/index.ts'),
+      '@kreeya/browser': path.join(root, 'packages/browser/src/index.ts'),
       '@kreeya/llm': path.join(root, 'packages/llm/src/index.ts'),
       '@kreeya/classifier-daemon': path.join(root, 'packages/classifier-daemon/src/index.ts'),
       '@kreeya/daemon': path.join(root, 'packages/daemon/src/index.ts'),
