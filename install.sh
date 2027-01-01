@@ -18,7 +18,10 @@
 #   KREEYA_SRC_DIR=<dir>          where the checkout lives     (default: ~/.local/share/kreeya)
 #   KREEYA_HOME=<dir>             host-only state dir          (default: ~/.kreeya)
 #   KREEYA_BIN_DIR=<dir>          where binaries are symlinked (passed to bootstrap.sh)
-#   KREEYA_INSTALL_BROWSER=0|1    reserved hook for browse()   (default: 0, off)
+#   KREEYA_INSTALL_BROWSER=0|1    install the default browse() backend (camoufox)
+#                                 without prompting            (default: 0, off)
+#   KREEYA_BROWSE_BACKEND=<id>    camoufox|patchright|playwright|cloakbrowser|skip
+#                                 (prompts on a TTY when unset)
 #   KREEYA_SEARCH_PROVIDER=<id>   searxng|brave|tavily|exa|native|skip (prompts if TTY)
 #   KREEYA_SEARXNG_PORT=<port>    local SearXNG loopback port  (default: 8888)
 #   KREEYA_SEARXNG_START=auto|0|1 start local SearXNG container (default: auto)
@@ -56,9 +59,10 @@ KREEYA_SRC_DIR="${KREEYA_SRC_DIR:-$HOME/.local/share/kreeya}"
 KREEYA_HOME="${KREEYA_HOME:-$HOME/.kreeya}"
 KREEYA_FORCE_CLONE="${KREEYA_FORCE_CLONE:-0}"
 
-# Reserved hook: a future browse() feature may need a ~150MB browser binary.
-# Default OFF in this wave; nothing downloads a browser yet.
+# browse() backend provisioning. Off by default: the installer prompts on a TTY,
+# and KREEYA_BROWSE_BACKEND / KREEYA_INSTALL_BROWSER=1 make it non-interactive.
 KREEYA_INSTALL_BROWSER="${KREEYA_INSTALL_BROWSER:-0}"
+KREEYA_BROWSE_BACKEND="${KREEYA_BROWSE_BACKEND:-}"
 
 # Web search setup options (SearXNG is the default provider).
 KREEYA_SEARCH_PROVIDER="${KREEYA_SEARCH_PROVIDER:-}"
@@ -406,16 +410,20 @@ detect_local_checkout() {
 # ---------------------------------------------------------------------------
 
 find_json_runtime() {
+  # Prefer node: the config snippets below pass values through the environment,
+  # and node propagates process.env reliably everywhere (bun has been observed
+  # to expose an empty process.env under some sandboxes, which silently turns
+  # these updates into no-ops).
+  if command -v node >/dev/null 2>&1; then
+    printf '%s' "node"
+    return 0
+  fi
   if command -v bun >/dev/null 2>&1; then
     printf '%s' "bun"
     return 0
   fi
   if [ -x "$HOME/.bun/bin/bun" ]; then
     printf '%s' "$HOME/.bun/bin/bun"
-    return 0
-  fi
-  if command -v node >/dev/null 2>&1; then
-    printf '%s' "node"
     return 0
   fi
   return 1
@@ -661,15 +669,117 @@ setup_web_search() {
 }
 
 # ---------------------------------------------------------------------------
-# Reserved browser hook
+# Browse backend setup (optional; browse() is opt-in)
 # ---------------------------------------------------------------------------
 
-maybe_install_browser() {
-  if [ "$KREEYA_INSTALL_BROWSER" = "0" ]; then
+# The single source of truth for each backend's install command. Mirrors the
+# table in README.md -> "Browse" and the `browse:install*` scripts in
+# package.json, so the three cannot drift apart.
+browse_install_command() {
+  case "$1" in
+    camoufox)     printf '%s' 'pnpm add camoufox-js && pnpm exec camoufox-js fetch' ;;
+    patchright)   printf '%s' 'pnpm add patchright && pnpm exec patchright install chromium' ;;
+    playwright)   printf '%s' 'pnpm exec playwright install chromium' ;;
+    cloakbrowser) printf '%s' 'pnpm add cloakbrowser playwright-core' ;;
+    *) return 1 ;;
+  esac
+}
+
+install_browse_backend() {
+  # install_browse_backend <backend> <repo-dir>
+  backend="$1"
+  dir="$2"
+  cmd="$(browse_install_command "$backend")" || return 1
+
+  log "Installing the '$backend' browse backend in $dir:"
+  log "  $cmd"
+  if ! (cd "$dir" && sh -c "$cmd"); then
+    warn "Failed to install the '$backend' browse backend."
+    warn "Run it yourself from $dir: $cmd"
+    return 1
+  fi
+  return 0
+}
+
+update_kreeya_browse_config() {
+  backend="$1"
+  rt="$(find_json_runtime || true)"
+  if [ -z "$rt" ]; then
+    warn "Neither bun nor node is on PATH; skipping automatic $KREEYA_HOME/config.json update."
     return 0
   fi
-  log "KREEYA_INSTALL_BROWSER=$KREEYA_INSTALL_BROWSER: browser provisioning is reserved for the future browse() feature (~150MB Chromium)."
-  log "It is not implemented in this release; continuing without a browser."
+  KREEYA_CFG_PATH="$KREEYA_HOME/config.json" \
+  KREEYA_BROWSE_BACKEND_ID="$backend" \
+  "$rt" -e '
+    const fs = require("fs");
+    const path = require("path");
+    const cfgPath = process.env.KREEYA_CFG_PATH;
+    const backend = process.env.KREEYA_BROWSE_BACKEND_ID;
+    let data = {};
+    try {
+      data = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    } catch {}
+    if (!data || typeof data !== "object" || Array.isArray(data)) data = {};
+    if (!data.tools || typeof data.tools !== "object" || Array.isArray(data.tools)) data.tools = {};
+    const prev = (data.tools.browse && typeof data.tools.browse === "object") ? data.tools.browse : {};
+    data.tools.browse = { ...prev, enabled: true, backend };
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(cfgPath, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+    fs.chmodSync(cfgPath, 0o600);
+  '
+}
+
+setup_browse() {
+  browse_dir="${1:-$PWD}"
+  choice="$KREEYA_BROWSE_BACKEND"
+
+  if [ -z "$choice" ]; then
+    if [ "$KREEYA_INSTALL_BROWSER" = "1" ]; then
+      choice="camoufox"
+    elif [ -n "${CI:-}" ] || [ ! -r /dev/tty ] || { [ ! -t 0 ] && [ ! -t 1 ]; }; then
+      log "Non-interactive install: skipping browse() backend setup (set KREEYA_BROWSE_BACKEND=camoufox|patchright|playwright|cloakbrowser|skip to configure automatically)."
+      return 0
+    else
+      printf '\n' >/dev/tty
+      printf '[kreeya-install] Configure browse() backend (optional; default: 5 - skip):\n' >/dev/tty
+      printf '  1) Camoufox     (default backend, anti-detect Firefox, ~300MB download)\n' >/dev/tty
+      printf '  2) Playwright   (stock headless Chromium)\n' >/dev/tty
+      printf '  3) Patchright   (stealth-patched Chromium)\n' >/dev/tty
+      printf '  4) CloakBrowser (stealth-patched Chromium)\n' >/dev/tty
+      printf '  5) Skip         (leave browse() disabled for now)\n' >/dev/tty
+      printf '[kreeya-install] Select [1-5] (default 5): ' >/dev/tty
+      IFS= read -r selection </dev/tty || selection="5"
+      case "${selection:-5}" in
+        1|camoufox)     choice="camoufox" ;;
+        2|playwright)   choice="playwright" ;;
+        3|patchright)   choice="patchright" ;;
+        4|cloakbrowser) choice="cloakbrowser" ;;
+        5|skip)         choice="skip" ;;
+        *)
+          warn "Unrecognized choice '$selection'; skipping browse() setup."
+          choice="skip"
+          ;;
+      esac
+    fi
+  fi
+
+  case "$choice" in
+    skip)
+      log "Skipped browse() backend setup."
+      ;;
+    camoufox|patchright|playwright|cloakbrowser)
+      if install_browse_backend "$choice" "$browse_dir"; then
+        update_kreeya_browse_config "$choice"
+        log "Configured tools.browse -> $choice in $KREEYA_HOME/config.json."
+        log "Add hosts you want auto-approved to tools.browse.allowedSites (exact hostnames, no wildcards)."
+      else
+        warn "browse() stays disabled until the '$choice' backend is installed."
+      fi
+      ;;
+    *)
+      fail "Unknown KREEYA_BROWSE_BACKEND='$choice'. Expected one of: camoufox, patchright, playwright, cloakbrowser, skip."
+      ;;
+  esac
 }
 
 # ---------------------------------------------------------------------------
@@ -700,18 +810,19 @@ main() {
     fetch_kreeya "$src_dir"
   fi
 
-  # 3. Reserved hook for the future browse() feature (off by default).
-  maybe_install_browser
-
-  # 4. Hand over to the repo's own bootstrap.
+  # 3. Hand over to the repo's own bootstrap (installs workspace deps).
   log "Running bootstrap.sh from $src_dir ..."
   export KREEYA_HOME
   export KREEYA_INSTALL_BROWSER
   # bootstrap.sh is bash-only (arrays, [[ ]], BASH_SOURCE); bash was checked above.
   (cd "$src_dir" && bash ./bootstrap.sh)
 
-  # 5. Optional web_search provider setup (local SearXNG by default, or API keys).
+  # 4. Optional web_search provider setup (local SearXNG by default, or API keys).
   setup_web_search
+
+  # 5. Optional browse() backend setup. Runs after bootstrap so node_modules
+  #    exists; prompts on a TTY and is skipped when non-interactive.
+  setup_browse "$src_dir"
 
   log "Kreeya is installed at $src_dir"
   log "Re-run this script at any time to update; run $src_dir/uninstall.sh to remove it."

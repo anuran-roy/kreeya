@@ -116,7 +116,7 @@ Kreeya ships a built-in `browse` tool that opens a URL in a headless browser, re
 }
 ```
 
-`backend` is host-level only — a repository overlay can never switch drivers. Browser binaries are not downloaded by `install.sh`/`bootstrap.sh`; install your chosen backend before enabling `tools.browse`:
+`backend` is host-level only — a repository overlay can never switch drivers. `bootstrap.sh` never downloads a browser; `install.sh` prompts for a backend on a TTY (default: skip) and can be driven non-interactively with `KREEYA_BROWSE_BACKEND=camoufox|patchright|playwright|cloakbrowser|skip` or `KREEYA_INSTALL_BROWSER=1`. You can also install one by hand — the same commands are available as `pnpm run browse:install` (Camoufox) and `pnpm run browse:install:<backend>`:
 
 | Backend | Default | Engine / Driver | Install |
 | --- | --- | --- | --- |
