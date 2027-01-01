@@ -120,7 +120,7 @@ Kreeya ships a built-in `browse` tool that opens a URL in a headless browser, re
 
 | Backend | Default | Engine / Driver | Install |
 | --- | --- | --- | --- |
-| `camoufox` | **yes** | Anti-detect Firefox (`camoufox-js` + `playwright-core`, `geoip: false` pinned) | `pnpm add camoufox-js playwright-core && pnpm exec camoufox-js fetch` |
+| `camoufox` | **yes** | Anti-detect Firefox (`camoufox-js` + `playwright-core` `<1.63.0`, `geoip: false` pinned) | `pnpm add camoufox-js "playwright-core@<1.63.0" && pnpm exec camoufox-js fetch` |
 | `patchright` | no | Stealth-patched Playwright fork for Chromium | `pnpm add patchright && pnpm exec patchright install chromium` |
 | `clearcote` | no | Engine-level anti-fingerprint Chromium (`cloud: false` pinned) | `pnpm add clearcote` |
 | `nodriver` | no | Python 3.10+ direct-CDP Chrome controller (stdio JSON-RPC + CDP Fetch egress gate) | `python3 -m pip install nodriver` |

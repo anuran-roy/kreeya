@@ -19,7 +19,7 @@ import { BrowseBackend, BrowseBackendUnavailableError, BrowseOpenOptions, Browse
  *     - `page.routeWebSocket('**\/*')` (WebSocket upgrades gated, denied sockets closed 1008)
  *     - `serviceWorkers: 'block'`, `acceptDownloads: false`, `bypassCSP: false`
  *     - `geoip: false` pinned so Camoufox never performs an out-of-band GeoIP lookup.
- * - **Install:** `pnpm add camoufox-js playwright-core && pnpm exec camoufox-js fetch`.
+ * - **Install:** `pnpm add camoufox-js "playwright-core@<1.63.0" && pnpm exec camoufox-js fetch`.
  */
 
 const CAMOUFOX_MODULE_ID: string = 'camoufox-js'
@@ -112,7 +112,7 @@ async function defaultLoadCamoufox(): Promise<CamoufoxModuleLike> {
     throw new BrowseBackendUnavailableError(
       'camoufox',
       `The "camoufox-js" package is not installed (${detail}). ` +
-        'Install it with `pnpm add camoufox-js playwright-core && pnpm exec camoufox-js fetch`, ' +
+        'Install it with `pnpm add camoufox-js "playwright-core@<1.63.0" && pnpm exec camoufox-js fetch`, ' +
         'or set tools.browse.backend to another driver (e.g. "patchright", "cloakbrowser", "playwright").',
     )
   }
@@ -137,7 +137,7 @@ async function defaultLoadPlaywrightFirefox(): Promise<PlaywrightFirefoxModuleLi
     throw new BrowseBackendUnavailableError(
       'camoufox',
       `Camoufox requires "playwright-core" (${detail}). ` +
-        'Install both with `pnpm add camoufox-js playwright-core && pnpm exec camoufox-js fetch`.',
+        'Install both with `pnpm add camoufox-js "playwright-core@<1.63.0" && pnpm exec camoufox-js fetch`.',
     )
   }
   const parsed = asPlaywrightFirefox(mod)

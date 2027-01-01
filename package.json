@@ -10,7 +10,7 @@
     "test": "vitest run",
     "test:escape": "vitest run test/security/adversarial-escape.test.ts",
     "test:watch": "vitest",
-    "browse:install": "pnpm add camoufox-js && pnpm exec camoufox-js fetch",
+    "browse:install": "pnpm add camoufox-js \"playwright-core@<1.63.0\" && pnpm exec camoufox-js fetch",
     "browse:install:patchright": "pnpm add patchright && pnpm exec patchright install chromium",
     "browse:install:playwright": "pnpm exec playwright install chromium",
     "browse:install:cloakbrowser": "pnpm add cloakbrowser playwright-core",

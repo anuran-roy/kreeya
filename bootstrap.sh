@@ -96,7 +96,7 @@ mkdir -p -m 0700 "$KREEYA_HOME" "$KREEYA_HOME/run" "$KREEYA_HOME/sessions" "$KRE
 # playwright also selectable. Binaries are installed separately so this script
 # only provisions the directory and never downloads anything.
 if [[ "$KREEYA_INSTALL_BROWSER" != "0" ]]; then
-  log "KREEYA_INSTALL_BROWSER=$KREEYA_INSTALL_BROWSER: creating $KREEYA_HOME/browsers. The browser binary itself is not downloaded here — install your chosen backend (default: 'pnpm add camoufox-js playwright-core && pnpm exec camoufox-js fetch') before enabling tools.browse."
+  log "KREEYA_INSTALL_BROWSER=$KREEYA_INSTALL_BROWSER: creating $KREEYA_HOME/browsers. The browser binary itself is not downloaded here — install your chosen backend (default: 'pnpm add camoufox-js \"playwright-core@<1.63.0\" && pnpm exec camoufox-js fetch') before enabling tools.browse."
   mkdir -p -m 0700 "$KREEYA_HOME/browsers"
 fi
 
