@@ -9,6 +9,7 @@ import {
   createFleetStreamParser,
   detectFleetAgents,
   fleetAllowDomains,
+  fleetExtraDomains,
   getFleetAgentDefinition,
   parseModelLines,
   parseUsageFromText,
@@ -115,7 +116,6 @@ describe('fleet prompt and shell helpers', () => {
       task: 'Fix the login bug',
       agentLabel: 'Claude Code',
       worktreePath: '/tmp/scratch/fleet_claude/worktree',
-      repoRoot: '/repo',
       baseBranch: 'main',
       baseSha: 'abc123',
     })
@@ -124,6 +124,7 @@ describe('fleet prompt and shell helpers', () => {
     expect(prompt).toContain('sandboxed worktree')
     expect(prompt).toContain('Fix the login bug')
     expect(prompt).toContain('abc123')
+    expect(prompt).not.toContain('/repo')
   })
 
   it('quotes shell arguments safely', () => {
@@ -151,6 +152,12 @@ describe('fleet prompt and shell helpers', () => {
     expect(domains).toContain('registry.npmjs.org')
     expect(domains).toContain('api.anthropic.com')
     expect(new Set(domains).size).toBe(domains.length)
+  })
+
+  it('reports only the provider domains that are not already allowed', () => {
+    const def = getFleetAgentDefinition('claude-code')!
+    expect(fleetExtraDomains(def, ['api.anthropic.com'])).toEqual(['console.anthropic.com'])
+    expect(fleetExtraDomains(def, ['api.anthropic.com', 'console.anthropic.com'])).toEqual([])
   })
 })
 

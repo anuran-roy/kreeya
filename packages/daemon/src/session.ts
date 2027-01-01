@@ -27,7 +27,7 @@ import {
   buildFleetPrompt,
   createFleetStreamParser,
   detectFleetAgents as detectFleetAgentsOnHost,
-  fleetAllowDomains,
+  fleetExtraDomains,
   getFleetAgentDefinition,
   parseUsageFromText,
   prepareFleetAgentHome,
@@ -3127,7 +3127,6 @@ export class ManagedSession {
                 task: params.spec.task,
                 agentLabel: params.spec.agentLabel ?? params.spec.agent ?? 'agent',
                 worktreePath,
-                repoRoot: this.workspace.paths.repoRoot,
                 baseBranch: this.workspace.paths.baseBranch,
                 baseSha: rt.childCtx.workspace?.paths.baseSha,
               })
@@ -3290,7 +3289,7 @@ export class ManagedSession {
       }
     }
 
-    const timeoutMs = Number(process.env.KREEYA_FLEET_TIMEOUT_MS) || 30 * 60_000
+    const timeoutMs = Math.min(rt.childConfig.security.fleetTimeoutMs, 30 * 60_000)
     const res = await rt.childCtx.sandbox.run({
       sessionId: rt.sessionId,
       command,
@@ -3300,10 +3299,10 @@ export class ManagedSession {
       worktreeGitDir: ws.worktreeGitDir,
       gitViewDir: ws.gitViewDir,
       extraReadPaths: [...ws.extraReadPaths, ...agentReadPaths(binaryPath)],
-      allowDomains: fleetAllowDomains(def, rt.childConfig.security.allowDomains),
+      allowDomains: spec.fleetAllowDomains ?? rt.childConfig.security.allowDomains,
       memoryLimitMb: rt.childConfig.security.memoryLimitMb,
       timeoutMs,
-      maxOutputBytes: Math.max(rt.childConfig.security.maxOutputBytes, 512 * 1024),
+      maxOutputBytes: Math.min(rt.childConfig.security.maxOutputBytes, 512 * 1024),
       signal: rt.signal,
       trustedWorkspace: await this.isEffectiveTrusted(),
       extraEnv: buildFleetEnv(def),
@@ -3486,6 +3485,58 @@ export class ManagedSession {
     }
 
     const isRepoTrusted = await this.isEffectiveTrusted()
+    let fleetAllowDomains: string[] | undefined
+    let skippedExternalNote = ''
+    const external = chosen.filter((c) => c.agent.id !== 'kreeya')
+    if (external.length > 0) {
+      if (!isRepoTrusted) {
+        const internal = chosen.filter((c) => c.agent.id === 'kreeya')
+        if (internal.length === 0) {
+          return {
+            output:
+              'Refusing to run external fleet agents on an untrusted repo. Run /trust first, or select only Kreeya.',
+            started: false,
+          }
+        }
+        chosen.length = 0
+        chosen.push(...internal)
+        skippedExternalNote = `Skipped external agents (${external.map((c) => c.agent.id).join(', ')}) because the repo is untrusted. Run /trust to enable them.`
+      } else {
+        const baseDomains = this.turnConfigRef.current.security.allowDomains
+        const extraDomains = [
+          ...new Set(
+            external.flatMap((c) => {
+              const def = getFleetAgentDefinition(c.agent.id)
+              return def ? fleetExtraDomains(def, baseDomains) : []
+            }),
+          ),
+        ]
+        const warning = [
+          "External fleet agents bypass Kreeya's per-command ExecPolicy classifier and receive provider credentials inside their sandbox.",
+          extraDomains.length > 0
+            ? `They also need network access to: ${extraDomains.join(', ')}.`
+            : '',
+          'Continue?',
+        ]
+          .filter(Boolean)
+          .join(' ')
+        const answer = await this.sessionCtx.questionBroker.askUser({
+          sessionId: this.sessionId,
+          question: warning,
+          options: ['Run external agents', 'Cancel'],
+          multiSelect: false,
+        })
+        if (answer.cancelled || answer.selectedOptions[0] !== 'Run external agents') {
+          const why =
+            answer.cancelled && answer.cancelReason === 'no-client'
+              ? 'External fleet agents require an interactive client to confirm.'
+              : 'Fleet cancelled.'
+          return { output: why, started: false }
+        }
+        fleetAllowDomains = [...new Set([...baseDomains, ...extraDomains])]
+      }
+    }
+
     const maxConcurrent = Math.max(
       1,
       this.turnConfigRef.current.security.maxConcurrentSubagents,
@@ -3505,6 +3556,9 @@ export class ManagedSession {
               agent: item.agent.id,
               agentBinaryPath: item.agent.binaryPath,
               agentLabel: item.agent.label,
+              ...(item.agent.id !== 'kreeya' && fleetAllowDomains
+                ? { fleetAllowDomains }
+                : {}),
             },
             prompt: task,
             turn: 1,
@@ -3533,6 +3587,7 @@ export class ManagedSession {
     const lines = [
       `Fleet started with ${chosen.length} agent(s) on the same task (results are comparable):`,
       ...chosen.map((c) => `  • ${c.agent.label} (${c.agent.id}) · model ${c.model}`),
+      ...(skippedExternalNote ? [skippedExternalNote] : []),
       `Progress is shown in /agents. Compare with /fleet compare; merge with /fleet merge <member>.`,
     ]
     if (chosen.length > maxConcurrent) {

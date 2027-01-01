@@ -26,6 +26,8 @@ export interface SubagentSpec {
   agentBinaryPath?: string
   /** Human-readable fleet agent label. */
   agentLabel?: string
+  /** Explicitly confirmed allowlist for this fleet member (never widens silently). */
+  fleetAllowDomains?: string[]
 }
 
 export interface SubagentRuntimeContext {

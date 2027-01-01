@@ -41,6 +41,19 @@ Agents to detect include Antigravity (`agy`), Kreeya itself, Claude Code, Codex 
   `/fleet merge <member> [--cleanup]`, and `/fleet cleanup [<member>] [--force]` compare and
   merge results.
 
+## Security notes
+
+- External agents are opt-in and require a trusted repo. On an untrusted repo `/fleet` refuses
+  external agents (or skips them when Kreeya is also selected) and points at `/trust`.
+- Before launching external agents, `/fleet` asks for explicit confirmation that they bypass
+  Kreeya's per-command `ExecPolicy` classifier and receive provider credentials inside their
+  sandbox. Any provider API domains not already in `security.allowDomains` are listed in that
+  confirmation and only added for that fleet run after the user agrees.
+- External agent runs use `security.fleetTimeoutMs` (capped at 30 minutes) and
+  `security.maxOutputBytes` (never widened), and the sandbox still enforces `nono` plus the
+  isolated worktree.
+- Kreeya members keep the full 5-stage `ExecPolicy` gate, classifier, and root breaker rollup.
+
 ## Decisions on open questions
 
 - **Models for agents with no listing command:** probe `<agent> models` when available and

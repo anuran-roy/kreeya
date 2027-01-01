@@ -22,6 +22,7 @@ const PartialSecurityOverlaySchema = z
     askCheckpoints: z.array(z.string()).optional(),
     blockedPaths: z.array(z.string()).optional(),
     timeoutMs: z.number().int().positive().optional(),
+    fleetTimeoutMs: z.number().int().positive().optional(),
     memoryLimitMb: z.number().int().positive().optional(),
     maxOutputBytes: z.number().int().positive().optional(),
     maxConsecutiveBlocks: z.number().int().positive().optional(),
@@ -167,6 +168,10 @@ export function mergeMonotonic(
       askCheckpoints: union(pSec.askCheckpoints, cSec?.askCheckpoints),
       blockedPaths: union(pSec.blockedPaths, cSec?.blockedPaths),
       timeoutMs: Math.min(pSec.timeoutMs, cSec?.timeoutMs ?? pSec.timeoutMs),
+      fleetTimeoutMs: Math.min(
+        pSec.fleetTimeoutMs,
+        cSec?.fleetTimeoutMs ?? pSec.fleetTimeoutMs,
+      ),
       memoryLimitMb: Math.min(pSec.memoryLimitMb, cSec?.memoryLimitMb ?? pSec.memoryLimitMb),
       maxOutputBytes: Math.min(pSec.maxOutputBytes, cSec?.maxOutputBytes ?? pSec.maxOutputBytes),
       maxConsecutiveBlocks: Math.min(
@@ -279,6 +284,7 @@ export function classifyConfigDiff(prev: KreeyaConfig, next: KreeyaConfig): Conf
   )
   const tightenedBudget =
     next.security.timeoutMs < prev.security.timeoutMs ||
+    next.security.fleetTimeoutMs < prev.security.fleetTimeoutMs ||
     next.security.memoryLimitMb < prev.security.memoryLimitMb ||
     next.security.maxOutputBytes < prev.security.maxOutputBytes ||
     next.security.maxConsecutiveBlocks < prev.security.maxConsecutiveBlocks ||

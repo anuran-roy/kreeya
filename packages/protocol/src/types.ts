@@ -19,6 +19,8 @@ export const SecurityPolicySchema = z.object({
   askCheckpoints: z.array(z.string()).default([]),
   blockedPaths: z.array(z.string()).default(['~/.ssh', '~/.aws', '~/.gnupg', '~/.kreeya']),
   timeoutMs: z.number().int().positive().default(60_000),
+  /** Wall-clock budget for one external `/fleet` agent run (capped at 30 minutes). */
+  fleetTimeoutMs: z.number().int().positive().default(30 * 60_000),
   memoryLimitMb: z.number().int().positive().default(2048),
   maxOutputBytes: z.number().int().positive().default(128 * 1024),
   maxConsecutiveBlocks: z.number().int().positive().default(3),

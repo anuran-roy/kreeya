@@ -326,14 +326,12 @@ export function buildFleetPrompt(opts: {
   task: string
   agentLabel: string
   worktreePath: string
-  repoRoot: string
   baseBranch?: string
   baseSha?: string
 }): string {
   return [
     `You are ${opts.agentLabel}, one member of a fleet of AI coding agents working in parallel on the same task.`,
     `Your sandboxed git worktree is at: ${opts.worktreePath}`,
-    `The repository root is: ${opts.repoRoot}`,
     opts.baseBranch ? `Your worktree is based on branch: ${opts.baseBranch}` : '',
     opts.baseSha ? `Base commit: ${opts.baseSha}` : '',
     '',
@@ -381,6 +379,15 @@ export function agentReadPaths(binaryPath: string | undefined): string[] {
     }
   }
   return [...out]
+}
+
+/** Provider API domains the agent needs that are not already in the user's allowlist. */
+export function fleetExtraDomains(
+  def: FleetAgentDefinition,
+  base: readonly string[] = [],
+): string[] {
+  const baseSet = new Set(base)
+  return (def.allowDomains ?? []).filter((d) => !baseSet.has(d))
 }
 
 /** Merges the user's allowlist with the provider API domains the agent needs. */
