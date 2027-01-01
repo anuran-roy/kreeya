@@ -19,6 +19,10 @@
 #   KREEYA_HOME=<dir>             host-only state dir          (default: ~/.kreeya)
 #   KREEYA_BIN_DIR=<dir>          where binaries are symlinked (passed to bootstrap.sh)
 #   KREEYA_INSTALL_BROWSER=0|1    reserved hook for browse()   (default: 0, off)
+#   KREEYA_SEARCH_PROVIDER=<id>   searxng|brave|tavily|exa|native|skip (prompts if TTY)
+#   KREEYA_SEARXNG_PORT=<port>    local SearXNG loopback port  (default: 8888)
+#   KREEYA_SEARXNG_START=auto|0|1 start local SearXNG container (default: auto)
+#   KREEYA_SEARCH_API_KEY=<key>   non-interactive API key for brave/tavily/exa
 #   KREEYA_FORCE_CLONE=1          skip the tarball, clone instead
 #   KREEYA_REPO_URL / KREEYA_RELEASE_BASE_URL / KREEYA_GIT_REF
 #
@@ -52,9 +56,15 @@ KREEYA_SRC_DIR="${KREEYA_SRC_DIR:-$HOME/.local/share/kreeya}"
 KREEYA_HOME="${KREEYA_HOME:-$HOME/.kreeya}"
 KREEYA_FORCE_CLONE="${KREEYA_FORCE_CLONE:-0}"
 
-# Reserved hook: a future browse() feature may need a ~150MB Chromium binary.
+# Reserved hook: a future browse() feature may need a ~150MB browser binary.
 # Default OFF in this wave; nothing downloads a browser yet.
 KREEYA_INSTALL_BROWSER="${KREEYA_INSTALL_BROWSER:-0}"
+
+# Web search setup options (SearXNG is the default provider).
+KREEYA_SEARCH_PROVIDER="${KREEYA_SEARCH_PROVIDER:-}"
+KREEYA_SEARXNG_PORT="${KREEYA_SEARXNG_PORT:-8888}"
+KREEYA_SEARXNG_START="${KREEYA_SEARXNG_START:-auto}"
+KREEYA_SEARCH_API_KEY="${KREEYA_SEARCH_API_KEY:-}"
 
 MIN_NONO_VERSION="0.74.0"
 
@@ -392,6 +402,265 @@ detect_local_checkout() {
 }
 
 # ---------------------------------------------------------------------------
+# Web search setup (SearXNG local instance default, or provider API keys)
+# ---------------------------------------------------------------------------
+
+find_json_runtime() {
+  if command -v bun >/dev/null 2>&1; then
+    printf '%s' "bun"
+    return 0
+  fi
+  if [ -x "$HOME/.bun/bin/bun" ]; then
+    printf '%s' "$HOME/.bun/bin/bun"
+    return 0
+  fi
+  if command -v node >/dev/null 2>&1; then
+    printf '%s' "node"
+    return 0
+  fi
+  return 1
+}
+
+update_kreeya_web_search_config() {
+  provider="$1"
+  searxng_url="${2:-}"
+  rt="$(find_json_runtime || true)"
+  if [ -z "$rt" ]; then
+    warn "Neither bun nor node is on PATH; skipping automatic $KREEYA_HOME/config.json update."
+    return 0
+  fi
+  KREEYA_CFG_PATH="$KREEYA_HOME/config.json" \
+  KREEYA_WS_PROVIDER="$provider" \
+  KREEYA_WS_SEARXNG_URL="$searxng_url" \
+  "$rt" -e '
+    const fs = require("fs");
+    const path = require("path");
+    const cfgPath = process.env.KREEYA_CFG_PATH;
+    const provider = process.env.KREEYA_WS_PROVIDER;
+    const searxngUrl = process.env.KREEYA_WS_SEARXNG_URL;
+    let data = {};
+    try {
+      data = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    } catch {}
+    if (!data || typeof data !== "object" || Array.isArray(data)) data = {};
+    if (!data.tools || typeof data.tools !== "object" || Array.isArray(data.tools)) data.tools = {};
+    const prev = (data.tools.webSearch && typeof data.tools.webSearch === "object") ? data.tools.webSearch : {};
+    const next = { ...prev, enabled: true, provider };
+    if (provider === "searxng" && searxngUrl) {
+      next.searxngBaseUrl = searxngUrl;
+    }
+    data.tools.webSearch = next;
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(cfgPath, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+    fs.chmodSync(cfgPath, 0o600);
+  '
+}
+
+store_kreeya_search_api_key() {
+  provider="$1"
+  api_key="$2"
+  rt="$(find_json_runtime || true)"
+  if [ -z "$rt" ]; then
+    warn "Neither bun nor node is on PATH; could not write $KREEYA_HOME/auth.json."
+    return 1
+  fi
+  KREEYA_AUTH_PATH="$KREEYA_HOME/auth.json" \
+  KREEYA_AUTH_PROVIDER="$provider" \
+  KREEYA_AUTH_KEY="$api_key" \
+  "$rt" -e '
+    const fs = require("fs");
+    const path = require("path");
+    const authPath = process.env.KREEYA_AUTH_PATH;
+    const provider = process.env.KREEYA_AUTH_PROVIDER;
+    const key = process.env.KREEYA_AUTH_KEY;
+    let data = {};
+    try {
+      data = JSON.parse(fs.readFileSync(authPath, "utf8"));
+    } catch {}
+    if (!data || typeof data !== "object" || Array.isArray(data)) data = {};
+    data[provider] = key;
+    fs.mkdirSync(path.dirname(authPath), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(authPath, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+    fs.chmodSync(authPath, 0o600);
+  '
+}
+
+generate_searxng_secret() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 32
+    return 0
+  fi
+  rt="$(find_json_runtime || true)"
+  if [ -n "$rt" ]; then
+    "$rt" -e 'console.log(require("crypto").randomBytes(32).toString("hex"))'
+    return 0
+  fi
+  # POSIX fallback if neither openssl nor bun/node is present.
+  od -An -tx1 -N 32 /dev/urandom 2>/dev/null | tr -d ' \n'
+  printf '\n'
+}
+
+setup_local_searxng() {
+  port="$KREEYA_SEARXNG_PORT"
+  case "$port" in
+    ''|*[!0-9]*)
+      fail "KREEYA_SEARXNG_PORT must be a numeric TCP port (got: $port)"
+      ;;
+  esac
+
+  searxng_dir="$KREEYA_HOME/searxng"
+  mkdir -p -m 0700 "$searxng_dir"
+
+  settings_file="$searxng_dir/settings.yml"
+  if [ ! -f "$settings_file" ]; then
+    secret_key="$(generate_searxng_secret)"
+    cat >"$settings_file" <<EOF
+use_default_settings: true
+server:
+  secret_key: "$secret_key"
+  limiter: false
+  bind_address: "0.0.0.0"
+  port: 8080
+search:
+  formats:
+    - html
+    - json
+EOF
+    chmod 0600 "$settings_file"
+    log "Wrote local SearXNG settings to $settings_file (JSON API enabled)."
+  else
+    log "Keeping existing SearXNG settings at $settings_file."
+  fi
+
+  start_script="$searxng_dir/start-searxng.sh"
+  cat >"$start_script" <<EOF
+#!/bin/sh
+set -eu
+PORT="\${KREEYA_SEARXNG_PORT:-$port}"
+SEARXNG_DIR="$searxng_dir"
+if ! command -v docker >/dev/null 2>&1; then
+  printf 'ERROR: docker is required to run the local SearXNG container.\n' >&2
+  exit 1
+fi
+docker rm -f kreeya-searxng >/dev/null 2>&1 || true
+docker run -d \\
+  --name kreeya-searxng \\
+  --restart unless-stopped \\
+  -p "127.0.0.1:\${PORT}:8080" \\
+  -v "\${SEARXNG_DIR}:/etc/searxng:rw" \\
+  searxng/searxng:latest >/dev/null
+printf 'Local SearXNG is running at http://127.0.0.1:%s\n' "\$PORT"
+EOF
+  chmod 0700 "$start_script"
+
+  if [ "$KREEYA_SEARXNG_START" != "0" ]; then
+    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+      log "Starting local SearXNG container on http://127.0.0.1:$port ..."
+      if ! "$start_script"; then
+        if [ "$KREEYA_SEARXNG_START" = "1" ]; then
+          fail "Failed to start local SearXNG Docker container."
+        fi
+        warn "Could not start the SearXNG container now; run $start_script later."
+      fi
+    else
+      if [ "$KREEYA_SEARXNG_START" = "1" ]; then
+        fail "KREEYA_SEARXNG_START=1 requested, but Docker is not installed or not running."
+      fi
+      log "Docker is not running; local SearXNG config is ready at $searxng_dir."
+      log "Start it anytime once Docker is running with: $start_script"
+    fi
+  else
+    log "KREEYA_SEARXNG_START=0: skipped starting Docker container; start later with $start_script"
+  fi
+
+  update_kreeya_web_search_config "searxng" "http://127.0.0.1:$port"
+  log "Configured tools.webSearch -> searxng (http://127.0.0.1:$port) in $KREEYA_HOME/config.json."
+}
+
+setup_api_key_search_provider() {
+  provider="$1"
+  env_name="$2"
+  api_key="$KREEYA_SEARCH_API_KEY"
+
+  if [ -z "$api_key" ] && [ -r /dev/tty ] && [ -z "${CI:-}" ]; then
+    printf '[kreeya-install] Enter %s API key (leave empty to set %s later): ' "$provider" "$env_name" >/dev/tty
+    stty -echo </dev/tty 2>/dev/null || true
+    IFS= read -r api_key </dev/tty || api_key=""
+    stty echo </dev/tty 2>/dev/null || true
+    printf '\n' >/dev/tty
+  fi
+
+  if [ -n "$api_key" ]; then
+    store_kreeya_search_api_key "$provider" "$api_key"
+    log "Stored $provider API key in $KREEYA_HOME/auth.json (mode 0600)."
+  else
+    log "No API key entered; set $env_name or run '/login $provider <api-key>' inside Kreeya."
+  fi
+
+  update_kreeya_web_search_config "$provider" ""
+  log "Configured tools.webSearch -> $provider in $KREEYA_HOME/config.json."
+}
+
+setup_web_search() {
+  choice="$KREEYA_SEARCH_PROVIDER"
+
+  if [ -z "$choice" ]; then
+    # Prompt only when an interactive terminal is available and not running in CI.
+    if [ -n "${CI:-}" ] || [ ! -r /dev/tty ] || { [ ! -t 0 ] && [ ! -t 1 ]; }; then
+      log "Non-interactive install: skipping web_search setup (set KREEYA_SEARCH_PROVIDER=searxng|brave|tavily|exa|native|skip to configure automatically)."
+      return 0
+    fi
+    printf '\n' >/dev/tty
+    printf '[kreeya-install] Configure web_search provider (default: 1 - local SearXNG):\n' >/dev/tty
+    printf '  1) Local SearXNG instance (default, self-hosted via Docker, no API key)\n' >/dev/tty
+    printf '  2) Brave Search (API key -> ~/.kreeya/auth.json)\n' >/dev/tty
+    printf '  3) Tavily       (API key -> ~/.kreeya/auth.json)\n' >/dev/tty
+    printf '  4) Exa          (API key -> ~/.kreeya/auth.json)\n' >/dev/tty
+    printf '  5) Native       (use model provider built-in search)\n' >/dev/tty
+    printf '  6) Skip         (leave web_search disabled for now)\n' >/dev/tty
+    printf '[kreeya-install] Select [1-6] (default 1): ' >/dev/tty
+    IFS= read -r selection </dev/tty || selection="6"
+    case "${selection:-1}" in
+      1|searxng) choice="searxng" ;;
+      2|brave)   choice="brave" ;;
+      3|tavily)  choice="tavily" ;;
+      4|exa)     choice="exa" ;;
+      5|native)  choice="native" ;;
+      6|skip)    choice="skip" ;;
+      *)
+        warn "Unrecognized choice '$selection'; skipping web_search setup."
+        choice="skip"
+        ;;
+    esac
+  fi
+
+  case "$choice" in
+    searxng)
+      setup_local_searxng
+      ;;
+    brave)
+      setup_api_key_search_provider "brave" "BRAVE_API_KEY"
+      ;;
+    tavily)
+      setup_api_key_search_provider "tavily" "TAVILY_API_KEY"
+      ;;
+    exa)
+      setup_api_key_search_provider "exa" "EXA_API_KEY"
+      ;;
+    native)
+      update_kreeya_web_search_config "native" ""
+      log "Configured tools.webSearch -> native in $KREEYA_HOME/config.json."
+      ;;
+    skip)
+      log "Skipped web_search provider setup."
+      ;;
+    *)
+      fail "Unknown KREEYA_SEARCH_PROVIDER='$choice'. Expected one of: searxng, brave, tavily, exa, native, skip."
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
 # Reserved browser hook
 # ---------------------------------------------------------------------------
 
@@ -440,6 +709,9 @@ main() {
   export KREEYA_INSTALL_BROWSER
   # bootstrap.sh is bash-only (arrays, [[ ]], BASH_SOURCE); bash was checked above.
   (cd "$src_dir" && bash ./bootstrap.sh)
+
+  # 5. Optional web_search provider setup (local SearXNG by default, or API keys).
+  setup_web_search
 
   log "Kreeya is installed at $src_dir"
   log "Re-run this script at any time to update; run $src_dir/uninstall.sh to remove it."

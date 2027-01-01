@@ -73,15 +73,21 @@ Kreeya works with Nono - an agent sandbox, and as such, has relatively limited c
 
 ### Web search
 
-Kreeya ships a built-in `web_search` tool that returns result titles, URLs, and snippets (it does not fetch page contents — use `browse` for that). It is opt-in (`tools.webSearch.enabled`, default `false`) and only exposed in trusted workspaces. Requests made by the third-party providers go through the network policy and approval flow.
+Kreeya ships a built-in `web_search` tool that returns result titles, URLs, and snippets (it does not fetch page contents — use `browse` for that). It is opt-in (`tools.webSearch.enabled`, default `false`) and only exposed in trusted workspaces. Requests made by third-party providers go through the network policy and approval flow.
 
-By default `tools.webSearch.provider` is `native`, which uses the model provider's own search capability when available (Anthropic, OpenAI, Gemini) with zero extra keys. Native search is performed by the model provider, so it is gated on workspace trust and opt-in rather than on the local network policy. You can instead configure a third-party provider by API key:
+By default `tools.webSearch.provider` is `searxng` pointing at a local self-hosted SearXNG instance (`tools.webSearch.searxngBaseUrl: "http://127.0.0.1:8888"`). `install.sh` offers an optional search-provider setup step (interactive when a TTY is attached, or non-interactive via `KREEYA_SEARCH_PROVIDER=searxng|brave|tavily|exa|native|skip`):
+
+- **Local SearXNG (default):** generates `~/.kreeya/searxng/settings.yml` (JSON API enabled) and `~/.kreeya/searxng/start-searxng.sh` (Docker container bound to `127.0.0.1:8888`, port configurable via `KREEYA_SEARXNG_PORT`), starts it when Docker is running, and enables `tools.webSearch` in `~/.kreeya/config.json`.
+- **API-key providers (`brave`, `tavily`, `exa`):** stores the key in `~/.kreeya/auth.json` (mode `0600`) or reads `BRAVE_API_KEY` / `TAVILY_API_KEY` / `EXA_API_KEY`.
+- **`native`:** uses the model provider's own built-in search capability when available (Anthropic, OpenAI, Gemini) with zero extra keys.
 
 ```json
 {
   "tools": {
     "webSearch": {
-      "provider": "brave",
+      "enabled": true,
+      "provider": "searxng",
+      "searxngBaseUrl": "http://127.0.0.1:8888",
       "maxResults": 5,
       "maxTotalChars": 8000
     }
@@ -89,7 +95,7 @@ By default `tools.webSearch.provider` is `native`, which uses the model provider
 }
 ```
 
-Supported third-party providers are `brave` (`BRAVE_API_KEY`), `tavily` (`TAVILY_API_KEY`), `exa` (`EXA_API_KEY`), and `searxng` (set `tools.webSearch.searxngBaseUrl`; `https:` is required, with `http:` allowed only for `localhost`/`127.0.0.1`). Search keys can also be stored in `~/.kreeya/auth.json`. Results are capped by `tools.webSearch.maxTotalChars` so search output cannot flood the model context.
+For `searxng`, `https:` is required, with `http:` allowed only for `localhost`/`127.0.0.1`. Results are capped by `tools.webSearch.maxTotalChars` so search output cannot flood the model context.
 
 ### Browse
 
@@ -100,7 +106,7 @@ Kreeya ships a built-in `browse` tool that opens a URL in a headless browser, re
   "tools": {
     "browse": {
       "enabled": true,
-      "backend": "playwright",
+      "backend": "camoufox",
       "allowedSites": ["docs.example.com", "cdn.example.com"],
       "maxPageChars": 20000,
       "maxTotalChars": 40000,
@@ -110,7 +116,17 @@ Kreeya ships a built-in `browse` tool that opens a URL in a headless browser, re
 }
 ```
 
-The default backend is `playwright` (headless Chromium). Install it with `pnpm add playwright && pnpm exec playwright install chromium`; the browser binary is not downloaded by `install.sh`/`bootstrap.sh`. `backend` is host-level only — a repository overlay can never switch drivers. `cloakbrowser` ([CloakHQ/CloakBrowser](https://github.com/CloakHQ/CloakBrowser)) is a supported stealth-Chromium alternative (`pnpm add cloakbrowser playwright-core`, with the same route/WebSocket egress gate and `geoip: false` pinned; note that its Chromium binary is downloaded on first launch under CloakHQ's `BINARY-LICENSE.md`), and `extension` is a reserved future option that is not implemented.
+`backend` is host-level only — a repository overlay can never switch drivers. Browser binaries are not downloaded by `install.sh`/`bootstrap.sh`; install your chosen backend before enabling `tools.browse`:
+
+| Backend | Default | Engine / Driver | Install |
+| --- | --- | --- | --- |
+| `camoufox` | **yes** | Anti-detect Firefox (`camoufox-js` + `playwright-core`, `geoip: false` pinned) | `pnpm add camoufox-js playwright-core && pnpm exec camoufox-js fetch` |
+| `patchright` | no | Stealth-patched Playwright fork for Chromium | `pnpm add patchright && pnpm exec patchright install chromium` |
+| `clearcote` | no | Engine-level anti-fingerprint Chromium (`cloud: false` pinned) | `pnpm add clearcote` |
+| `nodriver` | no | Python 3.10+ direct-CDP Chrome controller (stdio JSON-RPC + CDP Fetch egress gate) | `python3 -m pip install nodriver` |
+| `cloakbrowser` | no | Stealth-patched Chromium ([CloakHQ/CloakBrowser](https://github.com/CloakHQ/CloakBrowser), `geoip: false` pinned; binary under `BINARY-LICENSE.md`) | `pnpm add cloakbrowser playwright-core` |
+| `playwright` | no | Stock headless Chromium via Playwright | `pnpm add playwright && pnpm exec playwright install chromium` |
+| `extension` | — | Reserved future option for driving the user's own signed-in browser (not implemented) | — |
 
 **Approval rules.** `browse` with `action: "read"` may be auto-approved for hosts in `tools.browse.allowedSites` (or `security.allowDomains`). `action: "click"` and `action: "type"` always require a fresh approval and are never covered by an allow-session grant. `--yes-in-sandbox` does not apply to network tools.
 

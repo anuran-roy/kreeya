@@ -1,9 +1,11 @@
 import { z } from 'zod'
 import {
+  BrowseBackendIdSchema,
   KreeyaConfig,
   ThemeTokenOverridesSchema,
   UiPreferences,
   UiPreferencesSchema,
+  WebSearchProviderIdSchema,
 } from '@kreeya/protocol'
 
 export type ConfigDiffSignal =
@@ -44,7 +46,7 @@ const PartialUiOverlaySchema = UiPreferencesSchema.omit({ themeOverrides: true }
 const PartialWebSearchOverlaySchema = z
   .object({
     enabled: z.boolean().optional(),
-    provider: z.enum(['native', 'brave', 'tavily', 'exa', 'searxng']).optional(),
+    provider: WebSearchProviderIdSchema.optional(),
     maxResults: z.number().int().positive().optional(),
     maxTotalChars: z.number().int().positive().optional(),
     searxngBaseUrl: z.string().optional(),
@@ -59,7 +61,7 @@ const PartialBrowseOverlaySchema = z
     // keeps the parent's backend: switching drivers (e.g. to the future `extension` backend,
     // which would drive the user's signed-in browser) is a host-level decision, never a
     // repo-overlay one.
-    backend: z.enum(['playwright', 'cloakbrowser', 'extension']).optional(),
+    backend: BrowseBackendIdSchema.optional(),
     allowedSites: z.array(z.string()).optional(),
     maxPageChars: z.number().int().positive().optional(),
     maxTotalChars: z.number().int().positive().optional(),
