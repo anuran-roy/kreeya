@@ -1,12 +1,15 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { execFileSync } from 'node:child_process'
+import { afterEach, describe, expect, it } from 'vitest'
 import {
   buildFleetPrompt,
+  extractAtFileMentions,
   FLEET_USAGE,
   formatFleetComparison,
   formatFleetModels,
+  KreeyaDaemon,
   parseFleetStartArgs,
   resolveFleetMemberRef,
 } from '@kreeya/daemon'
@@ -247,5 +250,122 @@ describe('fleet subagent view', () => {
   it('renders a failed badge for failed fleet members', () => {
     const modal = new AgentsModalController([{ ...baseSummary, status: 'failed' }])
     expect(modal.renderContent(100, 10)).toContain('✗ failed')
+  })
+})
+
+describe('fleet trust gate, cap, and lifecycle', () => {
+  const SCRATCH_BASE = path.join(import.meta.dirname, '..', '..', '.scratch')
+  const cleanups: Array<() => Promise<void>> = []
+
+  afterEach(async () => {
+    for (const fn of cleanups.splice(0).reverse()) {
+      await fn().catch(() => {})
+    }
+  })
+
+  // A harness may pin GIT_DIR/GIT_WORK_TREE to the outer worktree; temp repos need their own.
+  const HARNESS_GIT_ENV = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'] as const
+
+  async function setupDaemon(): Promise<{
+    repo: string
+    home: string
+    daemon: KreeyaDaemon
+  }> {
+    const savedGitEnv = new Map<string, string | undefined>()
+    for (const key of HARNESS_GIT_ENV) {
+      savedGitEnv.set(key, process.env[key])
+      delete process.env[key]
+    }
+    cleanups.push(async () => {
+      for (const [key, value] of savedGitEnv) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    })
+    await fs.mkdir(SCRATCH_BASE, { recursive: true })
+    const base = await fs.mkdtemp(path.join(SCRATCH_BASE, 'kreeya-fleet-'))
+    const repo = path.join(base, 'repo')
+    const home = path.join(base, 'home')
+    await fs.mkdir(repo, { recursive: true })
+    await fs.mkdir(home, { recursive: true })
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo })
+    execFileSync('git', ['config', 'user.name', 'Alice Developer'], { cwd: repo })
+    execFileSync('git', ['config', 'user.email', 'alice@example.com'], { cwd: repo })
+    await fs.writeFile(path.join(repo, 'README.md'), 'main\n', 'utf8')
+    execFileSync('git', ['add', '.'], { cwd: repo })
+    execFileSync('git', ['commit', '-m', 'initial commit'], { cwd: repo })
+
+    const daemon = new KreeyaDaemon({
+      kreeyaHome: home,
+      repoRoot: repo,
+      turnHandler: async () => 'ok',
+    })
+    // Skip daemon.start(): it binds a unix socket, which confined test sandboxes may forbid.
+    await fs.mkdir(path.join(home, 'run'), { recursive: true })
+    await fs.mkdir(path.join(home, 'sessions'), { recursive: true })
+    await fs.mkdir(path.join(home, 'scratch'), { recursive: true })
+    await daemon.config.loadAndStage()
+    cleanups.push(async () => {
+      await daemon.stop()
+      await fs.rm(base, { recursive: true, force: true })
+    })
+    return { repo, home, daemon }
+  }
+
+  it('refuses /fleet on an untrusted repository with a /trust hint', async () => {
+    const { repo, daemon } = await setupDaemon()
+    const session = await daemon.createSession(repo, 'fleet-untrusted')
+    const res = await session.startFleet({ task: 'Fix the bug', models: ['openai/gpt-5'] })
+    expect(res.started).toBe(false)
+    expect(res.output).toContain('[untrusted-workspace]')
+    expect(res.output).toContain('/trust')
+  })
+
+  it('caps the number of fleet members', async () => {
+    const { repo, daemon } = await setupDaemon()
+    await daemon.config.trustRepo(repo)
+    const session = await daemon.createSession(repo, 'fleet-cap')
+    const models = Array.from({ length: 13 }, (_, i) => `provider/model-${i}`)
+    const res = await session.startFleet({ task: 'Fix the bug', models })
+    expect(res.started).toBe(false)
+    expect(res.output).toContain('capped at 12')
+  })
+
+  it('aborts in-flight fleet members and waits for their runs on close', async () => {
+    const { repo, daemon } = await setupDaemon()
+    const session = await daemon.createSession(repo, 'fleet-close')
+    const internals = session as unknown as {
+      subagents: Map<string, { summary: { fleet?: boolean; status?: string }; abort?: (r: string) => void }>
+      fleetRuns: Set<Promise<unknown>>
+    }
+    const abortReasons: string[] = []
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    internals.fleetRuns.add(pending)
+    internals.subagents.set('sub_fleet_1', {
+      summary: { fleet: true, status: 'running' },
+      abort: (reason: string) => {
+        abortReasons.push(reason)
+        release()
+      },
+    })
+
+    await session.close()
+    expect(abortReasons.some((r) => r.includes('fleet stopped'))).toBe(true)
+  })
+
+  it('extracts @file mentions without catastrophic backtracking', () => {
+    expect(extractAtFileMentions('see @src/a.ts, and @README.md.')).toEqual([
+      'src/a.ts',
+      'README.md',
+    ])
+    const evil = `@${'.'.repeat(20_000)}x`
+    const start = Date.now()
+    const mentions = extractAtFileMentions(evil)
+    expect(Date.now() - start).toBeLessThan(1_000)
+    expect(mentions).toHaveLength(1)
+    expect(mentions[0]).toBe(`${'.'.repeat(20_000)}x`)
   })
 })
