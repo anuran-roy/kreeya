@@ -1,4 +1,4 @@
-import { truncateToWidth } from './layout'
+import { displayWidth, wrapTextToWidth } from './layout'
 
 export const OTHER_OPTION_LABEL = 'Other…'
 
@@ -181,7 +181,7 @@ export class QuestionModalController {
     const rule = '─'.repeat(Math.min(width, 84))
     const modeTag = this.multiSelect ? 'multi-select' : 'single-select'
 
-    const optionLines = this.options.map((opt, idx) => {
+    const optionLines = this.options.flatMap((opt, idx) => {
       const pointer = idx === this.selectedIndex ? '▸' : ' '
       const num = `${idx + 1}.`
       let mark: string
@@ -192,21 +192,30 @@ export class QuestionModalController {
       }
       const suffix =
         idx === this.otherIndex && this.otherText.trim()
-          ? ` ("${truncateToWidth(this.otherText.trim(), 28)}")`
+          ? ` ("${this.otherText.trim()}")`
           : idx === this.otherIndex
             ? ' (type custom answer)'
             : ''
-      return truncateToWidth(`${pointer} ${mark} ${num} ${opt}${suffix}`, width)
+      const prefix = `${pointer} ${mark} ${num} `
+      return wrapTextToWidth(`${opt}${suffix}`, width, {
+        firstPrefix: prefix,
+        continuationPrefix: ' '.repeat(displayWidth(prefix)),
+      })
     })
 
     const lines = [
-      truncateToWidth(`? ${this.question} (${modeTag})`, width),
+      ...wrapTextToWidth(`? ${this.question} (${modeTag})`, width, {
+        continuationPrefix: '  ',
+      }),
       rule,
       '',
       ...optionLines,
     ]
     if (this.errorMessage) {
-      lines.push('', truncateToWidth(`✗ ${this.errorMessage}`, width))
+      lines.push(
+        '',
+        ...wrapTextToWidth(`✗ ${this.errorMessage}`, width, { continuationPrefix: '  ' }),
+      )
     }
     return lines.join('\n')
   }
@@ -217,6 +226,6 @@ export class QuestionModalController {
       : this.multiSelect
         ? '↑/↓ or 1-9 move · Space toggle · Enter confirm · Esc cancel'
         : '↑/↓ or 1-9 select · Enter confirm (Other… opens textbox) · Esc cancel'
-    return truncateToWidth(hint, Math.max(40, innerWidth))
+    return wrapTextToWidth(hint, Math.max(40, innerWidth), { continuationPrefix: '  ' }).join('\n')
   }
 }

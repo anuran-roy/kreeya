@@ -1075,7 +1075,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     }
     if (agentsCtrl && agentsModalBox.visible) {
       const innerWidth = Math.max(48, Math.floor(termWidth * 0.84) - 4)
-      const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.74) - 8)
+      const baseMaxVisibleRows = Math.max(5, Math.floor(termHeight * 0.74) - 8)
+      const maxVisibleRows = agentsCtrl.effectiveMaxVisibleRows(innerWidth, baseMaxVisibleRows)
       agentsModalText.content = agentsCtrl.renderContent(innerWidth, maxVisibleRows)
     }
     if (settingsCtrl && settingsModalBox.visible) {
@@ -1084,7 +1085,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     }
     if (modelPickerCtrl && modelPickerBox.visible) {
       const innerWidth = Math.max(44, Math.floor(termWidth * 0.8) - 6)
-      const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
+      const baseMaxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
+      const maxVisibleRows = modelPickerCtrl.effectiveMaxVisibleRows(
+        innerWidth,
+        baseMaxVisibleRows,
+      )
       modelPickerText.content = modelPickerCtrl.renderBody({
         activeModel,
         configuredProviders,
@@ -1094,13 +1099,21 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     }
     if (sessionsCtrl && sessionsModalBox.visible) {
       const innerWidth = Math.max(48, Math.floor(termWidth * 0.84) - 4)
-      const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
+      const baseMaxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
+      const maxVisibleRows = sessionsCtrl.effectiveMaxVisibleRows(innerWidth, baseMaxVisibleRows)
       sessionsModalText.content = sessionsCtrl.renderContent(innerWidth, maxVisibleRows)
     }
     if (apiKeyCtrl && apiKeyModalBox.visible) {
       const innerWidth = Math.max(40, Math.floor(termWidth * 0.72) - 6)
-      apiKeyHeaderText.content = apiKeyCtrl.renderHeader(innerWidth)
-      apiKeyFooterText.content = apiKeyCtrl.renderFooter(innerWidth)
+      const header = apiKeyCtrl.renderHeader(innerWidth)
+      const footer = apiKeyCtrl.renderFooter(innerWidth)
+      apiKeyHeaderText.content = header
+      apiKeyFooterText.content = footer
+      const desiredHeight = header.split('\n').length + footer.split('\n').length + 9
+      apiKeyModalBox.height = Math.min(
+        Math.max(12, desiredHeight),
+        Math.max(12, Math.floor(termHeight * 0.8)),
+      )
     }
     const approval = currentApproval()
     // Start the stray-keystroke grace period whenever a different approval becomes visible.
@@ -1108,15 +1121,31 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     if (approval) {
       approvalModalBox.visible = true
       const innerWidth = Math.max(36, Math.floor(termWidth * 0.76) - 6)
-      approvalModalText.content = renderApprovalModalContent(approval, innerWidth)
+      const content = renderApprovalModalContent(approval, innerWidth)
+      approvalModalText.content = content
+      const desiredHeight = content.split('\n').length + 4
+      approvalModalBox.height = Math.min(
+        Math.max(10, desiredHeight),
+        Math.max(10, Math.floor(termHeight * 0.8)),
+      )
     } else {
       approvalModalBox.visible = false
     }
     if (questionCtrl && questionModalBox.visible) {
       const innerWidth = Math.max(40, Math.floor(termWidth * 0.76) - 6)
-      questionHeaderText.content = questionCtrl.renderHeader(innerWidth)
+      const header = questionCtrl.renderHeader(innerWidth)
+      const footer = questionCtrl.renderFooter(innerWidth)
+      questionHeaderText.content = header
       questionOtherBox.visible = questionCtrl.otherInputActive
-      questionFooterText.content = questionCtrl.renderFooter(innerWidth)
+      questionFooterText.content = footer
+      const otherHeight = questionCtrl.otherInputActive ? 3 : 0
+      const gaps = questionCtrl.otherInputActive ? 2 : 1
+      const desiredHeight =
+        header.split('\n').length + footer.split('\n').length + otherHeight + gaps + 4
+      questionModalBox.height = Math.min(
+        Math.max(12, desiredHeight),
+        Math.max(12, Math.floor(termHeight * 0.8)),
+      )
     }
     renderer.requestRender()
   }
@@ -1125,7 +1154,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
 
   const renderSuggestPopup = () => {
     const maxVisible = getSuggestMaxVisible()
-    const popup = autoSuggest.formatPopup(maxVisible)
+    const popup = autoSuggest.formatPopup(maxVisible, Math.max(20, termWidth - 4))
     const lineCount = popup ? popup.split('\n').length : 0
     suggestBox.height = Math.max(3, Math.min(16, lineCount + 2))
     suggestText.content = popup
@@ -3445,7 +3474,12 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       visible: modelPickerBox.visible && Boolean(modelPickerCtrl),
       onKey: async (key) => {
         if (!modelPickerCtrl) return
-        const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
+        const innerWidth = Math.max(44, Math.floor(termWidth * 0.8) - 6)
+        const baseMaxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
+        const maxVisibleRows = modelPickerCtrl.effectiveMaxVisibleRows(
+          innerWidth,
+          baseMaxVisibleRows,
+        )
         if (key.name === 'escape') {
           closeModelPickerModal()
           return
@@ -3483,7 +3517,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       visible: sessionsModalBox.visible && Boolean(sessionsCtrl),
       onKey: async (key) => {
         if (!sessionsCtrl) return
-        const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
+        const innerWidth = Math.max(48, Math.floor(termWidth * 0.84) - 4)
+        const baseMaxVisibleRows = Math.max(5, Math.floor(termHeight * 0.78) - 11)
+        const maxVisibleRows = sessionsCtrl.effectiveMaxVisibleRows(innerWidth, baseMaxVisibleRows)
         if (key.name === 'escape') {
           closeSessionsModal()
           return
@@ -3513,7 +3549,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       visible: agentsModalBox.visible && Boolean(agentsCtrl),
       onKey: async (key) => {
         if (!agentsCtrl) return
-        const maxVisibleRows = Math.max(5, Math.floor(termHeight * 0.74) - 8)
+        const innerWidth = Math.max(48, Math.floor(termWidth * 0.84) - 4)
+        const baseMaxVisibleRows = Math.max(5, Math.floor(termHeight * 0.74) - 8)
+        const maxVisibleRows = agentsCtrl.effectiveMaxVisibleRows(innerWidth, baseMaxVisibleRows)
         if (key.name === 'escape') {
           closeAgentsModal()
           return
