@@ -1,5 +1,5 @@
 import { SUPPORTED_PROVIDERS, SupportedProviderId } from '@kreeya/llm'
-import { truncateToWidth } from './layout'
+import { wrapTextToWidth } from './layout'
 
 export type ApiKeyModalFieldKey = 'apiKey' | 'baseUrl' | 'model'
 
@@ -233,30 +233,41 @@ export class ApiKeyModalController {
     const width = Math.max(40, innerWidth)
     const rule = '─'.repeat(Math.min(width, 84))
     const hint = this.envHint
+    const labeled = (label: string, value: string) =>
+      wrapTextToWidth(value, width, {
+        firstPrefix: label,
+        continuationPrefix: ' '.repeat(label.length),
+      })
     const lines = [
-      truncateToWidth(`! Connect ${this.providerLabel}`, width),
+      ...wrapTextToWidth(`! Connect ${this.providerLabel}`, width, { continuationPrefix: '  ' }),
       rule,
-      truncateToWidth(`Model:   ${this.pendingModelId}`, width),
+      ...labeled('Model:   ', this.pendingModelId),
     ]
     if (hint.fields?.includes('baseUrl')) {
-      lines.push(truncateToWidth(`Base URL: ${this.baseUrl}`, width))
+      lines.push(...labeled('Base URL: ', this.baseUrl))
     }
     lines.push(
-      truncateToWidth(`No API key found in ~/.kreeya/auth.json or $${hint.envVar}.`, width),
-      truncateToWidth(`Get key: ${hint.keyUrl}`, width),
-      truncateToWidth(`Format:  ${hint.keyHint}`, width),
-      truncateToWidth(`Storage: ~/.kreeya/auth.json (mode 0600, host-only, hidden from nono)`, width),
+      ...wrapTextToWidth(`No API key found in ~/.kreeya/auth.json or $${hint.envVar}.`, width, {
+        continuationPrefix: '  ',
+      }),
+      ...labeled('Get key: ', hint.keyUrl),
+      ...labeled('Format:  ', hint.keyHint),
+      ...labeled('Storage: ', '~/.kreeya/auth.json (mode 0600, host-only, hidden from nono)'),
     )
     if (this.errorMessage) {
-      lines.push('', truncateToWidth(`✗ ${this.errorMessage}`, width))
+      lines.push(
+        '',
+        ...wrapTextToWidth(`✗ ${this.errorMessage}`, width, { continuationPrefix: '  ' }),
+      )
     }
     return lines.join('\n')
   }
 
   renderFooter(innerWidth = 64): string {
-    return truncateToWidth(
+    return wrapTextToWidth(
       'Enter: save key & select model   ·   Esc: cancel back to model picker',
       Math.max(40, innerWidth),
-    )
+      { continuationPrefix: '  ' },
+    ).join('\n')
   }
 }

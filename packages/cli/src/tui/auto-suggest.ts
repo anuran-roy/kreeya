@@ -1,6 +1,7 @@
 import { BUILTIN_MODEL_CATALOG } from '@kreeya/llm'
 import { findSlashCommand, PendingSkillSummary, SLASH_COMMANDS } from '@kreeya/protocol'
 import { HistoryEntry } from './history-navigator'
+import { displayWidth, padEndToWidth, wrapTextToWidth } from './layout'
 import { BUILTIN_THEMES } from './theme'
 
 export interface SuggestionItem {
@@ -224,7 +225,7 @@ export class AutoSuggestEngine {
     return out
   }
 
-  formatPopup(maxVisible = 10): string {
+  formatPopup(maxVisible = 10, maxWidth?: number): string {
     if (!this.isOpen) return ''
     const total = this.items.length
     const limit = Math.max(1, maxVisible)
@@ -233,13 +234,20 @@ export class AutoSuggestEngine {
       start = Math.max(0, Math.min(this.selectedIdx - Math.floor(limit / 2), total - limit))
     }
     const end = Math.min(total, start + limit)
-    const lines = this.items.slice(start, end).map((item, offset) => {
+    const wrap = (line: string): string[] =>
+      maxWidth && maxWidth > 0
+        ? wrapTextToWidth(line, maxWidth, { continuationPrefix: '  ' })
+        : [line]
+    const lines = this.items.slice(start, end).flatMap((item, offset) => {
       const idx = start + offset
       const marker = idx === this.selectedIdx ? '▸' : ' '
-      return `${marker} ${item.label.padEnd(24)} ${item.description}`
+      const label = displayWidth(item.label) <= 24 ? padEndToWidth(item.label, 24) : item.label
+      return wrap(`${marker} ${label} ${item.description}`)
     })
     if (total > limit) {
-      lines.push(`  … ${start + 1}–${end} of ${total}  (↑↓ scroll · Tab accept · Esc dismiss)`)
+      lines.push(
+        ...wrap(`  … ${start + 1}–${end} of ${total}  (↑↓ scroll · Tab accept · Esc dismiss)`),
+      )
     }
     return lines.join('\n')
   }

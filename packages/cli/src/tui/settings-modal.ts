@@ -8,7 +8,7 @@ import {
   UI_TOGGLES,
   UiPreferences,
 } from '@kreeya/protocol'
-import { padEndToWidth, truncateToWidth } from './layout'
+import { displayWidth, padEndToWidth, wrapTextToWidth, wrapTokensToWidth } from './layout'
 import { BUILTIN_THEMES } from './theme'
 
 export type SettingsTab = 'appearance' | 'models' | 'security' | 'skills' | 'session'
@@ -268,10 +268,8 @@ export class SettingsModalController {
 
   renderContent(data: SettingsModalViewData, innerWidth = 72): string {
     const safeWidth = Math.max(40, innerWidth)
-    const tabBar = truncateToWidth(
-      SETTINGS_TABS.map((t) => (t.id === this.activeTab ? `[${t.label}]` : ` ${t.label} `)).join(
-        '  ',
-      ),
+    const tabLines = wrapTokensToWidth(
+      SETTINGS_TABS.map((t) => (t.id === this.activeTab ? `[${t.label}]` : ` ${t.label} `)),
       safeWidth,
     )
 
@@ -279,25 +277,33 @@ export class SettingsModalController {
     if (this.selectedIndex >= rows.length) this.selectedIndex = 0
 
     const labelCol = Math.min(28, Math.floor(safeWidth * 0.42))
-    const rowLines = rows.map((row, idx) => {
+    const rowLines = rows.flatMap((row, idx) => {
       const marker = idx === this.selectedIndex ? '▸' : ' '
       const hint = row.hint ? `  (${row.hint})` : ''
-      const line = `${marker} ${padEndToWidth(row.label, labelCol)} ${row.value}${hint}`
-      return truncateToWidth(line, safeWidth)
+      // Never truncate the label: pad short labels for alignment, let long ones wrap.
+      const labelText =
+        displayWidth(row.label) <= labelCol ? padEndToWidth(row.label, labelCol) : row.label
+      const line = `${marker} ${labelText} ${row.value}${hint}`
+      return wrapTextToWidth(line, safeWidth, { continuationPrefix: '  ' })
     })
 
     const rule = '─'.repeat(Math.min(safeWidth, 100))
+    const statusLines = data.statusMessage
+      ? wrapTextToWidth(`✓ ${data.statusMessage}`, safeWidth, { continuationPrefix: '  ' })
+      : ['']
+    const footerLines = wrapTextToWidth(
+      'Keys: 1-5 / Tab switch · ↑/↓ select · ←/→ or Enter change · Esc close',
+      safeWidth,
+      { continuationPrefix: '  ' },
+    )
     const lines = [
-      tabBar,
+      ...tabLines,
       rule,
       '',
       ...rowLines,
       '',
-      data.statusMessage ? truncateToWidth(`✓ ${data.statusMessage}`, safeWidth) : '',
-      truncateToWidth(
-        'Keys: 1-5 / Tab switch · ↑/↓ select · ←/→ or Enter change · Esc close',
-        safeWidth,
-      ),
+      ...statusLines,
+      ...footerLines,
     ].filter((l, i, arr) => !(l === '' && arr[i - 1] === ''))
 
     return lines.join('\n')

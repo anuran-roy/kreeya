@@ -4,7 +4,13 @@ import {
   SUPPORTED_PROVIDERS,
   SupportedProviderId,
 } from '@kreeya/llm'
-import { formatCompactCount, padEndToWidth, truncateToWidth, wrapTokensToWidth } from './layout'
+import {
+  displayWidth,
+  formatCompactCount,
+  padEndToWidth,
+  wrapTextToWidth,
+  wrapTokensToWidth,
+} from './layout'
 
 export type ProviderFilter = 'all' | SupportedProviderId
 
@@ -194,11 +200,68 @@ export class ModelPickerController {
     return wrapTokensToWidth(tokens, width)
   }
 
-  /** Rows that fit in the modal after accounting for wrapped provider pills. */
+  private renderRowLines(
+    entry: ModelPickerEntry,
+    width: number,
+    pointer: string,
+    activeMark: string,
+    keyMark: string,
+  ): string[] {
+    const labelCol = Math.max(28, width - 26)
+    const ctxTag = `${formatCompactCount(entry.contextWindow)} ctx`
+    const liveTag = entry.source === 'live' ? ' · live' : ''
+    const thinkTag = entry.supportsThinking ? ' · think' : ''
+    const idText =
+      displayWidth(entry.id) <= labelCol ? padEndToWidth(entry.id, labelCol) : entry.id
+    const line = `${pointer} ${activeMark}${keyMark} ${idText} ${ctxTag}${thinkTag}${liveTag}`
+    return wrapTextToWidth(line, width, { continuationPrefix: '  ' })
+  }
+
+  private renderFooterLines(
+    width: number,
+    filteredCount: number,
+    scrollOffset: number,
+    maxRows: number,
+  ): string[] {
+    const scrollHint =
+      filteredCount > maxRows
+        ? `Showing ${scrollOffset + 1}–${Math.min(scrollOffset + maxRows, filteredCount)} of ${filteredCount}`
+        : `${filteredCount} model${filteredCount === 1 ? '' : 's'}`
+    return [
+      ...wrapTextToWidth(
+        `${scrollHint}  ·  Save target: ${this.configScope} config.json${this.statusMessage ? `  ·  ${this.statusMessage}` : ''}`,
+        width,
+        { continuationPrefix: '  ' },
+      ),
+      ...wrapTextToWidth(
+        '↑/↓ select · Enter save · Tab provider · Ctrl+R load live · Ctrl+T scope · Esc back',
+        width,
+        { continuationPrefix: '  ' },
+      ),
+    ]
+  }
+
+  /** Rows that fit in the modal after accounting for wrapped pills, rows, and footer. */
   effectiveMaxVisibleRows(innerWidth: number, baseMaxRows: number): number {
     const width = Math.max(44, innerWidth)
     const extraPillLines = Math.max(0, this.getPillLines(width).length - 1)
-    return Math.max(4, baseMaxRows - extraPillLines)
+    const filtered = this.getFilteredEntries()
+    const extraFooterLines = Math.max(
+      0,
+      this.renderFooterLines(width, filtered.length, 0, baseMaxRows).length - 2,
+    )
+    const lineBudget = Math.max(1, baseMaxRows - extraPillLines - extraFooterLines)
+    if (filtered.length === 0) return 1
+    const start = Math.max(0, Math.min(this.scrollOffset, filtered.length - 1))
+    let used = 0
+    let count = 0
+    for (let i = start; i < filtered.length; i++) {
+      const rowLines = this.renderRowLines(filtered[i], width, ' ', ' ', ' ')
+      if (count > 0 && used + rowLines.length > lineBudget) break
+      used += rowLines.length
+      count++
+    }
+    return Math.max(1, count)
   }
 
   renderBody(params: {
@@ -219,42 +282,31 @@ export class ModelPickerController {
 
     const rows: string[] = []
     if (filtered.length === 0) {
-      rows.push('  (no models match your search — press Backspace or Tab to change provider)')
+      rows.push(
+        ...wrapTextToWidth(
+          '  (no models match your search — press Backspace or Tab to change provider)',
+          width,
+          { continuationPrefix: '  ' },
+        ),
+      )
     } else {
-      const labelCol = Math.max(28, width - 26)
       for (let i = 0; i < visibleSlice.length; i++) {
         const entry = visibleSlice[i]
         const absIdx = this.scrollOffset + i
         const pointer = absIdx === this.selectedIndex ? '▸' : ' '
         const activeMark = entry.id === params.activeModel ? '✓' : ' '
         const keyMark = configuredSet.has(entry.provider) ? '★' : ' '
-        const ctxTag = `${formatCompactCount(entry.contextWindow)} ctx`
-        const liveTag = entry.source === 'live' ? ' · live' : ''
-        const thinkTag = entry.supportsThinking ? ' · think' : ''
         // Put provider first in the row label (`<provider>/<model>`) so the owning provider is never hidden.
-        const line = `${pointer} ${activeMark}${keyMark} ${padEndToWidth(entry.id, labelCol)} ${ctxTag}${thinkTag}${liveTag}`
-        rows.push(truncateToWidth(line, width))
+        rows.push(...this.renderRowLines(entry, width, pointer, activeMark, keyMark))
       }
     }
-
-    const scrollHint =
-      filtered.length > maxRows
-        ? `Showing ${this.scrollOffset + 1}–${Math.min(this.scrollOffset + maxRows, filtered.length)} of ${filtered.length}`
-        : `${filtered.length} model${filtered.length === 1 ? '' : 's'}`
 
     const lines = [
       ...pillLines,
       rule,
       ...rows,
       rule,
-      truncateToWidth(
-        `${scrollHint}  ·  Save target: ${this.configScope} config.json${this.statusMessage ? `  ·  ${this.statusMessage}` : ''}`,
-        width,
-      ),
-      truncateToWidth(
-        '↑/↓ select · Enter save · Tab provider · Ctrl+R load live · Ctrl+T scope · Esc back',
-        width,
-      ),
+      ...this.renderFooterLines(width, filtered.length, this.scrollOffset, maxRows),
     ]
 
     return lines.join('\n')

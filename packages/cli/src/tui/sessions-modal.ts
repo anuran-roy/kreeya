@@ -1,6 +1,6 @@
 import path from 'node:path'
 import { SavedSessionSummary } from '@kreeya/protocol'
-import { padEndToWidth, truncateToWidth } from './layout'
+import { displayWidth, padEndToWidth, wrapTextToWidth } from './layout'
 
 export function formatRelativeTime(iso: string, nowMs = Date.now()): string {
   const ts = Date.parse(iso)
@@ -94,22 +94,111 @@ export class SessionsModalController {
     }
   }
 
+  private renderHeaderLines(innerWidth: number, filteredCount: number, total: number): string[] {
+    return wrapTextToWidth(
+      `Sessions (${filteredCount}/${total})  ·  ${this.sessionsDir}`,
+      innerWidth,
+      { continuationPrefix: '  ' },
+    )
+  }
+
+  private renderFooterLines(innerWidth: number): string[] {
+    return wrapTextToWidth(
+      '↑↓ Navigate · Type to filter · Enter Resume · Ctrl+N New session · Esc Close',
+      innerWidth,
+      { continuationPrefix: '  ' },
+    )
+  }
+
+  private renderRowLines(
+    s: SavedSessionSummary,
+    innerWidth: number,
+    selected: boolean,
+    nowMs: number,
+  ): string[] {
+    const cursor = selected ? '▸' : ' '
+    const isCurrent = s.sessionId === this.currentSessionId
+    const badge = isCurrent ? '[current]' : `[${s.status}]`
+    const turns = `${s.turnCount}t`
+    const rel = formatRelativeTime(s.updatedAt, nowMs)
+    const repoName = path.basename(s.repoRoot)
+    const rawPreview = s.name
+      ? s.name
+      : s.lastPrompt
+        ? `"${s.lastPrompt.replace(/\s+/g, ' ')}"`
+        : `(${repoName})`
+    // Shrink the fixed columns on narrow terminals so the preview always has room.
+    const idWidth = Math.min(21, Math.max(12, Math.floor(innerWidth * 0.28)))
+    const metaWidth = Math.min(22, Math.max(14, Math.floor(innerWidth * 0.32)))
+    const metaText = `${badge} ${turns} ${rel}`
+    const columnsFit =
+      displayWidth(s.sessionId) <= idWidth &&
+      displayWidth(metaText) <= metaWidth &&
+      2 + idWidth + 1 + metaWidth + 1 + 12 <= innerWidth
+    if (columnsFit) {
+      const idCol = padEndToWidth(s.sessionId, idWidth)
+      const metaCol = padEndToWidth(metaText, metaWidth)
+      return wrapTextToWidth(rawPreview, innerWidth, {
+        firstPrefix: `${cursor} ${idCol} ${metaCol} `,
+        continuationPrefix: '  ',
+      })
+    }
+    // Compact fallback: drop the fixed columns rather than truncating the session id.
+    return wrapTextToWidth(`${s.sessionId} ${metaText} ${rawPreview}`, innerWidth, {
+      firstPrefix: `${cursor} `,
+      continuationPrefix: '  ',
+    })
+  }
+
+  /** Entries that fit in the modal after accounting for wrapped header/footer/rows. */
+  effectiveMaxVisibleRows(width: number, baseLineBudget: number, nowMs = Date.now()): number {
+    const innerWidth = Math.max(44, width - 4)
+    const filtered = this.getFilteredEntries()
+    if (filtered.length === 0) return 1
+    const headerLines = this.renderHeaderLines(
+      innerWidth,
+      filtered.length,
+      this.entries.length,
+    ).length
+    const footerLines = this.renderFooterLines(innerWidth).length
+    const extraChrome = Math.max(0, headerLines - 1) + Math.max(0, footerLines - 1)
+    const lineBudget = Math.max(1, baseLineBudget - extraChrome)
+    const start = Math.max(0, Math.min(this.scrollOffset, filtered.length - 1))
+    let used = 0
+    let count = 0
+    for (let i = start; i < filtered.length; i++) {
+      const rowLines = this.renderRowLines(
+        filtered[i],
+        innerWidth,
+        i === this.selectedIndex,
+        nowMs,
+      )
+      if (count > 0 && used + rowLines.length > lineBudget) break
+      used += rowLines.length
+      count++
+    }
+    return Math.max(1, count)
+  }
+
   renderContent(width = 76, maxVisibleRows = 10, nowMs = Date.now()): string {
     const innerWidth = Math.max(44, width - 4)
     const filtered = this.getFilteredEntries()
     const total = this.entries.length
     const lines: string[] = []
 
-    const headerDir = truncateToWidth(this.sessionsDir, Math.max(20, innerWidth - 22))
-    lines.push(`Sessions (${filtered.length}/${total})  ·  ${headerDir}`)
+    lines.push(...this.renderHeaderLines(innerWidth, filtered.length, total))
     lines.push('─'.repeat(Math.min(innerWidth, 88)))
 
     if (filtered.length === 0) {
       lines.push('')
       lines.push(
-        this.query.trim()
-          ? `  No sessions match "${this.query.trim()}".`
-          : '  No saved sessions found. Press Ctrl+N to start a new session.',
+        ...wrapTextToWidth(
+          this.query.trim()
+            ? `  No sessions match "${this.query.trim()}".`
+            : '  No saved sessions found. Press Ctrl+N to start a new session.',
+          innerWidth,
+          { continuationPrefix: '  ' },
+        ),
       )
       lines.push('')
     } else {
@@ -117,24 +206,9 @@ export class SessionsModalController {
       const end = Math.min(filtered.length, start + maxVisibleRows)
 
       for (let i = start; i < end; i++) {
-        const s = filtered[i]
-        const selected = i === this.selectedIndex
-        const cursor = selected ? '▸' : ' '
-        const isCurrent = s.sessionId === this.currentSessionId
-        const badge = isCurrent ? '[current]' : `[${s.status}]`
-        const turns = `${s.turnCount}t`
-        const rel = formatRelativeTime(s.updatedAt, nowMs)
-        const repoName = path.basename(s.repoRoot)
-        const idCol = padEndToWidth(truncateToWidth(s.sessionId, 20), 21)
-        const metaCol = padEndToWidth(`${badge} ${turns} ${rel}`, 22)
-        const previewBudget = Math.max(10, innerWidth - 46)
-        const rawPreview = s.name
-          ? s.name
-          : s.lastPrompt
-            ? `"${s.lastPrompt.replace(/\s+/g, ' ')}"`
-            : `(${repoName})`
-        const preview = truncateToWidth(rawPreview, previewBudget)
-        lines.push(`${cursor} ${idCol} ${metaCol} ${preview}`)
+        lines.push(
+          ...this.renderRowLines(filtered[i], innerWidth, i === this.selectedIndex, nowMs),
+        )
       }
 
       if (filtered.length > maxVisibleRows) {
@@ -146,11 +220,13 @@ export class SessionsModalController {
 
     if (this.statusMessage) {
       lines.push('')
-      lines.push(`  ${truncateToWidth(this.statusMessage, innerWidth - 2)}`)
+      lines.push(
+        ...wrapTextToWidth(`  ${this.statusMessage}`, innerWidth, { continuationPrefix: '  ' }),
+      )
     }
 
     lines.push('─'.repeat(Math.min(innerWidth, 88)))
-    lines.push('↑↓ Navigate · Type to filter · Enter Resume · Ctrl+N New session · Esc Close')
+    lines.push(...this.renderFooterLines(innerWidth))
     return lines.join('\n')
   }
 }

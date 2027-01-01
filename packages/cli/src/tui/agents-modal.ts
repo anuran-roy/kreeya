@@ -1,5 +1,5 @@
 import { SubagentSummary } from '@kreeya/protocol'
-import { padEndToWidth, truncateToWidth } from './layout'
+import { displayWidth, padEndToWidth, truncateToWidth, wrapTextToWidth } from './layout'
 import { formatRelativeTime } from './sessions-modal'
 
 function sortSubagents(list: SubagentSummary[]): SubagentSummary[] {
@@ -80,13 +80,94 @@ export class AgentsModalController {
     }
   }
 
+  private renderHeaderLines(innerWidth: number, total: number, runningCount: number): string[] {
+    return wrapTextToWidth(
+      `Subagents (${total} total · ${runningCount} running)`,
+      innerWidth,
+      { continuationPrefix: '  ' },
+    )
+  }
+
+  private renderFooterLines(innerWidth: number): string[] {
+    return wrapTextToWidth(
+      '↑↓ Navigate · Enter View live progress · d Clean up worktree · Esc Close',
+      innerWidth,
+      { continuationPrefix: '  ' },
+    )
+  }
+
+  private renderRowLines(
+    a: SubagentSummary,
+    innerWidth: number,
+    selected: boolean,
+    nowMs: number,
+  ): string[] {
+    const cursor = selected ? '▸' : ' '
+    const badge = padEndToWidth(statusBadge(a.status), 9)
+    const modeRole = a.role ? `${a.mode}/${a.role}` : a.mode
+    const rel = formatRelativeTime(a.updatedAt, nowMs)
+    const task = a.task.replace(/\s+/g, ' ').trim()
+    // Shrink the fixed columns on narrow terminals so the task preview always has room.
+    const idWidth = Math.min(15, Math.max(8, Math.floor(innerWidth * 0.16)))
+    const modeWidth = Math.min(24, Math.max(10, Math.floor(innerWidth * 0.24)))
+    const columnsFit =
+      displayWidth(a.sessionId) <= idWidth &&
+      displayWidth(modeRole) <= modeWidth &&
+      2 + 9 + 1 + idWidth + 1 + modeWidth + 1 + 7 + 1 + 12 <= innerWidth
+    if (columnsFit) {
+      const idCol = padEndToWidth(a.sessionId, idWidth)
+      const modeCol = padEndToWidth(modeRole, modeWidth)
+      const relCol = padEndToWidth(rel, 7)
+      return wrapTextToWidth(task, innerWidth, {
+        firstPrefix: `${cursor} ${badge} ${idCol} ${modeCol} ${relCol} `,
+        continuationPrefix: '  ',
+      })
+    }
+    // Compact fallback: drop the fixed columns rather than truncating the id/mode.
+    return wrapTextToWidth(
+      `${badge.trim()} ${a.sessionId} ${modeRole} ${rel} ${task}`,
+      innerWidth,
+      {
+        firstPrefix: `${cursor} `,
+        continuationPrefix: '  ',
+      },
+    )
+  }
+
+  /** Entries that fit in the modal after accounting for wrapped header/footer/rows. */
+  effectiveMaxVisibleRows(width: number, baseLineBudget: number, nowMs = Date.now()): number {
+    const innerWidth = Math.max(44, width - 4)
+    const total = this.entries.length
+    if (total === 0) return 1
+    const runningCount = this.entries.filter((e) => e.status === 'running').length
+    const headerLines = this.renderHeaderLines(innerWidth, total, runningCount).length
+    const footerLines = this.renderFooterLines(innerWidth).length
+    const extraChrome = Math.max(0, headerLines - 1) + Math.max(0, footerLines - 1)
+    const lineBudget = Math.max(1, baseLineBudget - extraChrome)
+    const start = Math.max(0, Math.min(this.scrollOffset, total - 1))
+    let used = 0
+    let count = 0
+    for (let i = start; i < total; i++) {
+      const rowLines = this.renderRowLines(
+        this.entries[i],
+        innerWidth,
+        i === this.selectedIndex,
+        nowMs,
+      )
+      if (count > 0 && used + rowLines.length > lineBudget) break
+      used += rowLines.length
+      count++
+    }
+    return Math.max(1, count)
+  }
+
   renderContent(width = 76, maxVisibleRows = 10, nowMs = Date.now()): string {
     const innerWidth = Math.max(44, width - 4)
     const total = this.entries.length
     const runningCount = this.entries.filter((e) => e.status === 'running').length
     const lines: string[] = []
 
-    lines.push(`Subagents (${total} total · ${runningCount} running)`)
+    lines.push(...this.renderHeaderLines(innerWidth, total, runningCount))
     lines.push('─'.repeat(Math.min(innerWidth, 88)))
 
     if (total === 0) {
@@ -98,16 +179,9 @@ export class AgentsModalController {
       const end = Math.min(total, start + maxVisibleRows)
 
       for (let i = start; i < end; i++) {
-        const a = this.entries[i]
-        const cursor = i === this.selectedIndex ? '▸' : ' '
-        const badge = padEndToWidth(statusBadge(a.status), 10)
-        const idCol = padEndToWidth(truncateToWidth(a.sessionId, 14), 15)
-        const modeRole = a.role ? `${a.mode}/${a.role}` : a.mode
-        const modeCol = padEndToWidth(truncateToWidth(modeRole, 23), 24)
-        const rel = padEndToWidth(formatRelativeTime(a.updatedAt, nowMs), 7)
-        const taskBudget = Math.max(10, innerWidth - 61)
-        const taskPreview = truncateToWidth(a.task.replace(/\s+/g, ' ').trim(), taskBudget)
-        lines.push(`${cursor} ${badge} ${idCol} ${modeCol} ${rel} ${taskPreview}`)
+        lines.push(
+          ...this.renderRowLines(this.entries[i], innerWidth, i === this.selectedIndex, nowMs),
+        )
       }
 
       if (total > maxVisibleRows) {
@@ -117,11 +191,13 @@ export class AgentsModalController {
 
     if (this.statusMessage) {
       lines.push('')
-      lines.push(`  ${truncateToWidth(this.statusMessage, innerWidth - 2)}`)
+      lines.push(
+        ...wrapTextToWidth(`  ${this.statusMessage}`, innerWidth, { continuationPrefix: '  ' }),
+      )
     }
 
     lines.push('─'.repeat(Math.min(innerWidth, 88)))
-    lines.push('↑↓ Navigate · Enter View live progress · d Clean up worktree · Esc Close')
+    lines.push(...this.renderFooterLines(innerWidth))
     return lines.join('\n')
   }
 }

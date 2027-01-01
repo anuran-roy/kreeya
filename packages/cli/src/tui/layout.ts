@@ -160,6 +160,94 @@ export function wrapTokensToWidth(tokens: readonly string[], maxCells: number): 
   return lines
 }
 
+function takePrefixByWidth(input: string, maxCells: number): string {
+  let acc = ''
+  let used = 0
+  for (const { segment } of segmenter.segment(input)) {
+    const w = displayWidth(segment)
+    if (used + w > maxCells) break
+    acc += segment
+    used += w
+  }
+  return acc
+}
+
+export interface WrapTextOptions {
+  /** Prefix for the first line (counts toward the width budget). */
+  firstPrefix?: string
+  /** Prefix for continuation lines (defaults to `firstPrefix`). */
+  continuationPrefix?: string
+}
+
+/**
+ * Word-wraps text to fit `maxCells` per line, preserving explicit newlines.
+ * Long words are hard-split on grapheme boundaries. Prefixes count toward the width budget.
+ */
+export function wrapTextToWidth(
+  input: string,
+  maxCells: number,
+  opts: WrapTextOptions = {},
+): string[] {
+  const width = Math.max(1, maxCells)
+  const firstPrefix = opts.firstPrefix ?? ''
+  const continuationPrefix = opts.continuationPrefix ?? firstPrefix
+  const lines: string[] = []
+  let lineIndex = 0
+
+  const prefixFor = (idx: number) => (idx === 0 ? firstPrefix : continuationPrefix)
+  const availableFor = (idx: number) => Math.max(1, width - displayWidth(prefixFor(idx)))
+  const pushLine = (content: string) => {
+    lines.push(`${prefixFor(lineIndex)}${content}`)
+    lineIndex++
+  }
+
+  for (const paragraph of input.split('\n')) {
+    const words = paragraph.split(/\s+/).filter(Boolean)
+    if (words.length === 0) {
+      pushLine('')
+      continue
+    }
+    let current = ''
+    let currentWidth = 0
+    const flush = () => {
+      pushLine(current)
+      current = ''
+      currentWidth = 0
+    }
+    for (const word of words) {
+      let remaining = word
+      while (remaining.length > 0) {
+        const available = availableFor(lineIndex)
+        const remainingWidth = displayWidth(remaining)
+        if (currentWidth === 0) {
+          if (remainingWidth <= available) {
+            current = remaining
+            currentWidth = remainingWidth
+            remaining = ''
+          } else {
+            const chunk = takePrefixByWidth(remaining, available)
+            const safeChunk =
+              chunk || [...segmenter.segment(remaining)][0]?.segment || remaining.slice(0, 1)
+            current = safeChunk
+            currentWidth = displayWidth(safeChunk)
+            remaining = remaining.slice(safeChunk.length)
+            flush()
+          }
+        } else if (currentWidth + 1 + remainingWidth <= available) {
+          current += ` ${remaining}`
+          currentWidth += 1 + remainingWidth
+          remaining = ''
+        } else {
+          flush()
+        }
+      }
+    }
+    if (currentWidth > 0) flush()
+  }
+
+  return lines.length > 0 ? lines : [firstPrefix]
+}
+
 export function padEndToWidth(input: string, targetCells: number): string {
   const truncated = truncateToWidth(input, targetCells)
   const w = displayWidth(truncated)
@@ -344,15 +432,24 @@ export interface ApprovalModalData {
 export function renderApprovalModalContent(data: ApprovalModalData, innerWidth = 64): string {
   const safeWidth = Math.max(36, Math.min(innerWidth, 92))
   const rule = '─'.repeat(safeWidth)
+  const labeled = (label: string, value: string) =>
+    wrapTextToWidth(value, safeWidth, {
+      firstPrefix: label,
+      continuationPrefix: ' '.repeat(label.length),
+    })
   return [
-    `! Approval Required (${data.tool})`,
+    ...wrapTextToWidth(`! Approval Required (${data.tool})`, safeWidth, {
+      continuationPrefix: '  ',
+    }),
     rule,
     '',
-    `Command:  ${truncateToWidth(data.command, safeWidth - 10)}`,
-    `Reason:   ${truncateToWidth(data.reason, safeWidth - 10)}`,
-    `ID:       ${data.approvalId}`,
+    ...labeled('Command:  ', data.command),
+    ...labeled('Reason:   ', data.reason),
+    ...labeled('ID:       ', data.approvalId),
     '',
     rule,
-    '[y] Allow Once    [s] Allow Session    [n / Esc] Deny',
+    ...wrapTextToWidth('[y] Allow Once    [s] Allow Session    [n / Esc] Deny', safeWidth, {
+      continuationPrefix: '  ',
+    }),
   ].join('\n')
 }
