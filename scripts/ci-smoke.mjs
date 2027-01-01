@@ -12,6 +12,9 @@ import os from 'node:os'
 import path from 'node:path'
 
 const kreeyaBin = process.env.KREEYA_BIN || 'kreeya'
+const CONFIG_SCHEMA_URL = JSON.parse(
+  fs.readFileSync(new URL('../schema/config.schema.json', import.meta.url), 'utf8'),
+).$id
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kreeya-smoke-'))
 const home = path.join(tmp, 'kreeya-home')
 const repo = path.join(tmp, 'repo')
@@ -64,6 +67,7 @@ server.listen(0, '127.0.0.1', () => {
     path.join(home, 'config.json'),
     JSON.stringify(
       {
+        $schema: CONFIG_SCHEMA_URL,
         rootServices: {
           classifierMode: 'shadow',
           providers: { openai: { baseUrl: `http://127.0.0.1:${addr.port}/v1` } },

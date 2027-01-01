@@ -1,6 +1,10 @@
 import { z } from 'zod'
 import { WebToolsConfigSchema } from './web-tools'
 
+/** Canonical URL written into `$schema` in every Kreeya `config.json`. */
+export const CONFIG_SCHEMA_URL =
+  'https://raw.githubusercontent.com/anuran-roy/kreeya/main/schema/config.schema.json'
+
 export const DEFAULT_PACKAGE_REGISTRY_DOMAINS = [
   'registry.npmjs.org',
   'registry.yarnpkg.com',

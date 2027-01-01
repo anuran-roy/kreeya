@@ -1,4 +1,7 @@
+import fs from 'node:fs'
 import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   CloakBrowserBackend,
@@ -23,6 +26,16 @@ interface WsRouteCallback {
     close(opts?: { code?: number; reason?: string }): void
     connectToServer(): void
   }): Promise<void> | void
+}
+
+function hasCloakBrowserLicense(): boolean {
+  if ((process.env.CLOAKBROWSER_LICENSE_KEY ?? '').trim().length > 0) return true
+  const cacheDir = process.env.CLOAKBROWSER_CACHE_DIR || path.join(os.homedir(), '.cloakbrowser')
+  try {
+    return fs.readFileSync(path.join(cacheDir, 'license.key'), 'utf8').trim().length > 0
+  } catch {
+    return false
+  }
 }
 
 function makeFakeCloakModule() {
@@ -222,53 +235,67 @@ describe('CloakBrowserBackend', () => {
     ).rejects.toThrow(/CloakBrowser license check failed/)
   })
 
-  it('live integration (runs only when cloakbrowser + playwright-core are installed)', async () => {
-    let installed = false
-    try {
-      const modId: string = 'cloakbrowser'
-      const pwId: string = 'playwright-core'
-      await import(/* @vite-ignore */ modId)
-      await import(/* @vite-ignore */ pwId)
-      installed = true
-    } catch {
-      installed = false
-    }
-    if (!installed) return
+  it(
+    'live integration (runs only when cloakbrowser + playwright-core are installed and a license key is configured)',
+    async (ctx) => {
+      if (!hasCloakBrowserLicense()) {
+        console.warn(
+          '[cloakbrowser-backend.test] Skipping CloakBrowser live integration test: no license key configured. Set CLOAKBROWSER_LICENSE_KEY or run `cloakbrowser login`.',
+        )
+        ctx.skip()
+        return
+      }
 
-    const server = http.createServer((_req, res) => {
-      res.writeHead(200, { 'Content-Type': 'text/html' })
-      res.end('<html><head><title>Cloak Live</title></head><body><h1>cloak-live-ok</h1></body></html>')
-    })
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const addr = server.address()
-    if (!addr || typeof addr === 'string') {
-      server.close()
-      throw new Error('Failed to bind local test server')
-    }
+      let installed = false
+      try {
+        const modId: string = 'cloakbrowser'
+        const pwId: string = 'playwright-core'
+        await import(/* @vite-ignore */ modId)
+        await import(/* @vite-ignore */ pwId)
+        installed = true
+      } catch {
+        installed = false
+      }
+      if (!installed) return
 
-    const backend = new CloakBrowserBackend()
-    try {
-      const allowedUrl = `http://127.0.0.1:${addr.port}/`
-      const page = await backend.open(allowedUrl, {
-        authorizeNavigation: (u) =>
-          new URL(u).hostname === '127.0.0.1'
-            ? { allow: true }
-            : { allow: false, reason: 'blocked' },
+      const server = http.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+        res.end(
+          '<html><head><title>Cloak Live</title></head><body><h1>cloak-live-ok</h1></body></html>',
+        )
       })
-      expect(await page.title()).toBe('Cloak Live')
-      expect(await page.text()).toContain('cloak-live-ok')
-      await page.close()
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+      const addr = server.address()
+      if (!addr || typeof addr === 'string') {
+        server.close()
+        throw new Error('Failed to bind local test server')
+      }
 
-      await expect(
-        backend.open('https://blocked.invalid/', {
-          authorizeNavigation: () => ({ allow: false, reason: 'blocked' }),
-        }),
-      ).rejects.toThrow(/Failed to open/)
-    } finally {
-      await backend.close()
-      server.close()
-    }
-  }, 60_000)
+      const backend = new CloakBrowserBackend()
+      try {
+        const allowedUrl = `http://127.0.0.1:${addr.port}/`
+        const page = await backend.open(allowedUrl, {
+          authorizeNavigation: (u) =>
+            new URL(u).hostname === '127.0.0.1'
+              ? { allow: true }
+              : { allow: false, reason: 'blocked' },
+        })
+        expect(await page.title()).toBe('Cloak Live')
+        expect(await page.text()).toContain('cloak-live-ok')
+        await page.close()
+
+        await expect(
+          backend.open('https://blocked.invalid/', {
+            authorizeNavigation: () => ({ allow: false, reason: 'blocked' }),
+          }),
+        ).rejects.toThrow(/Failed to open/)
+      } finally {
+        await backend.close()
+        server.close()
+      }
+    },
+    60_000,
+  )
 })
 
 describe('createBrowseBackend', () => {
