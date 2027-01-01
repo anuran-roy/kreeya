@@ -16,5 +16,10 @@
     "cordis": "4.0.0-rc.16",
     "typescript": "^5.8.3",
     "vitest": "5.1.2"
+  },
+  "dependencies": {
+    "cloakbrowser": "^0.8.1",
+    "playwright": "^1.66.1",
+    "playwright-core": "^1.66.1"
   }
 }
