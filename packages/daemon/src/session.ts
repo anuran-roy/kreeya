@@ -1776,7 +1776,11 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
             temperature: config.preferences.temperature,
             thinkingLevel: config.preferences.thinkingLevel,
             signal: turnCtx.signal,
-            ...(config.tools.webSearch.enabled &&
+            // Native search is a provider-side egress path: it must be gated on workspace
+            // trust exactly like the web_search tool itself, and it is opt-in (enabled
+            // defaults to false). See the reviewer's B1 finding.
+            ...(isRepoTrusted &&
+            config.tools.webSearch.enabled &&
             config.tools.webSearch.provider === 'native' &&
             providerSupportsNativeSearch(spec)
               ? { nativeSearch: { enabled: true, maxUses: 5 } }

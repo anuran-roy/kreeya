@@ -11,7 +11,7 @@ export const WebSearchProviderIdSchema = z.enum([
 export type WebSearchProviderId = z.infer<typeof WebSearchProviderIdSchema>
 
 export const WebSearchConfigSchema = z.object({
-  enabled: z.boolean().default(true),
+  enabled: z.boolean().default(false),
   /** `native` uses the model provider's own search (Anthropic/OpenAI/Gemini). */
   provider: WebSearchProviderIdSchema.default('native'),
   maxResults: z.number().int().positive().default(5),

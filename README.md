@@ -72,9 +72,9 @@ Kreeya works with Nono - an agent sandbox, and as such, has relatively limited c
 
 ### Web search
 
-Kreeya ships a built-in `web_search` tool that returns result titles, URLs, and snippets (it does not fetch page contents — that belongs to the separate `browse` roadmap feature). It is only exposed in trusted workspaces, and every outbound request goes through the network policy and approval flow.
+Kreeya ships a built-in `web_search` tool that returns result titles, URLs, and snippets (it does not fetch page contents — that belongs to the separate `browse` roadmap feature). It is opt-in (`tools.webSearch.enabled`, default `false`) and only exposed in trusted workspaces. Requests made by the third-party providers go through the network policy and approval flow.
 
-By default `tools.webSearch.provider` is `native`, which uses the model provider's own search capability when available (Anthropic, OpenAI, Gemini) with zero extra keys or egress. You can instead configure a third-party provider by API key:
+By default `tools.webSearch.provider` is `native`, which uses the model provider's own search capability when available (Anthropic, OpenAI, Gemini) with zero extra keys. Native search is performed by the model provider, so it is gated on workspace trust and opt-in rather than on the local network policy. You can instead configure a third-party provider by API key:
 
 ```json
 {

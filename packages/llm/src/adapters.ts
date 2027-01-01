@@ -266,9 +266,11 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         parameters: t.inputSchema,
       },
     }))
-    if (req.nativeSearch?.enabled) {
-      openAiTools.push({ type: 'web_search_preview' })
-    }
+    // Chat Completions does not accept the Responses-API `web_search_preview` tool type in
+    // `tools` (only `function`/`custom`). Native web search on this endpoint is the
+    // top-level `web_search_options` field, and only the `*-search-preview` models support
+    // it. For every other model we simply do not inject anything.
+    const supportsOpenAiWebSearch = /search-preview/i.test(modelName)
 
     const res = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
@@ -286,6 +288,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         stream_options: { include_usage: true },
         ...(this.id === 'openrouter' ? { usage: { include: true } } : {}),
         messages: buildOpenAiMessages(req),
+        ...(req.nativeSearch?.enabled && supportsOpenAiWebSearch ? { web_search_options: {} } : {}),
         ...(openAiTools.length > 0 ? { tools: openAiTools } : {}),
       }),
     })

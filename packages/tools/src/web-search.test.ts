@@ -5,11 +5,11 @@ import { KreeyaConfigSchema } from '@kreeya/protocol'
 import { SessionToolsService } from './tools'
 
 function makeTools(cfgOverrides: Record<string, unknown> = {}) {
+  const webSearchOverride = (cfgOverrides.webSearch ?? {}) as Record<string, unknown>
   const cfg = KreeyaConfigSchema.parse({
     security: { allowDomains: ['api.search.brave.com'] },
     tools: {
-      webSearch: { provider: 'brave', maxTotalChars: 120 },
-      ...cfgOverrides,
+      webSearch: { enabled: true, provider: 'brave', maxTotalChars: 120, ...webSearchOverride },
     },
   })
   const ctx = new Context()
@@ -31,6 +31,19 @@ describe('SessionToolsService.webSearch', () => {
     const { tools } = makeTools()
     expect(tools.availableToolNames).toContain('web_search')
     expect(tools.availableToolNames).not.toContain('browse')
+  })
+
+  it('is opt-in: web search is disabled by default', () => {
+    const cfg = KreeyaConfigSchema.parse({})
+    expect(cfg.tools.webSearch.enabled).toBe(false)
+    const ctx = new Context()
+    new ExecPolicyService(ctx, () => cfg)
+    const tools = new SessionToolsService(ctx, {
+      readOnly: false,
+      getTurnConfig: () => cfg,
+      resolveSecret: async () => 'test-key',
+    })
+    expect(tools.availableToolNames).not.toContain('web_search')
   })
 
   it('returns titles, URLs, and snippets capped by maxTotalChars', async () => {
@@ -69,7 +82,7 @@ describe('SessionToolsService.webSearch', () => {
     // Remove the allowlist entry so the policy asks.
     const cfg = KreeyaConfigSchema.parse({
       security: { allowDomains: [] },
-      tools: { webSearch: { provider: 'brave' } },
+      tools: { webSearch: { enabled: true, provider: 'brave' } },
     })
     const ctx = new Context()
     new ExecPolicyService(ctx, () => cfg)

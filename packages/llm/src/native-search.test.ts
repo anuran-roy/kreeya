@@ -80,7 +80,7 @@ describe('native web search payloads', () => {
     ])
   })
 
-  it('adds the OpenAI web_search_preview tool when enabled', async () => {
+  it('sends web_search_options only for OpenAI search-preview models', async () => {
     let capturedBody: Record<string, unknown> | undefined
     vi.stubGlobal(
       'fetch',
@@ -96,13 +96,27 @@ describe('native web search payloads', () => {
       }),
     )
     const adapter = new OpenAICompatibleAdapter('openai')
+
+    // A regular model has no native web search on Chat Completions: inject nothing.
     for await (const _ of adapter.stream(
       baseRequest(openaiModel, { enabled: true }),
       'sk-test',
     )) {
       // drain
     }
-    expect(capturedBody?.tools).toEqual([{ type: 'web_search_preview' }])
+    expect(capturedBody?.web_search_options).toBeUndefined()
+    expect(capturedBody?.tools).toBeUndefined()
+
+    // A search-preview model gets the documented top-level field, never a `tools` entry.
+    const searchModel: ModelSpec = { ...openaiModel, id: 'openai/gpt-4o-search-preview' }
+    for await (const _ of adapter.stream(
+      baseRequest(searchModel, { enabled: true }),
+      'sk-test',
+    )) {
+      // drain
+    }
+    expect(capturedBody?.web_search_options).toEqual({})
+    expect(capturedBody?.tools).toBeUndefined()
   })
 
   it('adds the Gemini google_search grounding tool when enabled', async () => {
