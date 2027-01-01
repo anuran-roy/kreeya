@@ -139,15 +139,15 @@ The default backend is `playwright` (headless Chromium). Install it with `pnpm a
 
 Issue index: [roadmap/README.md](roadmap/README.md).
 
-- [ ] [More LLM providers](roadmap/llm-providers.md) ([#35](https://github.com/anuran-roy/kreeya/issues/35)): add providers beyond OpenAI, Anthropic, OpenRouter, Gemini (AI Studio and Vertex AI) and AWS Bedrock, and fix Bedrock.
+- [x] [More LLM providers](roadmap/llm-providers.md) ([#35](https://github.com/anuran-roy/kreeya/issues/35)): add providers beyond OpenAI, Anthropic, OpenRouter, Gemini (AI Studio and Vertex AI) and AWS Bedrock, and fix Bedrock.
 - [ ] [Fullscreen and viewport handling](roadmap/fullscreen-and-viewport.md) ([#36](https://github.com/anuran-roy/kreeya/issues/36)): fullscreen mode, word wrap, viewport detection.
 - [ ] [Prompt box fixes](roadmap/prompt-box.md) ([#37](https://github.com/anuran-roy/kreeya/issues/37)): native multiline paste (no more `/edit` workaround) and image paste.
 - [ ] [Built-in skill slash commands](roadmap/skills-slash-commands.md) ([#38](https://github.com/anuran-roy/kreeya/issues/38)): `/<SKILL_NAME>` for skills that ship with Kreeya.
-- [ ] [Web search tool](roadmap/web-search.md) ([#39](https://github.com/anuran-roy/kreeya/issues/39)): a built-in web search tool, with optional third-party providers.
-- [ ] [Browser extension](roadmap/browse.md) ([#40](https://github.com/anuran-roy/kreeya/issues/40)): a `browse()` tool backed by the user's browser or a headless agentic browser.
+- [x] [Web search tool](roadmap/web-search.md) ([#39](https://github.com/anuran-roy/kreeya/issues/39)): a built-in web search tool, with optional third-party providers.
+- [x] [Browser extension](roadmap/browse.md) ([#40](https://github.com/anuran-roy/kreeya/issues/40)): a `browse()` tool backed by Playwright or CloakBrowser (with an extension backend seam reserved).
 - [ ] [Token efficiency and swappable compaction](roadmap/compaction.md) ([#41](https://github.com/anuran-roy/kreeya/issues/41)): better token use and a pluggable compaction substrate.
-- [ ] [One-line installer](roadmap/installer.md) ([#42](https://github.com/anuran-roy/kreeya/issues/42)): a `curl -fsSL ... | sh` script that installs pnpm, bun and nono if needed.
-- [ ] [`/fleet`](roadmap/fleet.md) ([#43](https://github.com/anuran-roy/kreeya/issues/43)): detect other coding agents on the machine and run them on tasks in sandboxed worktrees.
+- [x] [One-line installer](roadmap/installer.md) ([#42](https://github.com/anuran-roy/kreeya/issues/42)): a `curl -fsSL ... | sh` script that installs pnpm, bun and nono if needed.
+- [x] [`/fleet`](roadmap/fleet.md) ([#43](https://github.com/anuran-roy/kreeya/issues/43)): run several Kreeya instances in parallel with different models in sandboxed worktrees, then compare and merge the best result.
 
 ## Requirements
 

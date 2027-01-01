@@ -8,16 +8,17 @@ All issues: [`Roadmap:` issues on GitHub](https://github.com/anuran-roy/kreeya/i
 
 | Issue | Feature | Page |
 |---|---|---|
-| [#35](https://github.com/anuran-roy/kreeya/issues/35) | More LLM providers | [llm-providers.md](llm-providers.md) |
 | [#36](https://github.com/anuran-roy/kreeya/issues/36) | Fullscreen and viewport handling | [fullscreen-and-viewport.md](fullscreen-and-viewport.md) |
 | [#37](https://github.com/anuran-roy/kreeya/issues/37) | Prompt box fixes | [prompt-box.md](prompt-box.md) |
 | [#38](https://github.com/anuran-roy/kreeya/issues/38) | Built-in skill slash commands | [skills-slash-commands.md](skills-slash-commands.md) |
-| [#39](https://github.com/anuran-roy/kreeya/issues/39) | Web search tool | [web-search.md](web-search.md) |
-| [#40](https://github.com/anuran-roy/kreeya/issues/40) | Browser extension: `browse()` | [browse.md](browse.md) |
 | [#41](https://github.com/anuran-roy/kreeya/issues/41) | Token efficiency and swappable compaction | [compaction.md](compaction.md) |
-| [#42](https://github.com/anuran-roy/kreeya/issues/42) | One-line installer | [installer.md](installer.md) |
-| [#43](https://github.com/anuran-roy/kreeya/issues/43) | `/fleet` | [fleet.md](fleet.md) |
 
 ## Closed
 
-None yet.
+| Issue | Feature | Page |
+|---|---|---|
+| [#35](https://github.com/anuran-roy/kreeya/issues/35) | More LLM providers | [llm-providers.md](llm-providers.md) |
+| [#39](https://github.com/anuran-roy/kreeya/issues/39) | Web search tool | [web-search.md](web-search.md) |
+| [#40](https://github.com/anuran-roy/kreeya/issues/40) | Browser extension: `browse()` | [browse.md](browse.md) |
+| [#42](https://github.com/anuran-roy/kreeya/issues/42) | One-line installer | [installer.md](installer.md) |
+| [#43](https://github.com/anuran-roy/kreeya/issues/43) | `/fleet` | [fleet.md](fleet.md) |
