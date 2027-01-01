@@ -51,7 +51,7 @@ I have had enough of AI agents or swarms, or whatever you call it, messing up co
 - **Safety classifier model** - A stateless `kreeya-classifier` sits between shell commands and execution (fail-closed in `enforce` mode) that ships by default, and you can bring your own local classifier model (unlike some mis-anthropists 😎).
 - **Explicit skill use approval** - In Kreeya, the user must approve the skills that they are willing to use in the workspace. Skills cannot auto-download other skills and run them without the user's explicit consent. That reduces your chances of getting compromised from the new generation of [skill-based supply chain attacks](https://www.stepsecurity.io/blog/fake-ai-agent-skills-topped-skills-sh-and-dropped-a-windows-infostealer).
 - **Explicit workspace trust requirement** - Yes, every workspace is assumed to be untrusted by default. And yes, you have to explicitly trust a workspace with the `/trust` command.
-- **Multi-provider, OpenCode-style TUI** - Streaming Markdown, interleaved thinking, red/green unified diffs (`Ctrl+O` to expand/collapse), `@file` workspace mentions, message queuing, `Esc` turn interruption, multi-session tabs (`Ctrl+T`), session resume (`--resume`, `/sessions`, `/new`, `/export`), and searchable model switching (`Ctrl+M`) across **OpenRouter, OpenAI, Anthropic, Google Gemini Studio, Google Vertex AI, and Amazon Bedrock**.
+- **Multi-provider, OpenCode-style TUI** - Streaming Markdown, interleaved thinking, red/green unified diffs (`Ctrl+O` to expand/collapse), `@file` workspace mentions, message queuing, `Esc` turn interruption, multi-session tabs (`Ctrl+T`), session resume (`--resume`, `/sessions`, `/new`, `/export`), and searchable model switching (`Ctrl+M`) across **OpenRouter, OpenAI, Anthropic, Google Gemini Studio, Google Vertex AI, Amazon Bedrock, Azure OpenAI, Mistral, Groq, DeepSeek, xAI, Ollama, LM Studio, vLLM, and any OpenAI-compatible endpoint**.
 
 ## Quirks
 
@@ -67,6 +67,28 @@ Kreeya edits everything in git worktrees, so that they are tractable. This means
 
 ### Limited bash capabilities while doing task
 Kreeya works with Nono - an agent sandbox, and as such, has relatively limited capabilities compared to the actual shell in your PC. This is (again) done to prevent irreversible losses.
+
+## Tools
+
+### Web search
+
+Kreeya ships a built-in `web_search` tool that returns result titles, URLs, and snippets (it does not fetch page contents — that belongs to the separate `browse` roadmap feature). It is only exposed in trusted workspaces, and every outbound request goes through the network policy and approval flow.
+
+By default `tools.webSearch.provider` is `native`, which uses the model provider's own search capability when available (Anthropic, OpenAI, Gemini) with zero extra keys or egress. You can instead configure a third-party provider by API key:
+
+```json
+{
+  "tools": {
+    "webSearch": {
+      "provider": "brave",
+      "maxResults": 5,
+      "maxTotalChars": 8000
+    }
+  }
+}
+```
+
+Supported third-party providers are `brave` (`BRAVE_API_KEY`), `tavily` (`TAVILY_API_KEY`), `exa` (`EXA_API_KEY`), and `searxng` (set `tools.webSearch.searxngBaseUrl`; `https:` is required, with `http:` allowed only for `localhost`/`127.0.0.1`). Search keys can also be stored in `~/.kreeya/auth.json`. Results are capped by `tools.webSearch.maxTotalChars` so search output cannot flood the model context.
 
 ## Limitations
 
@@ -97,7 +119,13 @@ Kreeya works with Nono - an agent sandbox, and as such, has relatively limited c
 ## Quick Start
 
 ```bash
-# Install dependencies, initialize ~/.kreeya/, and symlink kreeya onto PATH
+# One-line install (Linux and macOS): installs pnpm, bun and nono if they are
+# missing, fetches Kreeya, and runs bootstrap.sh. Safe to re-run, so the same
+# command doubles as an updater. Remove with uninstall.sh from the checkout.
+# NOTE: the hosting URL below is provisional until #42 settles where install.sh lives.
+curl -fsSL https://raw.githubusercontent.com/anuran-roy/kreeya/main/install.sh | sh
+
+# ...or, from a clone: install dependencies, initialize ~/.kreeya/, and symlink kreeya onto PATH
 ./bootstrap.sh
 which kreeya
 

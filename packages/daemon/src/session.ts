@@ -304,6 +304,15 @@ export function resolveOrSynthesizeModelSpec(
   }
 }
 
+function providerSupportsNativeSearch(spec: ModelSpec): boolean {
+  return (
+    spec.provider === 'anthropic' ||
+    spec.provider === 'openai' ||
+    spec.provider === 'google-studio' ||
+    spec.provider === 'google-vertex'
+  )
+}
+
 function buildLlmToolsForSession(
   tools: SessionToolsService,
   opts: { hasQuestionBroker?: boolean; canSpawnSubagent?: boolean; isRepoTrusted?: boolean } = {},
@@ -377,6 +386,25 @@ function buildLlmToolsForSession(
       inputSchema: { type: 'object', properties: {} },
     },
   ]
+
+  if (trusted && available.has('web_search')) {
+    defs.push({
+      name: 'web_search',
+      description:
+        'Search the web and return titles, URLs, and snippets. Does not fetch page contents.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Search query.' },
+          maxResults: {
+            type: 'integer',
+            description: 'Optional maximum number of results to return.',
+          },
+        },
+        required: ['query'],
+      },
+    })
+  }
 
   if (trusted) {
     defs.push({
@@ -650,6 +678,7 @@ async function executeLlmToolCall(
     sessionCtx: Context
     isRepoTrusted: boolean
     autoApproveInSandbox?: boolean
+    nativeSearchAvailable?: boolean
     spawnChild?: (spec: SubagentSpec) => Promise<SubagentResult>
     messageChild?: (subagentId: string, message: string) => Promise<SubagentResult>
     applyChildChanges?: (
@@ -824,6 +853,65 @@ async function executeLlmToolCall(
           .filter(Boolean)
           .join('\n')
         return { output: truncateWithNotice(combined, 32_000), isError: (res.exec?.code ?? 0) !== 0 }
+      }
+      case 'web_search': {
+        if (extraCtx && !extraCtx.isRepoTrusted) {
+          return {
+            output:
+              '[untrusted-workspace] Web search is disabled until the user runs /trust in this repository.',
+            isError: true,
+          }
+        }
+        const query = String(input.query ?? '').trim()
+        if (!query) return { output: 'web_search requires a non-empty query.', isError: true }
+        const maxResults =
+          typeof input.maxResults === 'number' && Number.isFinite(input.maxResults)
+            ? input.maxResults
+            : undefined
+        let res = await tools.webSearch(query, {
+          signal,
+          trusted: extraCtx?.isRepoTrusted === true,
+          maxResults,
+          nativeSearchAvailable: extraCtx?.nativeSearchAvailable,
+        })
+        if (res.meta?.decision === 'ask') {
+          // Deliberately do NOT honour autoApproveInSandbox for network tools: that flag is
+          // about nono confinement, not egress consent.
+          if (extraCtx?.sessionCtx.approvalBroker) {
+            const approval = await extraCtx.sessionCtx.approvalBroker.requestApproval({
+              sessionId: extraCtx.rootSessionId,
+              tool: 'web_search',
+              command: res.meta.url ?? query,
+              reason: res.meta.reason ?? 'network access requires approval',
+              repoRoot: extraCtx.sessionCtx.workspace?.paths.repoRoot,
+              isRepoTrusted: extraCtx.isRepoTrusted,
+              signal,
+            })
+            if (approval.decision === 'allow-once' || approval.decision === 'allow-session') {
+              res = await tools.webSearch(query, {
+                signal,
+                trusted: extraCtx.isRepoTrusted === true,
+                maxResults,
+                approvedByUser: true,
+                nativeSearchAvailable: extraCtx.nativeSearchAvailable,
+              })
+            } else {
+              return { output: formatApprovalDenialMessage(approval.denialReason), isError: true }
+            }
+          } else {
+            return {
+              output: `[policy:ask] ${res.meta.reason ?? 'network access requires approval'}`,
+              isError: true,
+            }
+          }
+        }
+        if (res.meta?.decision === 'deny') {
+          return {
+            output: `[policy:deny] ${res.meta.reason ?? 'network access denied'}`,
+            isError: true,
+          }
+        }
+        return { output: res.text, isError: res.isError }
       }
       case 'ask_user': {
         if (!extraCtx?.sessionCtx.questionBroker) {
@@ -1342,9 +1430,16 @@ async function expandAtFileContext(
 }
 
 /** Tells the model what the run_shell sandbox allows, so it doesn't spend calls probing blocks. */
-export function formatSandboxRules(allowDomains: readonly string[]): string {
+export function formatSandboxRules(
+  allowDomains: readonly string[],
+  networkTools?: string[],
+): string {
   const network = allowDomains.length > 0 ? `only ${allowDomains.join(', ')}` : 'blocked'
-  return `Sandbox: run_shell runs inside a sandbox. Writes work only in the worktree and in HOME (a per-session scratch dir). Network: ${network}. Language toolchains on PATH (go, cargo, python, node, ...) can be run but not modified. A "Permission denied" or network error on a path outside the worktree comes from the sandbox, not the project: do not investigate it; work around it or report it.`
+  const toolsSentence =
+    networkTools && networkTools.length > 0
+      ? ` Network tools available: ${networkTools.join(', ')} (each outbound request goes through the network policy and approval flow).`
+      : ''
+  return `Sandbox: run_shell runs inside a sandbox. Writes work only in the worktree and in HOME (a per-session scratch dir). Network: ${network}. Language toolchains on PATH (go, cargo, python, node, ...) can be run but not modified. A "Permission denied" or network error on a path outside the worktree comes from the sandbox, not the project: do not investigate it; work around it or report it.${toolsSentence}`
 }
 
 export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> {
@@ -1441,7 +1536,14 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     isRepoTrusted
       ? 'When the user asks you to create, edit, or inspect files, you MUST call the provided tools (write_file, edit_file, read_file, glob_files, grep_files, run_shell) and keep working across tool calls until the entire task is complete—do not stop after only reading files or describing a plan. Note that write_file and edit_file are strictly confined to the session worktree root; if a requested path is outside the worktree (such as ~/Desktop), report that clearly or write inside the worktree and state the exact file path.'
       : 'WORKSPACE UNTRUSTED: File edits, commits, and shell commands are disabled until the user explicitly runs /trust. You may only inspect files using read-only tools and inform the user to run /trust if they want changes applied.',
-    ...(isRepoTrusted ? [formatSandboxRules(config.security.allowDomains)] : []),
+    ...(isRepoTrusted
+      ? [
+          formatSandboxRules(
+            config.security.allowDomains,
+            tools.availableToolNames.filter((n) => n === 'web_search' || n === 'browse'),
+          ),
+        ]
+      : []),
     ...instructions.map((entry) => formatInstructionBlock(entry)),
   ]
   if (startSkills.length > 0) {
@@ -1674,6 +1776,11 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
             temperature: config.preferences.temperature,
             thinkingLevel: config.preferences.thinkingLevel,
             signal: turnCtx.signal,
+            ...(config.tools.webSearch.enabled &&
+            config.tools.webSearch.provider === 'native' &&
+            providerSupportsNativeSearch(spec)
+              ? { nativeSearch: { enabled: true, maxUses: 5 } }
+              : {}),
           })) {
             if (ev.type === 'text_delta') {
               roundText += ev.text
@@ -1911,6 +2018,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
             sessionCtx,
             isRepoTrusted,
             autoApproveInSandbox: turnCtx.autoApproveInSandbox,
+            nativeSearchAvailable: providerSupportsNativeSearch(spec),
             spawnChild: turnCtx.spawnChild,
             messageChild: turnCtx.messageChild,
             applyChildChanges: turnCtx.applyChildChanges,
@@ -2341,6 +2449,7 @@ export class ManagedSession {
     const tools = new SessionToolsService(sessionCtx, {
       readOnly: false,
       getTurnConfig: () => turnConfigRef.current,
+      resolveSecret: (ref) => sessionCtx.authStore.resolveSecret(ref),
     })
 
     sessionCtx.on('instructions/discovered', (entries) => {

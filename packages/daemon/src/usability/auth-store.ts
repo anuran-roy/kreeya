@@ -9,6 +9,15 @@ declare module 'cordis' {
 }
 
 const ENV_FALLBACKS: Record<string, string[]> = {
+  'openai-compatible': ['OPENAI_COMPATIBLE_API_KEY'],
+  'azure-openai': ['AZURE_OPENAI_API_KEY', 'AZURE_OPENAI_KEY'],
+  mistral: ['MISTRAL_API_KEY'],
+  groq: ['GROQ_API_KEY'],
+  deepseek: ['DEEPSEEK_API_KEY'],
+  xai: ['XAI_API_KEY'],
+  ollama: ['OLLAMA_API_KEY'],
+  'lm-studio': ['LM_STUDIO_API_KEY', 'LMSTUDIO_API_KEY'],
+  vllm: ['VLLM_API_KEY'],
   openrouter: ['OPENROUTER_API_KEY'],
   anthropic: ['ANTHROPIC_API_KEY'],
   openai: ['OPENAI_API_KEY'],
@@ -16,7 +25,13 @@ const ENV_FALLBACKS: Record<string, string[]> = {
   'google-studio': ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
   'google-vertex': ['GOOGLE_VERTEX_ACCESS_TOKEN', 'GOOGLE_CLOUD_ACCESS_TOKEN'],
   bedrock: ['AWS_BEARER_TOKEN_BEDROCK', 'BEDROCK_API_KEY'],
+  brave: ['BRAVE_API_KEY'],
+  tavily: ['TAVILY_API_KEY'],
+  exa: ['EXA_API_KEY'],
 }
+
+/** Credentials for optional web-search tools, not model providers. */
+const TOOL_CREDENTIAL_KEYS = new Set(['brave', 'tavily', 'exa'])
 
 export class AuthStoreService extends Service {
   private readonly authPath: string
@@ -77,8 +92,23 @@ export class AuthStoreService extends Service {
 
   async listConfiguredProviders(): Promise<string[]> {
     const stored = await this.readAll()
-    const names = new Set(Object.keys(stored))
+    const names = new Set(
+      Object.keys(stored).filter((name) => !TOOL_CREDENTIAL_KEYS.has(name)),
+    )
     for (const [provider, envVars] of Object.entries(ENV_FALLBACKS)) {
+      if (TOOL_CREDENTIAL_KEYS.has(provider)) continue
+      if (envVars.some((v) => Boolean(process.env[v]))) names.add(provider)
+    }
+    return [...names].sort()
+  }
+
+  async listConfiguredToolKeys(): Promise<string[]> {
+    const stored = await this.readAll()
+    const names = new Set(
+      Object.keys(stored).filter((name) => TOOL_CREDENTIAL_KEYS.has(name)),
+    )
+    for (const [provider, envVars] of Object.entries(ENV_FALLBACKS)) {
+      if (!TOOL_CREDENTIAL_KEYS.has(provider)) continue
       if (envVars.some((v) => Boolean(process.env[v]))) names.add(provider)
     }
     return [...names].sort()

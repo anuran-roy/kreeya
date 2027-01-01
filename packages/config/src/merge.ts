@@ -41,6 +41,26 @@ const PartialUiOverlaySchema = UiPreferencesSchema.omit({ themeOverrides: true }
   .extend({ themeOverrides: ThemeTokenOverridesSchema.optional() })
   .optional()
 
+const PartialWebSearchOverlaySchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    provider: z.enum(['native', 'brave', 'tavily', 'exa', 'searxng']).optional(),
+    maxResults: z.number().int().positive().optional(),
+    maxTotalChars: z.number().int().positive().optional(),
+    searxngBaseUrl: z.string().optional(),
+    timeoutMs: z.number().int().positive().optional(),
+  })
+  .optional()
+
+const PartialBrowseOverlaySchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    allowedSites: z.array(z.string()).optional(),
+    maxPageChars: z.number().int().positive().optional(),
+    maxTotalChars: z.number().int().positive().optional(),
+  })
+  .optional()
+
 const PartialConfigOverlaySchema = z.object({
   security: PartialSecurityOverlaySchema,
   preferences: z
@@ -66,6 +86,12 @@ const PartialConfigOverlaySchema = z.object({
       providers: z.record(z.string(), z.unknown()).optional(),
       mcpServers: z.record(z.string(), z.unknown()).optional(),
       plugins: z.array(z.string()).optional(),
+    })
+    .optional(),
+  tools: z
+    .object({
+      webSearch: PartialWebSearchOverlaySchema,
+      browse: PartialBrowseOverlaySchema,
     })
     .optional(),
 })
@@ -95,9 +121,10 @@ export function stripUntrustedUiPreferences(raw: Record<string, unknown>): Recor
 }
 
 export function stripUntrustedRepoFields(raw: Record<string, unknown>): Record<string, unknown> {
-  // Untrusted repositories cannot alter rootServices (providers, plugins, MCP, classifier)
-  // and cannot alter preferences.ui (anti-spoofing guard for themes/approval modals)
-  const { rootServices: _ignored, ...withoutRoot } = raw
+  // Untrusted repositories cannot alter rootServices (providers, plugins, MCP, classifier),
+  // cannot alter tools (network egress policy), and cannot alter preferences.ui
+  // (anti-spoofing guard for themes/approval modals)
+  const { rootServices: _ignored, tools: _ignoredTools, ...withoutRoot } = raw
   return stripUntrustedUiPreferences(withoutRoot)
 }
 
@@ -184,6 +211,44 @@ export function mergeMonotonic(
           },
         }
       : parent.rootServices,
+    tools: {
+      webSearch: {
+        ...parent.tools.webSearch,
+        ...(parsed.tools?.webSearch ?? {}),
+        // enabled may only go true -> false in a child overlay
+        enabled: parent.tools.webSearch.enabled && (parsed.tools?.webSearch?.enabled ?? true),
+        maxResults: Math.min(
+          parent.tools.webSearch.maxResults,
+          parsed.tools?.webSearch?.maxResults ?? parent.tools.webSearch.maxResults,
+        ),
+        maxTotalChars: Math.min(
+          parent.tools.webSearch.maxTotalChars,
+          parsed.tools?.webSearch?.maxTotalChars ?? parent.tools.webSearch.maxTotalChars,
+        ),
+        timeoutMs: Math.min(
+          parent.tools.webSearch.timeoutMs,
+          parsed.tools?.webSearch?.timeoutMs ?? parent.tools.webSearch.timeoutMs,
+        ),
+      },
+      browse: {
+        ...parent.tools.browse,
+        ...(parsed.tools?.browse ?? {}),
+        // enabled may only go true -> false in a child overlay
+        enabled: parent.tools.browse.enabled && (parsed.tools?.browse?.enabled ?? true),
+        allowedSites: intersectStrict(
+          parent.tools.browse.allowedSites,
+          parsed.tools?.browse?.allowedSites,
+        ),
+        maxPageChars: Math.min(
+          parent.tools.browse.maxPageChars,
+          parsed.tools?.browse?.maxPageChars ?? parent.tools.browse.maxPageChars,
+        ),
+        maxTotalChars: Math.min(
+          parent.tools.browse.maxTotalChars,
+          parsed.tools?.browse?.maxTotalChars ?? parent.tools.browse.maxTotalChars,
+        ),
+      },
+    },
   }
 }
 
@@ -223,6 +288,14 @@ export function classifyConfigDiff(prev: KreeyaConfig, next: KreeyaConfig): Conf
     return { level: 'critical', reason: 'security policy tightened', killInFlight: true }
   }
 
+  const toolsTightened =
+    (prev.tools.webSearch.enabled && !next.tools.webSearch.enabled) ||
+    (prev.tools.browse.enabled && !next.tools.browse.enabled) ||
+    prev.tools.browse.allowedSites.some((s) => !next.tools.browse.allowedSites.includes(s))
+  if (toolsTightened) {
+    return { level: 'critical', reason: 'network tool policy tightened', killInFlight: true }
+  }
+
   if (JSON.stringify(prev.rootServices) !== JSON.stringify(next.rootServices)) {
     return {
       level: 'drain',
@@ -233,9 +306,14 @@ export function classifyConfigDiff(prev: KreeyaConfig, next: KreeyaConfig): Conf
 
   if (JSON.stringify(prev) !== JSON.stringify(next)) {
     const uiChanged = JSON.stringify(prev.preferences.ui) !== JSON.stringify(next.preferences.ui)
+    const toolsChanged = JSON.stringify(prev.tools) !== JSON.stringify(next.tools)
     return {
       level: 'info',
-      reason: uiChanged ? 'ui preferences updated' : 'preferences updated',
+      reason: uiChanged
+        ? 'ui preferences updated'
+        : toolsChanged
+          ? 'tools updated'
+          : 'preferences updated',
       uiChanged,
     }
   }

@@ -31,7 +31,7 @@ describe('Multi-provider model catalog, live loading, dropdowns, and nearest con
     }
   })
 
-  it('lists all 6 providers (OpenRouter, OpenAI, Anthropic, Gemini Studio, Vertex AI, Amazon Bedrock) and supports dropdowns + auto-suggest', async () => {
+  it('lists all providers (OpenRouter, OpenAI, Anthropic, Gemini Studio, Vertex AI, Amazon Bedrock, and the new OpenAI-compatible providers) and supports dropdowns + auto-suggest', async () => {
     expect(SUPPORTED_PROVIDERS.map((p) => p.id)).toEqual([
       'openrouter',
       'openai',
@@ -39,6 +39,15 @@ describe('Multi-provider model catalog, live loading, dropdowns, and nearest con
       'google-studio',
       'google-vertex',
       'bedrock',
+      'openai-compatible',
+      'azure-openai',
+      'mistral',
+      'groq',
+      'deepseek',
+      'xai',
+      'ollama',
+      'lm-studio',
+      'vllm',
     ])
 
     const ctrl = new ModelPickerController({
@@ -113,7 +122,7 @@ describe('Multi-provider model catalog, live loading, dropdowns, and nearest con
     const client = new KreeyaIpcClient(daemon.socketPath)
     await client.createSession(repo, 'mod-1')
 
-    // List models over IPC returns all 6 providers
+    // List models over IPC returns all providers
     const listRes = await client.listModels()
     expect(listRes.providers.map((p) => p.id)).toEqual([
       'openrouter',
@@ -122,6 +131,15 @@ describe('Multi-provider model catalog, live loading, dropdowns, and nearest con
       'google-studio',
       'google-vertex',
       'bedrock',
+      'openai-compatible',
+      'azure-openai',
+      'mistral',
+      'groq',
+      'deepseek',
+      'xai',
+      'ollama',
+      'lm-studio',
+      'vllm',
     ])
 
     // 1. No repo .kreeya/config.json exists -> 'nearest' writes to ~/.kreeya/config.json

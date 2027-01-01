@@ -7,6 +7,15 @@ export type SupportedProviderId =
   | 'google-studio'
   | 'google-vertex'
   | 'bedrock'
+  | 'openai-compatible'
+  | 'azure-openai'
+  | 'mistral'
+  | 'groq'
+  | 'deepseek'
+  | 'xai'
+  | 'ollama'
+  | 'lm-studio'
+  | 'vllm'
 
 export interface ProviderMetadata {
   id: SupportedProviderId
@@ -14,6 +23,20 @@ export interface ProviderMetadata {
   authRef: string
   defaultBaseUrl: string
   supportsLiveFetch: boolean
+  /** Whether the provider requires an API key. Local servers usually do not. */
+  requiresApiKey?: boolean
+  /** True for local servers that speak the OpenAI API (Ollama, LM Studio, vLLM). */
+  local?: boolean
+  /** Environment variables checked for credentials (used by docs and the API key modal). */
+  envVars?: string[]
+  /** Where to obtain an API key. */
+  keyUrl?: string
+  /** Placeholder/hint for the API key format. */
+  keyHint?: string
+  /** Default model/deployment ID for providers that need one configured. */
+  defaultModel?: string
+  /** Whether the provider accepts a user-supplied base URL. */
+  supportsCustomBaseUrl?: boolean
 }
 
 export const SUPPORTED_PROVIDERS: ProviderMetadata[] = [
@@ -58,6 +81,118 @@ export const SUPPORTED_PROVIDERS: ProviderMetadata[] = [
     authRef: 'bedrock',
     defaultBaseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com',
     supportsLiveFetch: true,
+  },
+  {
+    id: 'openai-compatible',
+    label: 'OpenAI-compatible endpoint',
+    authRef: 'openai-compatible',
+    defaultBaseUrl: 'http://localhost:8000/v1',
+    supportsLiveFetch: true,
+    requiresApiKey: false,
+    supportsCustomBaseUrl: true,
+    envVars: ['OPENAI_COMPATIBLE_API_KEY'],
+    keyUrl: 'https://platform.openai.com/docs/api-reference',
+    keyHint: 'optional — any key your endpoint expects (base URL + model are configurable)',
+    defaultModel: 'custom-model',
+  },
+  {
+    id: 'azure-openai',
+    label: 'Azure OpenAI',
+    authRef: 'azure-openai',
+    defaultBaseUrl: 'https://YOUR-RESOURCE.openai.azure.com',
+    supportsLiveFetch: true,
+    requiresApiKey: true,
+    supportsCustomBaseUrl: true,
+    envVars: ['AZURE_OPENAI_API_KEY', 'AZURE_OPENAI_KEY'],
+    keyUrl: 'https://portal.azure.com/#view/Microsoft_Azure_ProjectOxford/CognitiveServicesHub',
+    keyHint: 'Azure OpenAI key (sent as api-key; set AZURE_OPENAI_API_VERSION for the API version)',
+    defaultModel: 'gpt-4.1',
+  },
+  {
+    id: 'mistral',
+    label: 'Mistral',
+    authRef: 'mistral',
+    defaultBaseUrl: 'https://api.mistral.ai/v1',
+    supportsLiveFetch: true,
+    requiresApiKey: true,
+    envVars: ['MISTRAL_API_KEY'],
+    keyUrl: 'https://console.mistral.ai/api-keys',
+    keyHint: 'Mistral API key',
+  },
+  {
+    id: 'groq',
+    label: 'Groq',
+    authRef: 'groq',
+    defaultBaseUrl: 'https://api.groq.com/openai/v1',
+    supportsLiveFetch: true,
+    requiresApiKey: true,
+    envVars: ['GROQ_API_KEY'],
+    keyUrl: 'https://console.groq.com/keys',
+    keyHint: 'gsk_...',
+  },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    authRef: 'deepseek',
+    defaultBaseUrl: 'https://api.deepseek.com/v1',
+    supportsLiveFetch: true,
+    requiresApiKey: true,
+    envVars: ['DEEPSEEK_API_KEY'],
+    keyUrl: 'https://platform.deepseek.com/api_keys',
+    keyHint: 'sk-...',
+  },
+  {
+    id: 'xai',
+    label: 'xAI',
+    authRef: 'xai',
+    defaultBaseUrl: 'https://api.x.ai/v1',
+    supportsLiveFetch: true,
+    requiresApiKey: true,
+    envVars: ['XAI_API_KEY'],
+    keyUrl: 'https://console.x.ai',
+    keyHint: 'xai-...',
+  },
+  {
+    id: 'ollama',
+    label: 'Ollama (local)',
+    authRef: '',
+    defaultBaseUrl: 'http://localhost:11434/v1',
+    supportsLiveFetch: true,
+    requiresApiKey: false,
+    local: true,
+    supportsCustomBaseUrl: true,
+    envVars: ['OLLAMA_API_KEY'],
+    keyUrl: 'https://ollama.com',
+    keyHint: 'optional — local Ollama usually needs no key',
+    defaultModel: 'llama3.2',
+  },
+  {
+    id: 'lm-studio',
+    label: 'LM Studio (local)',
+    authRef: '',
+    defaultBaseUrl: 'http://localhost:1234/v1',
+    supportsLiveFetch: true,
+    requiresApiKey: false,
+    local: true,
+    supportsCustomBaseUrl: true,
+    envVars: ['LM_STUDIO_API_KEY', 'LMSTUDIO_API_KEY'],
+    keyUrl: 'https://lmstudio.ai',
+    keyHint: 'optional — local LM Studio usually needs no key',
+    defaultModel: 'local-model',
+  },
+  {
+    id: 'vllm',
+    label: 'vLLM (local)',
+    authRef: '',
+    defaultBaseUrl: 'http://localhost:8000/v1',
+    supportsLiveFetch: true,
+    requiresApiKey: false,
+    local: true,
+    supportsCustomBaseUrl: true,
+    envVars: ['VLLM_API_KEY'],
+    keyUrl: 'https://docs.vllm.ai',
+    keyHint: 'optional — local vLLM usually needs no key',
+    defaultModel: 'local-model',
   },
 ]
 
@@ -361,6 +496,252 @@ export const BUILTIN_MODEL_CATALOG: ModelSpec[] = [
     cacheStyle: 'none',
     pricingPerMTok: { input: 0.24, output: 0.97 },
   },
+
+  // Generic OpenAI-compatible endpoint (base URL + API key + model are configurable)
+  {
+    id: 'openai-compatible/custom-model',
+    provider: 'openai-compatible',
+    api: 'openai-completions',
+    baseUrl: 'http://localhost:8000/v1',
+    authRef: 'openai-compatible',
+    contextWindow: 128_000,
+    maxOutputTokens: 16_384,
+    supportsThinking: false,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 0, output: 0 },
+  },
+
+  // Azure OpenAI
+  {
+    id: 'azure-openai/gpt-4.1',
+    provider: 'azure-openai',
+    api: 'openai-completions',
+    baseUrl: 'https://YOUR-RESOURCE.openai.azure.com',
+    authRef: 'azure-openai',
+    contextWindow: 1_000_000,
+    maxOutputTokens: 32_768,
+    supportsThinking: false,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 2, output: 8, cachedInput: 0.5 },
+  },
+  {
+    id: 'azure-openai/gpt-4o',
+    provider: 'azure-openai',
+    api: 'openai-completions',
+    baseUrl: 'https://YOUR-RESOURCE.openai.azure.com',
+    authRef: 'azure-openai',
+    contextWindow: 128_000,
+    maxOutputTokens: 16_384,
+    supportsThinking: false,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 2.5, output: 10, cachedInput: 1.25 },
+  },
+  {
+    id: 'azure-openai/o3',
+    provider: 'azure-openai',
+    api: 'openai-completions',
+    baseUrl: 'https://YOUR-RESOURCE.openai.azure.com',
+    authRef: 'azure-openai',
+    contextWindow: 200_000,
+    maxOutputTokens: 100_000,
+    supportsThinking: true,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 2, output: 8, cachedInput: 0.5 },
+  },
+
+  // Mistral
+  {
+    id: 'mistral/mistral-large-latest',
+    provider: 'mistral',
+    api: 'openai-completions',
+    baseUrl: 'https://api.mistral.ai/v1',
+    authRef: 'mistral',
+    contextWindow: 128_000,
+    maxOutputTokens: 16_384,
+    supportsThinking: false,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 2, output: 6 },
+  },
+  {
+    id: 'mistral/mistral-small-latest',
+    provider: 'mistral',
+    api: 'openai-completions',
+    baseUrl: 'https://api.mistral.ai/v1',
+    authRef: 'mistral',
+    contextWindow: 128_000,
+    maxOutputTokens: 16_384,
+    supportsThinking: false,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 0.2, output: 0.6 },
+  },
+  {
+    id: 'mistral/codestral-latest',
+    provider: 'mistral',
+    api: 'openai-completions',
+    baseUrl: 'https://api.mistral.ai/v1',
+    authRef: 'mistral',
+    contextWindow: 256_000,
+    maxOutputTokens: 16_384,
+    supportsThinking: false,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 0.3, output: 0.9 },
+  },
+
+  // Groq
+  {
+    id: 'groq/llama-3.3-70b-versatile',
+    provider: 'groq',
+    api: 'openai-completions',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    authRef: 'groq',
+    contextWindow: 128_000,
+    maxOutputTokens: 32_768,
+    supportsThinking: false,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 0.59, output: 0.79 },
+  },
+  {
+    id: 'groq/llama-3.1-8b-instant',
+    provider: 'groq',
+    api: 'openai-completions',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    authRef: 'groq',
+    contextWindow: 128_000,
+    maxOutputTokens: 8_192,
+    supportsThinking: false,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 0.05, output: 0.08 },
+  },
+  {
+    id: 'groq/qwen-qwq-32b',
+    provider: 'groq',
+    api: 'openai-completions',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    authRef: 'groq',
+    contextWindow: 128_000,
+    maxOutputTokens: 16_384,
+    supportsThinking: true,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 0.29, output: 0.39 },
+  },
+
+  // DeepSeek
+  {
+    id: 'deepseek/deepseek-chat',
+    provider: 'deepseek',
+    api: 'openai-completions',
+    baseUrl: 'https://api.deepseek.com/v1',
+    authRef: 'deepseek',
+    contextWindow: 128_000,
+    maxOutputTokens: 8_192,
+    supportsThinking: false,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 0.27, output: 1.1 },
+  },
+  {
+    id: 'deepseek/deepseek-reasoner',
+    provider: 'deepseek',
+    api: 'openai-completions',
+    baseUrl: 'https://api.deepseek.com/v1',
+    authRef: 'deepseek',
+    contextWindow: 128_000,
+    maxOutputTokens: 64_000,
+    supportsThinking: true,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 0.55, output: 2.19 },
+  },
+
+  // xAI
+  {
+    id: 'xai/grok-3',
+    provider: 'xai',
+    api: 'openai-completions',
+    baseUrl: 'https://api.x.ai/v1',
+    authRef: 'xai',
+    contextWindow: 131_072,
+    maxOutputTokens: 16_384,
+    supportsThinking: false,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 3, output: 15 },
+  },
+  {
+    id: 'xai/grok-3-mini',
+    provider: 'xai',
+    api: 'openai-completions',
+    baseUrl: 'https://api.x.ai/v1',
+    authRef: 'xai',
+    contextWindow: 131_072,
+    maxOutputTokens: 16_384,
+    supportsThinking: true,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 0.3, output: 0.5 },
+  },
+
+  // Ollama (local)
+  {
+    id: 'ollama/llama3.2',
+    provider: 'ollama',
+    api: 'openai-completions',
+    baseUrl: 'http://localhost:11434/v1',
+    authRef: '',
+    contextWindow: 128_000,
+    maxOutputTokens: 16_384,
+    supportsThinking: false,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 0, output: 0 },
+  },
+  {
+    id: 'ollama/qwen2.5-coder',
+    provider: 'ollama',
+    api: 'openai-completions',
+    baseUrl: 'http://localhost:11434/v1',
+    authRef: '',
+    contextWindow: 128_000,
+    maxOutputTokens: 16_384,
+    supportsThinking: false,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 0, output: 0 },
+  },
+  {
+    id: 'ollama/deepseek-r1',
+    provider: 'ollama',
+    api: 'openai-completions',
+    baseUrl: 'http://localhost:11434/v1',
+    authRef: '',
+    contextWindow: 128_000,
+    maxOutputTokens: 16_384,
+    supportsThinking: true,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 0, output: 0 },
+  },
+
+  // LM Studio (local)
+  {
+    id: 'lm-studio/local-model',
+    provider: 'lm-studio',
+    api: 'openai-completions',
+    baseUrl: 'http://localhost:1234/v1',
+    authRef: '',
+    contextWindow: 128_000,
+    maxOutputTokens: 16_384,
+    supportsThinking: false,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 0, output: 0 },
+  },
+
+  // vLLM (local)
+  {
+    id: 'vllm/local-model',
+    provider: 'vllm',
+    api: 'openai-completions',
+    baseUrl: 'http://localhost:8000/v1',
+    authRef: '',
+    contextWindow: 128_000,
+    maxOutputTokens: 16_384,
+    supportsThinking: false,
+    cacheStyle: 'auto-prefix',
+    pricingPerMTok: { input: 0, output: 0 },
+  },
 ]
 
 export interface FetchProviderModelsResult {
@@ -369,6 +750,18 @@ export interface FetchProviderModelsResult {
   models: ModelSpec[]
   error?: string
 }
+
+/** Providers that speak the standard OpenAI `/models` + `/chat/completions` API. */
+const OPENAI_COMPATIBLE_PROVIDER_IDS = new Set<SupportedProviderId>([
+  'openai-compatible',
+  'mistral',
+  'groq',
+  'deepseek',
+  'xai',
+  'ollama',
+  'lm-studio',
+  'vllm',
+])
 
 export async function fetchProviderModels(opts: {
   provider: SupportedProviderId
@@ -570,10 +963,31 @@ export async function fetchProviderModels(opts: {
     }
 
     if (opts.provider === 'bedrock') {
-      const region = process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? 'us-east-1'
-      const runtimeBase = (opts.baseUrl ?? `https://bedrock-runtime.${region}.amazonaws.com`).replace(/\/$/, '')
-      const controlBase = opts.baseUrl
-        ? opts.baseUrl.replace(/\/$/, '')
+      const region = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || 'us-east-1'
+      const configuredBase = opts.baseUrl?.replace(/\/$/, '')
+      // The built-in catalog hardcodes us-east-1; if the user has not overridden the base URL
+      // (or left the catalog default in place), honour AWS_REGION instead of silently pinning
+      // every request to us-east-1.
+      const catalogDefault = 'https://bedrock-runtime.us-east-1.amazonaws.com'
+      const effectiveBase =
+        configuredBase && !(configuredBase === catalogDefault && region !== 'us-east-1')
+          ? configuredBase
+          : undefined
+      // Accept either a runtime endpoint or a control-plane endpoint as the configured base URL
+      // and derive the other one. Previously a runtime base URL was also used for the control
+      // plane `/foundation-models` call (404), and a control-plane base URL was stored on every
+      // returned model (so inference hit the wrong endpoint).
+      const runtimeBase = effectiveBase
+        ? effectiveBase.replace(
+            /^https:\/\/bedrock\.([^.]+)\.amazonaws\.com$/,
+            'https://bedrock-runtime.$1.amazonaws.com',
+          )
+        : `https://bedrock-runtime.${region}.amazonaws.com`
+      const controlBase = effectiveBase
+        ? effectiveBase.replace(
+            /^https:\/\/bedrock-runtime\.([^.]+)\.amazonaws\.com$/,
+            'https://bedrock.$1.amazonaws.com',
+          )
         : `https://bedrock.${region}.amazonaws.com`
       if (!opts.apiKey) {
         return {
@@ -613,6 +1027,112 @@ export async function fetchProviderModels(opts: {
         : { provider: opts.provider, source: 'builtin', models: builtin }
     }
 
+    if (opts.provider === 'azure-openai') {
+      if (!opts.apiKey) {
+        return {
+          provider: opts.provider,
+          source: 'builtin',
+          models: builtin,
+          error: 'No Azure OpenAI API key configured; showing built-in fallback',
+        }
+      }
+      let apiVersion = process.env.AZURE_OPENAI_API_VERSION || '2024-10-21'
+      let azureBase = base
+      const queryIndex = azureBase.indexOf('?')
+      if (queryIndex !== -1) {
+        const params = new URLSearchParams(azureBase.slice(queryIndex + 1))
+        const fromUrl = params.get('api-version')
+        if (fromUrl) apiVersion = fromUrl
+        azureBase = azureBase.slice(0, queryIndex)
+      }
+      const resourceBase = azureBase.includes('/openai/deployments/')
+        ? azureBase.slice(0, azureBase.indexOf('/openai/deployments/'))
+        : azureBase.endsWith('/openai')
+          ? azureBase.slice(0, -'/openai'.length)
+          : azureBase
+      let res = await fetch(
+        `${resourceBase}/openai/models?api-version=${encodeURIComponent(apiVersion)}`,
+        {
+          headers: { 'api-key': opts.apiKey },
+          signal,
+        },
+      )
+      if (!res.ok && res.status === 404) {
+        // Some Azure-compatible proxies expose the standard OpenAI `/models` path instead.
+        res = await fetch(
+          `${resourceBase}/models?api-version=${encodeURIComponent(apiVersion)}`,
+          {
+            headers: { 'api-key': opts.apiKey },
+            signal,
+          },
+        )
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const body = (await res.json()) as {
+        data?: Array<{ id: string; context_length?: number }>
+        models?: Array<{ id: string; context_length?: number }>
+      }
+      const rawModels = body.data ?? body.models ?? []
+      const models: ModelSpec[] = rawModels
+        .filter((m) => Boolean(m.id))
+        .map((m) => ({
+          id: `azure-openai/${m.id}`,
+          provider: 'azure-openai',
+          api: 'openai-completions',
+          baseUrl: base,
+          authRef: 'azure-openai',
+          contextWindow: m.context_length ?? 128_000,
+          maxOutputTokens: 16_384,
+          supportsThinking: /(^|\/)(o1|o3|o4|gpt-5)(-|$)/i.test(m.id),
+          cacheStyle: 'auto-prefix',
+          pricingPerMTok: { input: 0, output: 0 },
+        }))
+      return models.length > 0
+        ? { provider: opts.provider, source: 'live', models }
+        : { provider: opts.provider, source: 'builtin', models: builtin }
+    }
+
+    if (OPENAI_COMPATIBLE_PROVIDER_IDS.has(opts.provider)) {
+      if (meta.requiresApiKey && !opts.apiKey) {
+        return {
+          provider: opts.provider,
+          source: 'builtin',
+          models: builtin,
+          error: `No ${meta.label} API key configured; showing built-in fallback`,
+        }
+      }
+      const headers: Record<string, string> = {}
+      if (opts.apiKey) headers.authorization = `Bearer ${opts.apiKey}`
+      const res = await fetch(`${base}/models`, { headers, signal })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const body = (await res.json()) as {
+        data?: Array<{ id?: string; name?: string; context_length?: number; context_window?: number }>
+        models?: Array<{ id?: string; name?: string; context_length?: number; context_window?: number }>
+      }
+      const rawModels = body.data ?? body.models ?? []
+      const models: ModelSpec[] = rawModels
+        .map((m) => ({
+          id: typeof m.id === 'string' && m.id ? m.id : typeof m.name === 'string' ? m.name : '',
+          contextWindow: m.context_length ?? m.context_window,
+        }))
+        .filter((m) => Boolean(m.id))
+        .map((m) => ({
+          id: `${opts.provider}/${m.id}`,
+          provider: opts.provider,
+          api: 'openai-completions',
+          baseUrl: base,
+          authRef: meta.authRef,
+          contextWindow: m.contextWindow ?? 128_000,
+          maxOutputTokens: 16_384,
+          supportsThinking: /r1|reasoner|thinking|qwq|o1|o3|o4|gpt-5/i.test(m.id),
+          cacheStyle: 'auto-prefix',
+          pricingPerMTok: { input: 0, output: 0 },
+        }))
+      return models.length > 0
+        ? { provider: opts.provider, source: 'live', models }
+        : { provider: opts.provider, source: 'builtin', models: builtin }
+    }
+
     return { provider: opts.provider, source: 'builtin', models: builtin }
   } catch (err) {
     return {
@@ -623,3 +1143,5 @@ export async function fetchProviderModels(opts: {
     }
   }
 }
+
+export * from './adapters-extra'

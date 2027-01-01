@@ -3,6 +3,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { Context, Service } from 'cordis'
 import { KreeyaConfig } from '@kreeya/protocol'
+import {
+  evaluateNetworkPolicy,
+  NetworkPolicyDecision,
+  NetworkRequest,
+} from './network-policy'
 
 declare module 'cordis' {
   interface Context {
@@ -209,6 +214,17 @@ export class ExecPolicyService extends Service {
         }
       },
     }
+  }
+
+  /**
+   * Network egress policy for web_search/browse. Respects the same fail-closed gate as shell
+   * execution, then delegates to the pure deterministic network policy (no classifier, no I/O).
+   */
+  evaluateNetwork(req: NetworkRequest): NetworkPolicyDecision {
+    if (!this.gateOpen) {
+      return { action: 'deny', reason: `exec gate latched closed: ${this.gateReason}` }
+    }
+    return evaluateNetworkPolicy(this.getTurnConfig(), req)
   }
 
   async evaluate(req: ShellRequest): Promise<PolicyDecision> {

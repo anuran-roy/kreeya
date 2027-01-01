@@ -4,6 +4,11 @@ set -euo pipefail
 REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KREEYA_HOME="${KREEYA_HOME:-$HOME/.kreeya}"
 
+# Reserved hook: a future browse() feature may need a ~150MB Chromium binary.
+# Default OFF in this wave; nothing downloads a browser yet. install.sh passes
+# this through, and uninstall.sh removes $KREEYA_HOME/browsers if present.
+KREEYA_INSTALL_BROWSER="${KREEYA_INSTALL_BROWSER:-0}"
+
 log() {
   printf '[kreeya-bootstrap] %s\n' "$*"
 }
@@ -83,6 +88,13 @@ log "Installing workspace dependencies with pnpm..."
 # 4. Initialize host-only ~/.kreeya directory layout (mode 0700)
 log "Initializing $KREEYA_HOME..."
 mkdir -p -m 0700 "$KREEYA_HOME" "$KREEYA_HOME/run" "$KREEYA_HOME/sessions" "$KREEYA_HOME/scratch" "$KREEYA_HOME/skills"
+
+# Reserved hook for the future browse() feature (off by default). When enabled
+# we only provision the directory; the Chromium download is not implemented yet.
+if [[ "$KREEYA_INSTALL_BROWSER" != "0" ]]; then
+  log "KREEYA_INSTALL_BROWSER=$KREEYA_INSTALL_BROWSER: browser provisioning is reserved for the future browse() feature (~150MB Chromium) and is not implemented in this release."
+  mkdir -p -m 0700 "$KREEYA_HOME/browsers"
+fi
 
 if [[ ! -f "$KREEYA_HOME/config.json" ]]; then
   cat >"$KREEYA_HOME/config.json" <<'EOF'

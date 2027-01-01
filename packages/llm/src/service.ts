@@ -89,6 +89,7 @@ export interface LlmRequest {
   temperature?: number
   thinkingLevel?: 'off' | 'low' | 'medium' | 'high'
   signal: AbortSignal
+  nativeSearch?: { enabled: boolean; maxUses?: number }
 }
 
 export interface ProviderAdapter {

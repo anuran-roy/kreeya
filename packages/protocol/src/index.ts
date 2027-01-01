@@ -1,4 +1,5 @@
 export * from './types'
+export * from './web-tools'
 export * from './ipc'
 export * from './ui-preferences'
 export * from './transcript'
