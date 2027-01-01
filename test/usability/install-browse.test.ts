@@ -63,7 +63,7 @@ describe('install.sh browse backend setup', () => {
       })
 
       const calls = (await fs.readFile(logPath, 'utf8')).trim().split('\n')
-      expect(calls).toEqual(['add camoufox-js', 'exec camoufox-js fetch'])
+      expect(calls).toEqual(['add camoufox-js playwright-core@<1.63.0', 'exec camoufox-js fetch'])
 
       const cfg = JSON.parse(await fs.readFile(path.join(tmpHome, 'config.json'), 'utf8'))
       expect(cfg.preferences.model).toBe('default')
