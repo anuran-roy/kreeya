@@ -1397,10 +1397,10 @@ export class KreeyaDaemon {
       }
     })
 
-    reg('revoke', async (args, session) => {
+    reg('unapprove', async (args, session) => {
       const skillId = args.trim()
       if (!skillId) {
-        return { kind: 'control', output: 'Usage: /revoke <skill-id>' }
+        return { kind: 'control', output: 'Usage: /unapprove <skill-id>' }
       }
       const revoked = await session.revokeSkill(skillId)
       if (!revoked) {

@@ -110,7 +110,7 @@ describe('Skill approvals persist in host-only state', () => {
     expect(session2.skills.getPendingSkills().map((p) => p.id)).not.toContain('demo')
 
     // Revoke removes the active approval and the host record, and stages the skill again.
-    const revoke = await daemon.commands.execute('/revoke demo', session2)
+    const revoke = await daemon.commands.execute('/unapprove demo', session2)
     expect(revoke.output).toContain('Revoked skill "demo"')
     expect(session2.skills.getApprovedPins().map((p) => p.id)).not.toContain('demo')
     expect(session2.skills.getPendingSkills().map((p) => p.id)).toContain('demo')

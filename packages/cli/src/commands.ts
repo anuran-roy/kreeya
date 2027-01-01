@@ -139,7 +139,7 @@ export async function dispatchCliInput(
     }
   }
 
-  if (input.startsWith('/revoke ')) {
+  if (input.startsWith('/unapprove ')) {
     const res = await client.slash(sessionId, input)
     const [state, skills] = await Promise.all([
       client.getSession(sessionId),
