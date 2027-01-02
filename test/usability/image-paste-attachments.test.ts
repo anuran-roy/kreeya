@@ -398,4 +398,83 @@ describe('prompt image attachments (send_prompt → persist → replay)', () => 
     expect(userContentTokenEstimate(content)).toBe(2 + 2 * 1600)
     expect(userContentTokenEstimate(content)).toBeLessThan(4000)
   })
+
+  it('rejects images for supportsImages:false models without recording history, and degrades prior images after switching to a text-only model', async () => {
+    const { daemon, home, repo, contexts, ipc } = await startDaemon()
+
+    // Configure a vision model and a text-only model in host config.
+    await fs.writeFile(
+      path.join(home, 'config.json'),
+      JSON.stringify(
+        {
+          preferences: { model: 'openai/vision-model' },
+          rootServices: {
+            providers: {
+              openai: {
+                models: {
+                  'vision-model': { supportsImages: true },
+                  'text-only-model': { supportsImages: false },
+                },
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+    await daemon.reloadConfig(repo)
+
+    // Turn 1 on vision model: image succeeds and is persisted.
+    const t1 = await sendPrompt(ipc, 'check this chart', [
+      { mediaType: 'image/png', data: PNG_BASE64, name: 'chart.png' },
+    ])
+    expect(t1).toMatchObject({ ok: true, data: { turn: 1 } })
+    expect(contexts).toHaveLength(1)
+    expect(contexts[0].attachments).toHaveLength(1)
+
+    // Switch to text-only model.
+    await fs.writeFile(
+      path.join(home, 'config.json'),
+      JSON.stringify(
+        {
+          preferences: { model: 'openai/text-only-model' },
+          rootServices: {
+            providers: {
+              openai: {
+                models: {
+                  'vision-model': { supportsImages: true },
+                  'text-only-model': { supportsImages: false },
+                },
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+    await daemon.reloadConfig(repo)
+
+    // Sending a NEW image to the text-only model must fail with UNSUPPORTED_MODEL and leave history untouched.
+    const historyBefore = await readHistory(home)
+    const rejected = await sendPrompt(ipc, 'should not be recorded', [
+      { mediaType: 'image/png', data: PNG_BASE64, name: 'second.png' },
+    ])
+    expect(rejected).toMatchObject({ ok: false, code: 'UNSUPPORTED_MODEL' })
+    expect(await readHistory(home)).toEqual(historyBefore)
+    expect(contexts).toHaveLength(1)
+
+    // Sending a text-only follow-up on the text-only model must succeed and degrade Turn 1's image
+    // to text-only (no UserImageBlock in history).
+    const t2 = await sendPrompt(ipc, 'follow up in text')
+    expect(t2).toMatchObject({ ok: true, data: { turn: 2 } })
+    expect(contexts).toHaveLength(2)
+    const firstUserMsg = contexts[1].history.find((m) => m.role === 'user')
+    expect(firstUserMsg).toBeDefined()
+    expect(userContentImageCount(firstUserMsg!.content)).toBe(0)
+    expect(userContentText(firstUserMsg!.content)).toContain('check this chart')
+  })
 })

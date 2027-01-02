@@ -1600,11 +1600,12 @@ export class KreeyaDaemon {
         case 'send_prompt': {
           const s = this.sessions.get(req.sessionId)
           if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
-          // Validate image attachments before recording prompt history so a rejected prompt
-          // leaves no trace.
+          // Validate image attachments and model image support before recording prompt history
+          // so a rejected prompt leaves no trace.
           if (req.attachments && req.attachments.length > 0) {
             const validated = validatePromptImageAttachments(req.attachments)
             if (!validated.ok) return { ok: false, error: validated.error, code: validated.code }
+            s.assertModelSupportsImages()
           }
           await this.historyStore.append({
             prompt: formatPromptForHistory(req.prompt, req.attachments?.length ?? 0),

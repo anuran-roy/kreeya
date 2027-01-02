@@ -3077,6 +3077,18 @@ export class ManagedSession {
     return blocks
   }
 
+  /** Returns an `UNSUPPORTED_MODEL` error when the session's active model rejects image input. */
+  assertModelSupportsImages(): void {
+    const activeModelId = this.latestSnapshot.config.preferences.model
+    const resolvedSpec = resolveOrSynthesizeModelSpec(this.sessionCtx, activeModelId)
+    if (resolvedSpec && resolvedSpec.supportsImages === false) {
+      throw new PromptAttachmentError(
+        'UNSUPPORTED_MODEL',
+        `Model "${activeModelId}" does not accept image input. Switch to a vision-capable model (Ctrl+M) or remove the attached image.`,
+      )
+    }
+  }
+
   async runTurn(
     prompt: string,
     opts?: TurnStreamCallbacks,
@@ -3106,26 +3118,32 @@ export class ManagedSession {
     const priorEvents = await this.store.readEvents()
     const activeModelId = this.turnConfigRef.current.preferences.model
     const resolvedSpec = resolveOrSynthesizeModelSpec(this.sessionCtx, activeModelId)
-    if (incomingImages.length > 0 && resolvedSpec && resolvedSpec.supportsImages === false) {
+    const modelSupportsImages = resolvedSpec?.supportsImages !== false
+    if (incomingImages.length > 0 && !modelSupportsImages) {
       throw new PromptAttachmentError(
         'UNSUPPORTED_MODEL',
         `Model "${activeModelId}" does not accept image input. Switch to a vision-capable model (Ctrl+M) or remove the attached image.`,
       )
     }
     const tokenBudget = Math.floor((resolvedSpec?.contextWindow ?? 128_000) * 0.75)
-    // Rehydrate images attached to earlier prompts so follow-up questions still see them.
-    const priorAttachmentRefs = new Map<string, UserMessageImageRef>()
-    for (const ev of priorEvents) {
-      if (ev.type === 'user_message' && ev.attachments?.length) {
-        for (const ref of ev.attachments) priorAttachmentRefs.set(ref.sha256, ref)
+    // Rehydrate images attached to earlier prompts only when the active model accepts images.
+    // If the user switched to a text-only model mid-session, prior images degrade to text-only
+    // markers rather than sending image blocks that would fail every subsequent turn.
+    let priorAttachmentBlocks = new Map<string, UserImageBlock>()
+    if (modelSupportsImages) {
+      const priorAttachmentRefs = new Map<string, UserMessageImageRef>()
+      for (const ev of priorEvents) {
+        if (ev.type === 'user_message' && ev.attachments?.length) {
+          for (const ref of ev.attachments) priorAttachmentRefs.set(ref.sha256, ref)
+        }
       }
+      priorAttachmentBlocks = await this.loadAttachmentBlocks([...priorAttachmentRefs.values()])
     }
-    const priorAttachmentBlocks = await this.loadAttachmentBlocks([...priorAttachmentRefs.values()])
     const history = reconstructHistoryFromEvents(
       priorEvents,
       activeModelId,
       tokenBudget,
-      (ref) => priorAttachmentBlocks.get(ref.sha256) ?? null,
+      (ref) => (modelSupportsImages ? (priorAttachmentBlocks.get(ref.sha256) ?? null) : null),
     )
 
     // Persist this turn's images under the session directory (content-addressed) before mutating

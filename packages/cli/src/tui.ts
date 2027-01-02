@@ -691,6 +691,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         return
       }
       if (content.kind === 'text') {
+        const imagePath = parseImageFilePathFromPaste(content.text)
+        if (imagePath) {
+          await attachImageFile(imagePath)
+          return
+        }
         insertPastedPromptText(content.text)
         return
       }
@@ -3961,7 +3966,20 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         }
       }
     } catch (err) {
-      if (stillOwned()) appendToTab(tab, { role: 'error', text: (err as Error).message })
+      if (stillOwned()) {
+        const errCode = (err as Error & { code?: string })?.code
+        // If the active model rejected the image(s), keep the pending attachments so the user
+        // can switch to a vision-capable model (Ctrl+M) without having to re-paste them.
+        if (
+          errCode === 'UNSUPPORTED_MODEL' &&
+          attachments.length > 0 &&
+          (tab.pendingAttachments?.length ?? 0) === 0
+        ) {
+          tab.pendingAttachments = [...attachments]
+          if (tab === tabs.active) syncAttachmentBar()
+        }
+        appendToTab(tab, { role: 'error', text: (err as Error).message })
+      }
     } finally {
       if (stillOwned()) {
         // Finalize streaming Markdown block so trailing syntax/fences/tables flush cleanly
