@@ -16,7 +16,12 @@ export interface UiKeyEvent {
   name?: string
   ctrl?: boolean
   shift?: boolean
+  /** Cmd on macOS terminals that report it (kitty protocol, iTerm2, Ghostty). */
+  meta?: boolean
+  option?: boolean
+  super?: boolean
   sequence?: string
+  preventDefault?: () => void
 }
 
 export interface UiLayer {

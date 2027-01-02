@@ -20,20 +20,26 @@ import {
   LlmUsage,
   ModelSpec,
   SUPPORTED_PROVIDERS,
+  UserContentBlock,
+  UserImageBlock,
 } from '@kreeya/llm'
 import { ExecPolicyService } from '@kreeya/policy'
 import {
   ApprovedSkillPin,
   describeToolTarget,
   FleetUsage,
+  imageMediaTypeFromString,
   isControlOnlySlashCommand,
   KreeyaConfig,
+  PromptImageAttachment,
   SessionEvent,
   SessionState,
   SessionTurnResponse,
   stripToolNoticeLines,
   SubagentSummary,
   transcriptFromEvents,
+  UserMessageImageRef,
+  validatePromptImageAttachments,
 } from '@kreeya/protocol'
 import { SessionStore } from '@kreeya/session-store'
 import { DiscoveredSkill, SessionSkillsService, SkillRootSpec } from '@kreeya/skills'
@@ -121,6 +127,8 @@ export interface TurnContext {
   sessionCtx: Context
   turn: number
   prompt: string
+  /** Images attached to this prompt; sent to the model alongside the prompt text. */
+  attachments?: UserImageBlock[]
   history: CanonicalMessage[]
   config: Readonly<KreeyaConfig>
   tools: SessionToolsService
@@ -158,6 +166,7 @@ interface ConfiguredModelOverride {
   contextWindow?: number
   maxOutputTokens?: number
   supportsThinking?: boolean
+  supportsImages?: boolean
 }
 
 interface ConfiguredProviderEntry extends ConfiguredModelOverride {
@@ -223,6 +232,12 @@ function applyProviderConfigOverrides(
       : typeof providerCfg.supportsThinking === 'boolean'
         ? providerCfg.supportsThinking
         : spec.supportsThinking
+  const supportsImages =
+    typeof modelCfg?.supportsImages === 'boolean'
+      ? modelCfg.supportsImages
+      : typeof providerCfg.supportsImages === 'boolean'
+        ? providerCfg.supportsImages
+        : spec.supportsImages
 
   return {
     ...spec,
@@ -232,6 +247,7 @@ function applyProviderConfigOverrides(
     contextWindow,
     maxOutputTokens,
     supportsThinking,
+    ...(supportsImages !== undefined ? { supportsImages } : {}),
   }
 }
 
@@ -310,6 +326,9 @@ export function resolveOrSynthesizeModelSpec(
       supportsThinking:
         catalogMatch?.supportsThinking ??
         /thinking|r1|sonnet-4|opus-4|gemini-2\.5|o[134]/i.test(modelId),
+      ...(catalogMatch?.supportsImages !== undefined
+        ? { supportsImages: catalogMatch.supportsImages }
+        : {}),
       cacheStyle: provider === 'anthropic' ? 'anthropic-breakpoints' : 'auto-prefix',
       pricingPerMTok: catalogMatch?.pricingPerMTok ?? { input: 0, output: 0 },
     }
@@ -1209,11 +1228,67 @@ export async function executeLlmToolCall(
  */
 export { stripToolNoticeLines }
 
+/** Raised when prompt image attachments fail validation; `code` is forwarded over IPC. */
+export class PromptAttachmentError extends Error {
+  constructor(
+    readonly code: 'INVALID_ATTACHMENT' | 'IMAGE_LIMIT' | 'UNSUPPORTED_MODEL',
+    message: string,
+  ) {
+    super(message)
+    this.name = 'PromptAttachmentError'
+  }
+}
+
+/**
+ * Estimated input tokens for one attached image. Vision models bill a roughly fixed budget per
+ * image (Anthropic caps at ~1600); the base64 payload itself must never be counted as text tokens,
+ * otherwise a single screenshot would look like hundreds of thousands of tokens and trigger
+ * compaction on every turn.
+ */
+export const IMAGE_INPUT_TOKEN_ESTIMATE = 1600
+
+/** Plain text of a canonical user message (image blocks are skipped). */
+export function userContentText(content: string | UserContentBlock[]): string {
+  if (typeof content === 'string') return content
+  return content
+    .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
+    .map((c) => c.text)
+    .join('\n')
+}
+
+/** Number of image blocks in a canonical user message. */
+export function userContentImageCount(content: string | UserContentBlock[]): number {
+  if (typeof content === 'string') return 0
+  return content.filter((c) => c.type === 'image').length
+}
+
+/** Token estimate for a canonical user message (text + fixed per-image cost). */
+export function userContentTokenEstimate(content: string | UserContentBlock[]): number {
+  if (typeof content === 'string') return Math.ceil(content.length / 4)
+  let chars = 0
+  let images = 0
+  for (const c of content) {
+    if (c.type === 'text') chars += c.text.length
+    else images += 1
+  }
+  return Math.ceil(chars / 4) + images * IMAGE_INPUT_TOKEN_ESTIMATE
+}
+
+/** Builds the canonical user message for a prompt with optional image attachments. */
+export function buildUserMessageContent(
+  promptText: string,
+  images: readonly UserImageBlock[],
+): string | UserContentBlock[] {
+  if (images.length === 0) return promptText
+  const blocks: UserContentBlock[] = []
+  if (promptText.length > 0) blocks.push({ type: 'text', text: promptText })
+  for (const image of images) blocks.push({ ...image })
+  return blocks
+}
+
 function estimateMessageTokens(msg: CanonicalMessage): number {
   if (msg.role === 'user') {
-    const text =
-      typeof msg.content === 'string' ? msg.content : msg.content.map((c) => c.text).join('\n')
-    return Math.ceil(text.length / 4) + 4
+    return userContentTokenEstimate(msg.content) + 4
   }
   if (msg.role === 'tool_result') {
     return Math.ceil((msg.output.length + msg.name.length) / 4) + 8
@@ -1243,6 +1318,7 @@ export function reconstructHistoryFromEvents(
   events: readonly SessionEvent[],
   modelId: string,
   tokenBudget = 96_000,
+  resolveAttachment?: (ref: UserMessageImageRef) => UserImageBlock | null,
 ): CanonicalMessage[] {
   let lastCompactionIdx = -1
   for (let i = events.length - 1; i >= 0; i--) {
@@ -1310,7 +1386,24 @@ export function reconstructHistoryFromEvents(
       pendingThinking = []
       pendingProvider = undefined
       pendingModel = undefined
-      history.push({ role: 'user', content: ev.text })
+      // Rehydrate persisted image attachments when the caller can load their blobs; when a blob
+      // is missing (e.g. pruned) the text is still replayed without the image block.
+      const images: UserImageBlock[] = []
+      if (resolveAttachment && ev.attachments?.length) {
+        for (const ref of ev.attachments) {
+          const block = resolveAttachment(ref)
+          if (block) images.push(block)
+        }
+      }
+      const content: string | UserContentBlock[] =
+        images.length > 0 ? buildUserMessageContent(ev.text, images) : ev.text
+      if (ev.attachments?.length && images.length === 0) {
+        // Keep the model aware an attachment existed even if its bytes are gone.
+        const note = `[${ev.attachments.length} attached image${ev.attachments.length === 1 ? '' : 's'} no longer available]`
+        history.push({ role: 'user', content: ev.text ? `${ev.text}\n${note}` : note })
+      } else {
+        history.push({ role: 'user', content })
+      }
       i += 1
       continue
     }
@@ -1755,9 +1848,11 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
     isRepoTrusted,
   })
   const expandedUserPrompt = await expandAtFileContext(trimmed, tools)
+  // Image attachments ride on the user message; text expansion (@file) still applies to the text.
+  const userAttachments = turnCtx.attachments ?? []
   const messages: CanonicalMessage[] = [
     ...turnCtx.history,
-    { role: 'user', content: expandedUserPrompt },
+    { role: 'user', content: buildUserMessageContent(expandedUserPrompt, userAttachments) },
   ]
   // Kept verbatim through compaction: the summary only sees 1,200 chars of it
   const turnPrompt = messages[messages.length - 1]
@@ -1779,11 +1874,7 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
 
   const estimateMsgTokens = (m: CanonicalMessage): number => {
     if (m.role === 'user') {
-      const len =
-        typeof m.content === 'string'
-          ? m.content.length
-          : m.content.reduce((acc, b) => acc + b.text.length, 0)
-      return Math.ceil(len / 4) + 8
+      return userContentTokenEstimate(m.content) + 8
     }
     if (m.role === 'tool_result') {
       return Math.ceil((m.name.length + m.output.length) / 4) + 12
@@ -1811,9 +1902,11 @@ export async function defaultTurnHandler(turnCtx: TurnContext): Promise<string> 
 
   const formatMessageForSummary = (m: CanonicalMessage): string => {
     if (m.role === 'user') {
-      const text =
-        typeof m.content === 'string' ? m.content : m.content.map((c) => c.text).join(' ')
-      return `USER: ${text.slice(0, 1200)}`
+      const text = userContentText(m.content).replace(/\n/g, ' ')
+      const imageCount = userContentImageCount(m.content)
+      const suffix =
+        imageCount > 0 ? ` [${imageCount} attached image${imageCount === 1 ? '' : 's'}]` : ''
+      return `USER: ${text.slice(0, 1200)}${suffix}`
     }
     if (m.role === 'tool_result') {
       return `TOOL_RESULT(${m.name}${m.isError ? ', error' : ''}): ${m.output.slice(0, 1000)}`
@@ -2960,9 +3053,34 @@ export class ManagedSession {
     }
   }
 
+  /**
+   * Loads persisted attachments as canonical image blocks (base64 data) for provider history.
+   * Missing or unreadable blobs resolve to `null` so history replay degrades to text only.
+   */
+  private async loadAttachmentBlocks(
+    refs: readonly UserMessageImageRef[],
+  ): Promise<Map<string, UserImageBlock>> {
+    const blocks = new Map<string, UserImageBlock>()
+    for (const ref of refs) {
+      if (blocks.has(ref.sha256)) continue
+      const bytes = await this.store.readAttachment(ref.sha256).catch(() => null)
+      if (!bytes || bytes.byteLength === 0) continue
+      const mediaType = imageMediaTypeFromString(ref.mediaType)
+      if (!mediaType) continue
+      blocks.set(ref.sha256, {
+        type: 'image',
+        mediaType,
+        data: bytes.toString('base64'),
+        ...(ref.name ? { name: ref.name } : {}),
+      })
+    }
+    return blocks
+  }
+
   async runTurn(
     prompt: string,
     opts?: TurnStreamCallbacks,
+    attachments?: PromptImageAttachment[],
   ): Promise<SessionTurnResponse> {
     if (this.closing || this.state.status === 'closed') {
       throw new Error(`Session ${this.sessionId} is closed`)
@@ -2970,6 +3088,14 @@ export class ManagedSession {
     if (this.draining) {
       throw new Error(`Session ${this.sessionId} is draining; retry after reload`)
     }
+
+    // Validate image attachments before touching any turn state.
+    const validatedAttachments =
+      attachments && attachments.length > 0 ? validatePromptImageAttachments(attachments) : null
+    if (validatedAttachments && !validatedAttachments.ok) {
+      throw new PromptAttachmentError(validatedAttachments.code, validatedAttachments.error)
+    }
+    const incomingImages = validatedAttachments ? validatedAttachments.images : []
 
     // Freeze immutable turn-boundary config snapshot
     const snapshot = this.latestSnapshot
@@ -2980,8 +3106,48 @@ export class ManagedSession {
     const priorEvents = await this.store.readEvents()
     const activeModelId = this.turnConfigRef.current.preferences.model
     const resolvedSpec = resolveOrSynthesizeModelSpec(this.sessionCtx, activeModelId)
+    if (incomingImages.length > 0 && resolvedSpec && resolvedSpec.supportsImages === false) {
+      throw new PromptAttachmentError(
+        'UNSUPPORTED_MODEL',
+        `Model "${activeModelId}" does not accept image input. Switch to a vision-capable model (Ctrl+M) or remove the attached image.`,
+      )
+    }
     const tokenBudget = Math.floor((resolvedSpec?.contextWindow ?? 128_000) * 0.75)
-    const history = reconstructHistoryFromEvents(priorEvents, activeModelId, tokenBudget)
+    // Rehydrate images attached to earlier prompts so follow-up questions still see them.
+    const priorAttachmentRefs = new Map<string, UserMessageImageRef>()
+    for (const ev of priorEvents) {
+      if (ev.type === 'user_message' && ev.attachments?.length) {
+        for (const ref of ev.attachments) priorAttachmentRefs.set(ref.sha256, ref)
+      }
+    }
+    const priorAttachmentBlocks = await this.loadAttachmentBlocks([...priorAttachmentRefs.values()])
+    const history = reconstructHistoryFromEvents(
+      priorEvents,
+      activeModelId,
+      tokenBudget,
+      (ref) => priorAttachmentBlocks.get(ref.sha256) ?? null,
+    )
+
+    // Persist this turn's images under the session directory (content-addressed) before mutating
+    // turn state, so a write failure leaves the session untouched.
+    const userMessageRefs: UserMessageImageRef[] = []
+    const turnImages: UserImageBlock[] = []
+    for (const image of incomingImages) {
+      const sha256 = crypto.createHash('sha256').update(image.bytes).digest('hex')
+      await this.store.writeAttachment(sha256, image.bytes)
+      userMessageRefs.push({
+        sha256,
+        mediaType: image.mediaType,
+        bytes: image.bytes.byteLength,
+        ...(image.name ? { name: image.name } : {}),
+      })
+      turnImages.push({
+        type: 'image',
+        mediaType: image.mediaType,
+        data: image.base64,
+        ...(image.name ? { name: image.name } : {}),
+      })
+    }
 
     const isRepoTrusted = await this.isEffectiveTrusted()
 
@@ -3004,6 +3170,7 @@ export class ManagedSession {
       type: 'user_message',
       turn,
       text: prompt,
+      ...(userMessageRefs.length > 0 ? { attachments: userMessageRefs } : {}),
       ts: new Date().toISOString(),
     })
 
@@ -3037,6 +3204,7 @@ export class ManagedSession {
       sessionCtx: this.sessionCtx,
       turn,
       prompt,
+      ...(turnImages.length > 0 ? { attachments: turnImages } : {}),
       history,
       config: this.turnConfigRef.current,
       tools: this.tools,

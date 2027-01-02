@@ -2,6 +2,7 @@ import {
   ApprovedSkillPin,
   formatSlashHelp,
   PendingSkillSummary,
+  PromptImageAttachment,
   SessionState,
 } from '@kreeya/protocol'
 import { KreeyaIpcClient } from './ipc-client'
@@ -38,9 +39,12 @@ export async function dispatchCliInput(
   sessionId: string,
   rawInput: string,
   cachedPending: PendingSkillSummary[] = [],
+  attachments: PromptImageAttachment[] = [],
 ): Promise<CommandExecutionResult> {
   const input = rawInput.trim()
-  if (!input) {
+  // Images can be sent without any prompt text (e.g. a pasted screenshot asks "what is this?").
+  const images = input.startsWith('/') ? [] : attachments
+  if (!input && images.length === 0) {
     return { output: '' }
   }
 
@@ -203,7 +207,12 @@ export async function dispatchCliInput(
     }
   }
 
-  const turnRes = await client.sendPrompt(sessionId, input)
+  const turnRes = await client.sendPrompt(
+    sessionId,
+    input,
+    0,
+    images.length > 0 ? { attachments: images } : undefined,
+  )
   return {
     output: turnRes.response,
     state: turnRes.state,

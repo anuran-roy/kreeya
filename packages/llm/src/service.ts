@@ -25,8 +25,22 @@ export type CanonicalContentBlock =
       thoughtSignature?: string
     }
 
+/** Image formats accepted for user-message image attachments. */
+export type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'
+
+export interface UserImageBlock {
+  type: 'image'
+  mediaType: ImageMediaType
+  /** Base64-encoded image bytes (no data: URL prefix). */
+  data: string
+  /** Optional display name, used only for logging/summaries. */
+  name?: string
+}
+
+export type UserContentBlock = { type: 'text'; text: string } | UserImageBlock
+
 export type CanonicalMessage =
-  | { role: 'user'; content: string | Array<{ type: 'text'; text: string }> }
+  | { role: 'user'; content: string | UserContentBlock[] }
   | { role: 'assistant'; content: CanonicalContentBlock[]; provider: string; model: string }
   | { role: 'tool_result'; toolCallId: string; name: string; output: string; isError: boolean }
 
@@ -76,6 +90,11 @@ export interface ModelSpec {
   contextWindow: number
   maxOutputTokens: number
   supportsThinking: boolean
+  /**
+   * Whether the model accepts image inputs. `undefined` means unknown (attachments are allowed
+   * and the provider reports any mismatch); `false` blocks attaching images to this model.
+   */
+  supportsImages?: boolean
   cacheStyle: 'none' | 'anthropic-breakpoints' | 'auto-prefix'
   pricingPerMTok: { input: number; output: number; cachedInput?: number }
 }

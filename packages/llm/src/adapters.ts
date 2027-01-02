@@ -83,11 +83,30 @@ export function buildOpenAiMessages(req: LlmRequest): Array<Record<string, unkno
 
   for (const msg of safe) {
     if (msg.role === 'user') {
-      const content =
-        typeof msg.content === 'string'
-          ? msg.content
-          : msg.content.map((c) => c.text).join('\n')
-      out.push({ role: 'user', content })
+      if (typeof msg.content === 'string') {
+        out.push({ role: 'user', content: msg.content })
+      } else if (msg.content.some((c) => c.type === 'image')) {
+        // Vision models expect an array of content parts with `image_url` data URLs.
+        const parts: Array<Record<string, unknown>> = []
+        for (const c of msg.content) {
+          if (c.type === 'text') {
+            if (c.text.length > 0) parts.push({ type: 'text', text: c.text })
+          } else {
+            parts.push({
+              type: 'image_url',
+              image_url: { url: `data:${c.mediaType};base64,${c.data}` },
+            })
+          }
+        }
+        out.push({ role: 'user', content: parts })
+      } else {
+        // Text-only content array: flatten it to a plain string for older models.
+        const content = msg.content
+          .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
+          .map((c) => c.text)
+          .join('\n')
+        out.push({ role: 'user', content })
+      }
     } else if (msg.role === 'assistant') {
       const thinkingBlocks = msg.content.filter(
         (b): b is Extract<CanonicalContentBlock, { type: 'thinking' }> => b.type === 'thinking',
@@ -149,11 +168,24 @@ export function buildAnthropicPayload(req: LlmRequest, stream = true): Record<st
 
   for (const msg of safe) {
     if (msg.role === 'user') {
-      const content =
-        typeof msg.content === 'string'
-          ? [{ type: 'text', text: msg.content }]
-          : msg.content.map((c) => ({ ...c }))
-      pushUserContent(content)
+      if (typeof msg.content === 'string') {
+        pushUserContent([{ type: 'text', text: msg.content }])
+      } else {
+        const content: Array<Record<string, unknown>> = []
+        for (const c of msg.content) {
+          if (c.type === 'text') {
+            // Anthropic rejects empty text blocks; an image-only prompt simply omits the text part.
+            if (c.text.length > 0) content.push({ type: 'text', text: c.text })
+          } else {
+            content.push({
+              type: 'image',
+              source: { type: 'base64', media_type: c.mediaType, data: c.data },
+            })
+          }
+        }
+        if (content.length === 0) content.push({ type: 'text', text: '(empty)' })
+        pushUserContent(content)
+      }
     } else if (msg.role === 'assistant') {
       const content: Array<Record<string, unknown>> = []
       for (const b of msg.content) {
@@ -703,9 +735,26 @@ export class GoogleGenAiAdapter implements ProviderAdapter {
 
     for (const m of safe) {
       if (m.role === 'user') {
-        const text =
-          typeof m.content === 'string' ? m.content : m.content.map((c) => c.text).join('\n')
-        pushContent('user', [{ text }])
+        if (typeof m.content !== 'string' && m.content.some((c) => c.type === 'image')) {
+          const parts: Array<Record<string, unknown>> = []
+          for (const c of m.content) {
+            if (c.type === 'text') {
+              if (c.text.length > 0) parts.push({ text: c.text })
+            } else {
+              parts.push({ inlineData: { mimeType: c.mediaType, data: c.data } })
+            }
+          }
+          pushContent('user', parts)
+        } else {
+          const text =
+            typeof m.content === 'string'
+              ? m.content
+              : m.content
+                  .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
+                  .map((c) => c.text)
+                  .join('\n')
+          pushContent('user', [{ text }])
+        }
       } else if (m.role === 'assistant') {
         const parts: Array<Record<string, unknown>> = []
         for (const b of m.content) {
@@ -957,13 +1006,38 @@ export function buildBedrockConversePayload(req: LlmRequest): Record<string, unk
   // structure but substitute a non-empty placeholder when a message/tool result is empty.
   const nonEmptyText = (value: string) => (value.trim().length > 0 ? value : '(empty)')
 
+  const bedrockImageFormat = (mediaType: string): string => {
+    const subtype = mediaType.split('/')[1] ?? 'png'
+    return subtype === 'jpg' ? 'jpeg' : subtype
+  }
+
   for (const msg of safe) {
     if (msg.role === 'user') {
-      const text =
-        typeof msg.content === 'string'
-          ? msg.content
-          : msg.content.map((c) => c.text).join('\n')
-      pushMsg('user', [{ text: nonEmptyText(text) }])
+      if (typeof msg.content !== 'string' && msg.content.some((c) => c.type === 'image')) {
+        const blocks: Array<Record<string, unknown>> = []
+        for (const c of msg.content) {
+          if (c.type === 'text') {
+            if (c.text.trim().length > 0) blocks.push({ text: c.text })
+          } else {
+            blocks.push({
+              image: {
+                format: bedrockImageFormat(c.mediaType),
+                source: { bytes: c.data },
+              },
+            })
+          }
+        }
+        pushMsg('user', blocks)
+      } else {
+        const text =
+          typeof msg.content === 'string'
+            ? msg.content
+            : msg.content
+                .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
+                .map((c) => c.text)
+                .join('\n')
+        pushMsg('user', [{ text: nonEmptyText(text) }])
+      }
     } else if (msg.role === 'assistant') {
       const blocks: Array<Record<string, unknown>> = []
       for (const b of msg.content) {
