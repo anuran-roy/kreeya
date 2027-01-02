@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { SessionEvent } from './types'
+import { formatUserMessageDisplay } from './attachments'
 
 /**
  * One visible transcript entry. The daemon produces these from the session event log and
@@ -93,7 +94,11 @@ export function transcriptFromEvents(
     if ('turn' in ev && skipped.has(ev.turn)) continue
     switch (ev.type) {
       case 'user_message':
-        out.push({ role: 'user', text: ev.text, ts: ev.ts })
+        out.push({
+          role: 'user',
+          text: formatUserMessageDisplay(ev.text, ev.attachments),
+          ts: ev.ts,
+        })
         break
       case 'assistant_message': {
         // A reply's stamp is when the turn began answering: the earliest assistant-side event

@@ -10,6 +10,7 @@ import {
   IpcRequest,
   IpcResponseSchema,
   PendingSkillSummary,
+  PromptImageAttachment,
   ReviewCycleIpcResult,
   SavedSessionSummary,
   SessionState,
@@ -158,8 +159,23 @@ export class KreeyaIpcClient {
     return this.request({ op: 'btw_history', sessionId })
   }
 
-  sendPrompt(sessionId: string, prompt: string, timeoutMs = 0): Promise<SessionTurnResponse> {
-    return this.request<SessionTurnResponse>({ op: 'send_prompt', sessionId, prompt }, timeoutMs)
+  sendPrompt(
+    sessionId: string,
+    prompt: string,
+    timeoutMs = 0,
+    options?: { attachments?: PromptImageAttachment[] },
+  ): Promise<SessionTurnResponse> {
+    return this.request<SessionTurnResponse>(
+      {
+        op: 'send_prompt',
+        sessionId,
+        prompt,
+        ...(options?.attachments && options.attachments.length > 0
+          ? { attachments: options.attachments }
+          : {}),
+      },
+      timeoutMs,
+    )
   }
 
   interruptTurn(
@@ -303,7 +319,13 @@ export class KreeyaIpcClient {
     catalogs: Array<{
       provider: string
       source: 'live' | 'builtin'
-      models: Array<{ id: string; provider: string; contextWindow: number }>
+      models: Array<{
+        id: string
+        provider: string
+        contextWindow: number
+        supportsThinking?: boolean
+        supportsImages?: boolean
+      }>
       error?: string
     }>
   }> {

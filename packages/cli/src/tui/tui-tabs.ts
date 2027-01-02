@@ -1,4 +1,5 @@
 import { SessionState, TranscriptEntry } from '@kreeya/protocol'
+import type { PendingAttachment } from './attachments'
 import { displayWidth, truncateToWidth } from './layout'
 
 /**
@@ -15,6 +16,8 @@ export interface TuiTabData {
   session: SessionState
   transcript: TuiTabSnapshot[]
   draft: string
+  /** Images pasted into this tab's prompt box but not sent yet. */
+  pendingAttachments?: PendingAttachment[]
   label?: string
 }
 

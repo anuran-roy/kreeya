@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { PromptImageAttachmentSchema } from './attachments'
 import { ApprovedSkillPinSchema, FleetUsageSchema, KreeyaConfigSchema, ReviewVerdictSchema, SessionStateSchema, SkillSourceSchema, UiPreferencesSchema } from './types'
 
 export const PendingSkillSummarySchema = z.object({
@@ -72,6 +73,8 @@ export const IpcRequestSchema = z.discriminatedUnion('op', [
     op: z.literal('send_prompt'),
     sessionId: z.string(),
     prompt: z.string(),
+    /** Images pasted/attached to this prompt (max PROMPT_IMAGE_MAX_COUNT). */
+    attachments: z.array(PromptImageAttachmentSchema).optional(),
   }),
   z.object({
     op: z.literal('btw_ask'),

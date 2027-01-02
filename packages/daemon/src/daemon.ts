@@ -25,6 +25,7 @@ import {
 } from '@kreeya/llm'
 import {
   DaemonPushEvent,
+  formatPromptForHistory,
   formatSlashHelp,
   IpcRequestSchema,
   IpcResponse,
@@ -38,6 +39,7 @@ import {
   UI_TOGGLE_ARGS,
   UI_TOGGLES,
   uiTogglePatch,
+  validatePromptImageAttachments,
 } from '@kreeya/protocol'
 import { NonoCliSandbox } from '@kreeya/sandbox-nono'
 import { rehydrateAllSessions, SessionStore } from '@kreeya/session-store'
@@ -1598,23 +1600,34 @@ export class KreeyaDaemon {
         case 'send_prompt': {
           const s = this.sessions.get(req.sessionId)
           if (!s) return { ok: false, error: `Unknown session: ${req.sessionId}`, code: 'NOT_FOUND' }
+          // Validate image attachments and model image support before recording prompt history
+          // so a rejected prompt leaves no trace.
+          if (req.attachments && req.attachments.length > 0) {
+            const validated = validatePromptImageAttachments(req.attachments)
+            if (!validated.ok) return { ok: false, error: validated.error, code: validated.code }
+            s.assertModelSupportsImages()
+          }
           await this.historyStore.append({
-            prompt: req.prompt,
+            prompt: formatPromptForHistory(req.prompt, req.attachments?.length ?? 0),
             sessionId: s.sessionId,
             repoRoot: s.workspace.paths.repoRoot,
           })
           const nextTurn = s.getState().turnCount + 1
           const base = { sessionId: s.sessionId, turn: nextTurn }
-          const res = await s.runTurn(req.prompt, {
-            onStreamDelta: (kind, text, ts) =>
-              this.pushToSessionClients(s.sessionId, { event: 'stream_delta', ...base, kind, text, ts }),
-            onToolCall: (payload) =>
-              this.pushToSessionClients(s.sessionId, { event: 'tool_call', ...base, ...payload }),
-            onToolDiff: (payload) =>
-              this.pushToSessionClients(s.sessionId, { event: 'tool_diff', ...base, ...payload }),
-            onToolResult: (payload) =>
-              this.pushToSessionClients(s.sessionId, { event: 'tool_result', ...base, ...payload }),
-          })
+          const res = await s.runTurn(
+            req.prompt,
+            {
+              onStreamDelta: (kind, text, ts) =>
+                this.pushToSessionClients(s.sessionId, { event: 'stream_delta', ...base, kind, text, ts }),
+              onToolCall: (payload) =>
+                this.pushToSessionClients(s.sessionId, { event: 'tool_call', ...base, ...payload }),
+              onToolDiff: (payload) =>
+                this.pushToSessionClients(s.sessionId, { event: 'tool_diff', ...base, ...payload }),
+              onToolResult: (payload) =>
+                this.pushToSessionClients(s.sessionId, { event: 'tool_result', ...base, ...payload }),
+            },
+            req.attachments,
+          )
           this.pushToSessionClients(s.sessionId, this.buildUiStateSync(s))
           return { ok: true, data: res }
         }

@@ -9,9 +9,13 @@ declare module 'cordis' {
   }
 }
 
+const SHA256_HEX = /^[0-9a-f]{64}$/
+
 export class SessionStore extends Service {
   readonly statePath: string
   readonly eventsPath: string
+  /** Content-addressed store for prompt image attachments (`<sha256>` → raw image bytes). */
+  readonly attachmentsDir: string
 
   constructor(
     ctx: Context,
@@ -20,6 +24,32 @@ export class SessionStore extends Service {
     super(ctx, 'sessionStore')
     this.statePath = path.join(sessionDir, 'session.json')
     this.eventsPath = path.join(sessionDir, 'events.jsonl')
+    this.attachmentsDir = path.join(sessionDir, 'attachments')
+  }
+
+  attachmentPath(sha256: string): string {
+    if (!SHA256_HEX.test(sha256)) throw new Error(`Invalid attachment digest: ${sha256}`)
+    return path.join(this.attachmentsDir, sha256)
+  }
+
+  /** Persists image bytes under their sha256; idempotent and atomic (write temp, then rename). */
+  async writeAttachment(sha256: string, bytes: Uint8Array): Promise<string> {
+    const target = this.attachmentPath(sha256)
+    const existing = await fs.readFile(target).catch(() => null)
+    if (existing && existing.equals(Buffer.from(bytes))) return target
+    await fs.mkdir(this.attachmentsDir, { recursive: true, mode: 0o700 })
+    const tmp = `${target}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`
+    await fs.writeFile(tmp, bytes, { mode: 0o600 })
+    await fs.rename(tmp, target)
+    return target
+  }
+
+  /** Reads stored attachment bytes; `null` when the blob is missing. */
+  async readAttachment(sha256: string): Promise<Buffer | null> {
+    return fs.readFile(this.attachmentPath(sha256)).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return null
+      throw err
+    })
   }
 
   async init(initial: SessionState) {

@@ -1,6 +1,9 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
 import {
   BoxRenderable,
   createCliRenderer,
+  createHostClipboard,
   DiffRenderable,
   fg,
   InputRenderable,
@@ -11,12 +14,16 @@ import {
   StyledText,
   SyntaxStyle,
   TextRenderable,
+  type HostClipboardService,
 } from '@opentui/core'
 import {
   ApprovedSkillPin,
   DaemonPushEvent,
   findUiToggle,
+  formatByteSize,
+  formatUserMessageDisplay,
   isNoEchoSlashCommand,
+  PROMPT_IMAGE_MAX_BYTES,
   PendingSkillSummary,
   SessionState,
   TranscriptEntry,
@@ -30,7 +37,15 @@ import { KreeyaIpcClient } from './ipc-client'
 import { ApiKeyModalController } from './tui/api-key-modal'
 import { AgentsModalController, SubagentInspectController } from './tui/agents-modal'
 import { AutoSuggestEngine } from './tui/auto-suggest'
-import { copyToClipboard } from './tui/clipboard'
+import { copyToClipboard, readClipboardForPrompt } from './tui/clipboard'
+import {
+  addPendingAttachment,
+  createPendingAttachment,
+  formatPendingAttachmentBar,
+  parseImageFilePathFromPaste,
+  pendingAttachmentsForIpc,
+  type PendingAttachment,
+} from './tui/attachments'
 import {
   createSuspendableTtyInput,
   detachStdin,
@@ -133,7 +148,7 @@ interface TuiTabRuntime extends TuiTabData {
   historyNav: PromptHistoryNavigator
   usage: TokenUsageSummary
   busy: boolean
-  queue: string[]
+  queue: Array<{ text: string; attachments: PendingAttachment[] }>
   approvals: ApprovalModalData[]
   questions: QuestionSpec[]
   questionControllers: Map<string, QuestionModalController>
@@ -516,35 +531,193 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     paddingLeft: 1,
     paddingRight: 1,
   })
+  // Image attachment chips + hint, shown inside the prompt box only while images are pending.
+  const attachmentBar = new TextRenderable(renderer, {
+    id: 'kreeya-attachment-bar',
+    content: '',
+    fg: activeTheme.colors.accent,
+    visible: false,
+  })
   const promptInput = new InputRenderable(renderer, {
     id: 'kreeya-prompt-input',
     width: '100%',
     maxLength: MAX_PROMPT_INPUT_LENGTH,
-    placeholder: 'Ask kreeya, @file, !cmd, or / for commands...',
+    placeholder: 'Ask kreeya, @file, !cmd, or / commands... paste images with Ctrl+V',
     onPaste: (event) => {
       event.preventDefault()
+      if (externalEditorOpen) return
       const decoded = Buffer.from(event.bytes).toString('utf8')
-      const selectedLen = promptInput.getSelectedText?.().length ?? 0
-      const res = sanitizePromptPaste(
-        decoded,
-        Math.max(0, promptInput.value.length - selectedLen),
-        MAX_PROMPT_INPUT_LENGTH,
-      )
-      if (res.text) promptInput.insertText(res.text)
-      if (res.truncated) {
-        appendTranscript(
-          'system',
-          `Pasted text exceeded the ${MAX_PROMPT_INPUT_LENGTH.toLocaleString()}-character prompt limit (${res.droppedChars.toLocaleString()} chars dropped). Use /edit for very large prompts.`,
-        )
-      } else if (res.lineCount > 1) {
-        appendTranscript(
-          'system',
-          `Pasted ${res.lineCount} lines into the single-line prompt (newlines joined with spaces). Use /edit to preserve multi-line formatting.`,
-        )
+      // A dragged/copied image file (Finder, Nautilus, Explorer) arrives as its path.
+      const imagePath = parseImageFilePathFromPaste(decoded)
+      if (imagePath) {
+        void attachImageFile(imagePath)
+        return
       }
+      insertPastedPromptText(decoded)
     },
   })
+  inputBox.add(attachmentBar)
   inputBox.add(promptInput)
+
+  // ---- Prompt image attachments -------------------------------------------
+  // Pending images live on the tab (so switching tabs keeps each prompt's attachments) and
+  // travel to the daemon only when the prompt is sent.
+  let hostClipboard: HostClipboardService | null = null
+  try {
+    hostClipboard = createHostClipboard({
+      timeoutMs: 2000,
+      maxReadBytes: PROMPT_IMAGE_MAX_BYTES + 64 * 1024,
+    })
+  } catch {
+    // Native host clipboard unavailable: readClipboardForPrompt falls back to OS tools.
+    hostClipboard = null
+  }
+  let pasteInFlight = false
+
+  const activeAttachments = (): PendingAttachment[] => tabs.active.pendingAttachments ?? []
+
+  const syncAttachmentBar = () => {
+    const pending = activeAttachments()
+    if (pending.length === 0) {
+      attachmentBar.content = ''
+      attachmentBar.visible = false
+      if (inputBox.height !== 3) inputBox.height = 3
+      return
+    }
+    const lines = formatPendingAttachmentBar(pending, Math.max(24, termWidth - 6))
+    attachmentBar.content = lines.join('\n')
+    attachmentBar.visible = true
+    // Border (2) + chips/hint lines + the single-line input.
+    inputBox.height = 3 + lines.length
+  }
+
+  const setActiveAttachments = (next: PendingAttachment[]) => {
+    tabs.active.pendingAttachments = next
+    syncAttachmentBar()
+    renderer.requestRender()
+  }
+
+  /** Detaches `tab`'s pending images (when its prompt is being sent) and returns them. */
+  const takeAttachments = (tab: TuiTabRuntime): PendingAttachment[] => {
+    const pending = tab.pendingAttachments ?? []
+    if (pending.length === 0) return []
+    tab.pendingAttachments = []
+    if (tab === tabs.active) {
+      syncAttachmentBar()
+      renderer.requestRender()
+    }
+    return pending
+  }
+
+  /**
+   * Validates raw image bytes and adds them to the active prompt's attachments.
+   * Returns true when the image was attached; user-facing problems go to the transcript.
+   */
+  const attachImageBytes = (bytes: Uint8Array, name?: string): boolean => {
+    const pending = activeAttachments()
+    const created = createPendingAttachment(bytes, {
+      ...(name ? { name } : {}),
+      index: pending.length + 1,
+    })
+    if (!created.ok) {
+      appendTranscript('error', created.error)
+      return false
+    }
+    const added = addPendingAttachment(pending, created.attachment)
+    if (!added.ok) {
+      appendTranscript('system', added.error)
+      return false
+    }
+    setActiveAttachments(added.next)
+    return true
+  }
+
+  const attachImageFile = async (filePath: string) => {
+    try {
+      const stat = await fs.stat(filePath)
+      if (!stat.isFile()) {
+        appendTranscript('system', `Not a file: ${filePath}`)
+        return
+      }
+      if (stat.size > PROMPT_IMAGE_MAX_BYTES) {
+        appendTranscript(
+          'error',
+          `Image is too large (${formatByteSize(stat.size)}). The limit is ${formatByteSize(PROMPT_IMAGE_MAX_BYTES)} per image.`,
+        )
+        return
+      }
+      const bytes = await fs.readFile(filePath)
+      attachImageBytes(new Uint8Array(bytes), path.basename(filePath))
+    } catch (err) {
+      appendTranscript('error', `Could not attach ${filePath}: ${(err as Error).message}`)
+    }
+  }
+
+  /** Inserts pasted text into the prompt (with the existing sanitize/limit notices). */
+  const insertPastedPromptText = (decoded: string) => {
+    const selectedLen = promptInput.getSelectedText?.().length ?? 0
+    const res = sanitizePromptPaste(
+      decoded,
+      Math.max(0, promptInput.value.length - selectedLen),
+      MAX_PROMPT_INPUT_LENGTH,
+    )
+    if (res.text) promptInput.insertText(res.text)
+    if (res.truncated) {
+      appendTranscript(
+        'system',
+        `Pasted text exceeded the ${MAX_PROMPT_INPUT_LENGTH.toLocaleString()}-character prompt limit (${res.droppedChars.toLocaleString()} chars dropped). Use /edit for very large prompts.`,
+      )
+    } else if (res.lineCount > 1) {
+      appendTranscript(
+        'system',
+        `Pasted ${res.lineCount} lines into the single-line prompt (newlines joined with spaces). Use /edit to preserve multi-line formatting.`,
+      )
+    }
+  }
+
+  /**
+   * Ctrl/Cmd+V in the prompt: reads the clipboard and attaches an image when one is present
+   * (falling back to inserting clipboard text). OpenTUI paste bytes can't carry screenshots,
+   * so this is the path that makes image paste work.
+   */
+  const pasteFromClipboard = async () => {
+    if (pasteInFlight) return
+    pasteInFlight = true
+    try {
+      const content = await readClipboardForPrompt(hostClipboard)
+      if (shuttingDown) return
+      if (content.kind === 'image') {
+        attachImageBytes(content.bytes)
+        return
+      }
+      if (content.kind === 'text') {
+        const imagePath = parseImageFilePathFromPaste(content.text)
+        if (imagePath) {
+          await attachImageFile(imagePath)
+          return
+        }
+        insertPastedPromptText(content.text)
+        return
+      }
+      if (content.kind === 'too-large') {
+        appendTranscript(
+          'error',
+          `Clipboard image is too large${content.detail ? ` (${content.detail})` : ''}. The limit is ${formatByteSize(PROMPT_IMAGE_MAX_BYTES)} per image.`,
+        )
+        return
+      }
+      if (content.kind === 'empty') {
+        appendTranscript('system', 'Clipboard is empty — nothing to paste.')
+        return
+      }
+      appendTranscript(
+        'system',
+        'Could not read an image from the clipboard. Copy a PNG/JPEG/GIF/WebP image (e.g. a screenshot) and press Ctrl+V again. For text, use your terminal paste shortcut (Cmd+V / Ctrl+Shift+V).',
+      )
+    } finally {
+      pasteInFlight = false
+    }
+  }
 
   // 1-line below-prompt bar: active model + toggleable token counter + compact hints
   const footerBar = new BoxRenderable(renderer, {
@@ -1029,6 +1202,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       return
     }
 
+    attachmentBar.width = Math.max(24, termWidth - 6)
+    syncAttachmentBar()
     btwPanelBox.width = computeBtwPanelWidth(termWidth)
     btwPanelBox.borderColor = btwFocused ? activeTheme.colors.accent : activeTheme.colors.border
     btwInputBox.borderColor = btwFocused
@@ -1202,6 +1377,9 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     suggestBox.backgroundColor = theme.colors.surface
     suggestText.fg = theme.colors.textMuted
     inputBox.borderColor = theme.colors.borderFocused
+    attachmentBar.fg = theme.colors.accent
+    attachmentBar.width = Math.max(24, termWidth - 6)
+    syncAttachmentBar()
     footerBar.backgroundColor = theme.colors.surface
     footerText.fg = theme.colors.textMuted
     settingsModalBox.borderColor = theme.colors.accent
@@ -1343,13 +1521,14 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     if (!pending || activeModel === 'default') return
     pendingPromptAfterModelSetup = null
     if (!tabs.has(pending.tab)) return
+    const attachments = takeAttachments(pending.tab)
     if (pending.tab.busy) {
-      pending.tab.queue.push(pending.text)
+      pending.tab.queue.push({ text: pending.text, attachments })
       renderLoaderFrame()
       refreshChrome()
       return
     }
-    void executePrompt(pending.tab, pending.text)
+    void executePrompt(pending.tab, pending.text, attachments)
   }
 
   const hideQuestionModal = () => {
@@ -2362,6 +2541,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     tab.busy = nextState.status === 'running'
     tab.turnStartedAt = tab.busy ? Date.now() : 0
     tab.queue = []
+    tab.pendingAttachments = []
     tab.approvals = []
     tab.questions = []
     tab.questionControllers.clear()
@@ -2605,6 +2785,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     closeSessionScopedViews()
     renderActiveTabTranscript()
     promptInput.value = tab.draft
+    syncAttachmentBar()
     autoSuggest.reset()
     suggestBox.visible = false
     syncLoaderToActiveTab()
@@ -3069,6 +3250,21 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
           const sessionId = appState.session.sessionId
           appendTranscript('system', 'Interrupting active turn…')
           void opts.client.interruptTurn(sessionId, 'user pressed Esc').catch(() => {})
+          return
+        }
+        if (key.name === 'escape' && activeAttachments().length > 0) {
+          setActiveAttachments([])
+          return
+        }
+        // Backspace in an empty prompt removes the most recently attached image.
+        if (
+          key.name === 'backspace' &&
+          promptInput.value.length === 0 &&
+          activeAttachments().length > 0
+        ) {
+          key.preventDefault?.()
+          const pending = activeAttachments()
+          setActiveAttachments(pending.slice(0, -1))
           return
         }
         const pageStep = Math.max(4, Math.floor((termHeight - 8) / 2))
@@ -3675,6 +3871,19 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       return
     }
 
+    // Ctrl+V / Cmd+V with the prompt in front (main workspace or its suggestion popup):
+    // paste clipboard images (or clipboard text). This must run before the focused input
+    // sees the key so it doesn't insert a literal "v".
+    if ((key.ctrl || key.super) && !key.shift && key.name === 'v') {
+      if (externalEditorOpen || externalEditorResuming) return
+      const front = resolveFrontmostLayer(getUiLayers())
+      if (front && (front.id === 'mainWorkspace' || front.id === 'suggest')) {
+        key.preventDefault?.()
+        void pasteFromClipboard()
+        return
+      }
+    }
+
     const action = matchTabShortcut(key)
     if (action && !tabShortcutsBlocked()) {
       // This global listener runs before the focused input; keep the input from also acting.
@@ -3698,7 +3907,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     }
   })
 
-  const executePrompt = async (tab: TuiTabRuntime, text: string) => {
+  const executePrompt = async (
+    tab: TuiTabRuntime,
+    text: string,
+    attachments: PendingAttachment[] = [],
+  ) => {
     if (!tabs.has(tab)) return
     const epoch = tab.epoch
     if (tab.metadataReady) {
@@ -3707,7 +3920,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     }
     const sessionId = tab.session.sessionId
     if (!isNoEchoSlashCommand(text)) {
-      appendToTab(tab, { role: 'user', text })
+      appendToTab(tab, { role: 'user', text: formatUserMessageDisplay(text, attachments) })
     }
     tab.busy = true
     tab.turnStartedAt = Date.now()
@@ -3719,7 +3932,13 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     const stillOwned = () => tabs.has(tab) && tab.epoch === epoch
     let res: Awaited<ReturnType<typeof dispatchCliInput>> | null = null
     try {
-      res = await dispatchCliInput(opts.client, sessionId, text, tab.pendingSkills)
+      res = await dispatchCliInput(
+        opts.client,
+        sessionId,
+        text,
+        tab.pendingSkills,
+        pendingAttachmentsForIpc(attachments),
+      )
       if (!stillOwned()) return
       if (res.state) tab.session = res.state
       if (res.activeSkills) tab.activeSkills = res.activeSkills
@@ -3747,7 +3966,20 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
         }
       }
     } catch (err) {
-      if (stillOwned()) appendToTab(tab, { role: 'error', text: (err as Error).message })
+      if (stillOwned()) {
+        const errCode = (err as Error & { code?: string })?.code
+        // If the active model rejected the image(s), keep the pending attachments so the user
+        // can switch to a vision-capable model (Ctrl+M) without having to re-paste them.
+        if (
+          errCode === 'UNSUPPORTED_MODEL' &&
+          attachments.length > 0 &&
+          (tab.pendingAttachments?.length ?? 0) === 0
+        ) {
+          tab.pendingAttachments = [...attachments]
+          if (tab === tabs.active) syncAttachmentBar()
+        }
+        appendToTab(tab, { role: 'error', text: (err as Error).message })
+      }
     } finally {
       if (stillOwned()) {
         // Finalize streaming Markdown block so trailing syntax/fences/tables flush cleanly
@@ -3772,7 +4004,7 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       return
     }
     const next = tab.queue.shift()
-    if (next !== undefined) void executePrompt(tab, next)
+    if (next !== undefined) void executePrompt(tab, next.text, next.attachments)
   }
 
   // /edit: hand the terminal to $VISUAL/$EDITOR for a long, multi-line prompt, then submit it.
@@ -3851,7 +4083,8 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     const front = resolveFrontmostLayer(getUiLayers())
     if (front && front.id !== 'mainWorkspace' && front.id !== 'suggest') return
     const text = (submitted ?? promptInput.value).trim()
-    if (!text) return
+    // An image-only prompt (just a pasted screenshot) is still a prompt.
+    if (!text && activeAttachments().length === 0) return
     promptInput.value = ''
     tabs.setDraft('')
     autoSuggest.reset()
@@ -3873,7 +4106,11 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
       return
     }
 
-    if (!text.startsWith('/login ') && !/sk-[a-zA-Z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}/.test(text)) {
+    if (
+      text &&
+      !text.startsWith('/login ') &&
+      !/sk-[a-zA-Z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}/.test(text)
+    ) {
       const activeTab = tabs.active
       const entry: HistoryEntry = {
         id: `local_${Date.now()}`,
@@ -3912,16 +4149,20 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     }
 
     const tab = tabs.active
+    // Pending images ride along with the prompt that is being sent/queued; slash commands
+    // leave them attached so the composition isn't lost.
+    const attachments = text.startsWith('/') ? [] : takeAttachments(tab)
     if (tab.busy) {
-      tab.queue.push(text)
-      const preview = text.length > 64 ? `${text.slice(0, 61)}…` : text
+      tab.queue.push({ text, attachments })
+      const label = formatUserMessageDisplay(text, attachments).replace(/\s+/g, ' ').trim()
+      const preview = label.length > 64 ? `${label.slice(0, 61)}…` : label
       appendToTab(tab, { role: 'system', text: `Queued (#${tab.queue.length}): ${preview}` })
       renderLoaderFrame()
       refreshChrome()
       return
     }
 
-    await executePrompt(tab, text)
+    await executePrompt(tab, text, attachments)
   }
 
   promptInput.focus()

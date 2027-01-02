@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { WebToolsConfigSchema } from './web-tools'
+import type { UserMessageImageRef } from './attachments'
 
 /** Canonical URL written into `$schema` in every Kreeya `config.json`. */
 export const CONFIG_SCHEMA_URL =
@@ -191,7 +192,14 @@ export type SessionState = z.infer<typeof SessionStateSchema>
 
 export type SessionEvent =
   | { type: 'turn_start'; turn: number; generation: number; ts: string }
-  | { type: 'user_message'; turn: number; text: string; ts: string }
+  | {
+      type: 'user_message'
+      turn: number
+      text: string
+      /** Images attached to this prompt; bytes live under `<sessionDir>/attachments/<sha256>`. */
+      attachments?: UserMessageImageRef[]
+      ts: string
+    }
   | {
       type: 'assistant_thinking'
       turn: number
