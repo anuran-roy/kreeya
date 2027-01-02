@@ -2513,6 +2513,7 @@ export class ManagedSession {
           branch: opts.rehydratedState.branch ?? workspace.paths.sessionBranch,
           baseBranch: opts.rehydratedState.baseBranch ?? workspace.paths.baseBranch,
           skillDirBackups: workspace.paths.skillDirBackups,
+          uncommittedCopyWarnings: workspace.paths.uncommittedCopyWarnings,
           status: 'idle',
           updatedAt: new Date().toISOString(),
         }
@@ -2533,6 +2534,7 @@ export class ManagedSession {
           breaker: { consecutiveBlocks: 0, sessionBlocks: 0 },
           approvedSkills: [],
           skillDirBackups: workspace.paths.skillDirBackups,
+          uncommittedCopyWarnings: workspace.paths.uncommittedCopyWarnings,
           status: 'idle',
           updatedAt: new Date().toISOString(),
         }

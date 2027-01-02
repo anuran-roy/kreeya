@@ -1300,7 +1300,8 @@ export class KreeyaDaemon {
         session.sessionId,
         String(Date.now()),
       )
-      const { appliedFiles, deletedFiles, skippedFiles, conflicts, backupDir } =
+      const applyStatePath = path.join(session.workspace.paths.scratchRoot, 'last-apply.json')
+      const { appliedFiles, deletedFiles, skippedFiles, conflicts, warnings, backupDir } =
         await applyWorktreeChanges({
           sourceWorktreePath: session.workspace.paths.worktreePath,
           sourceWorktreeGitDir: session.workspace.paths.worktreeGitDir,
@@ -1309,6 +1310,7 @@ export class KreeyaDaemon {
           scratchDir: session.workspace.paths.scratchRoot,
           patchPrefix: 'apply',
           backupRootDir,
+          applyStatePath,
         })
 
       if (conflicts.length > 0) {
@@ -1318,9 +1320,13 @@ export class KreeyaDaemon {
         }
       }
       if (appliedFiles.length === 0 && deletedFiles.length === 0 && skippedFiles.length > 0) {
+        const warnText =
+          warnings && warnings.length > 0
+            ? `\n\nWarnings:\n${warnings.map((w) => `  - ${w}`).join('\n')}`
+            : ''
         return {
           kind: 'control',
-          output: `Already applied (${skippedFiles.length} file${skippedFiles.length === 1 ? '' : 's'} up to date in ${repoRoot}).`,
+          output: `Already applied (${skippedFiles.length} file${skippedFiles.length === 1 ? '' : 's'} up to date in ${repoRoot}).${warnText}`,
         }
       }
       if (appliedFiles.length === 0 && deletedFiles.length === 0) {
@@ -1336,6 +1342,9 @@ export class KreeyaDaemon {
         sections.push(
           `Deleted ${deletedFiles.length} file${deletedFiles.length === 1 ? '' : 's'} from ${repoRoot}:\n${deletedFiles.map((f) => `  - ${f}`).join('\n')}`,
         )
+      }
+      if (warnings && warnings.length > 0) {
+        sections.push(`Warnings:\n${warnings.map((w) => `  - ${w}`).join('\n')}`)
       }
       if (backupDir) {
         sections.push(`Backup saved to: ${backupDir}`)

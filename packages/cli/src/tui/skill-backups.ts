@@ -13,3 +13,17 @@ export function formatSkillBackupNotice(
     'Kreeya uses the committed versions. To use your changes, commit them in the repo and start a new session.',
   ].join('\n')
 }
+
+/**
+ * Notice shown when Kreeya skipped uncommitted files (nested git repos, escaping symlinks,
+ * blocked git control files) while copying host edits into a new session worktree.
+ */
+export function formatUncommittedCopyWarningsNotice(
+  warnings: ReadonlyArray<string> | undefined,
+): string | null {
+  if (!warnings || warnings.length === 0) return null
+  return [
+    `Skipped ${warnings.length} uncommitted file${warnings.length === 1 ? '' : 's'} when starting this session:`,
+    ...warnings.map((w) => `  - ${w}`),
+  ].join('\n')
+}

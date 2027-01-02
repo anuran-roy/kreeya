@@ -181,6 +181,8 @@ export const SessionStateSchema = z.object({
    * Reset on every provisioning, so it only ever describes the latest start/resume.
    */
   skillDirBackups: z.array(z.object({ from: z.string(), to: z.string() })).optional(),
+  /** Warnings for uncommitted host files that were skipped when provisioning this session's worktree. */
+  uncommittedCopyWarnings: z.array(z.string()).optional(),
   status: z.enum(['idle', 'running', 'draining', 'interrupted', 'closed']),
   updatedAt: z.string(),
 })
