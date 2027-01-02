@@ -424,8 +424,13 @@ export async function removeSkillView(viewRoot: string): Promise<void> {
 
 export interface ApplyWorktreeChangesResult {
   appliedFiles: string[]
+  deletedFiles: string[]
   skippedFiles: string[]
   conflicts: string[]
+  /** Non-fatal warnings naming files that could not be copied (e.g. blocked git control files). */
+  warnings?: string[]
+  /** Host directory under `~/.kreeya` where overwritten/deleted files were backed up before modification. */
+  backupDir?: string
 }
 
 /**
@@ -446,10 +451,14 @@ export async function applyWorktreeChanges(opts: {
   patchPrefix?: string
   /** When true, skip blocked git control files (.git, .gitattributes, .gitmodules) instead of reporting conflicts. */
   skipBlockedControlFiles?: boolean
+  /** When set, back up any existing file in `targetDir` before overwriting or deleting it. */
+  backupRootDir?: string
 }): Promise<ApplyWorktreeChangesResult> {
   const appliedFiles: string[] = []
+  const deletedFiles: string[] = []
   const skippedFiles: string[] = []
   const conflicts: string[] = []
+  const warnings: string[] = []
 
   const runSrcGit = (args: string[], env?: NodeJS.ProcessEnv) =>
     opts.sourceWorktreeGitDir
@@ -517,63 +526,28 @@ export async function applyWorktreeChanges(opts: {
     return null
   }
 
-  // 1. Plan untracked file copies in scratch space (no writes to targetDir yet)
-  const { stdout: untrackedOut } = await runSrcGit([
-    'ls-files',
-    '--others',
-    '--exclude-standard',
-  ])
-  const plannedCopies: Array<{ rel: string; src: string; dst: string }> = []
-  for (const rel of untrackedOut.split('\n').map((l) => l.trim()).filter(Boolean)) {
-    const normRel = rel.replace(/\\/g, '/')
-    if (normRel === 'node_modules' || normRel.startsWith('node_modules/')) {
-      continue
-    }
-    // Skill dirs never flow out of a sandbox-writable worktree (they are host-owned)
-    if (isSkillDirPath(normRel)) {
-      continue
-    }
-    if (isBlockedControlFile(normRel)) {
-      if (opts.skipBlockedControlFiles) {
-        skippedFiles.push(rel)
-      } else {
-        conflicts.push(`${rel} (git control file blocked)`)
-      }
-      continue
-    }
-    const unsafeUntracked = await checkSafeTargetPath(normRel)
-    if (unsafeUntracked) {
-      conflicts.push(unsafeUntracked)
-      continue
-    }
-    const src = path.join(opts.sourceWorktreePath, rel)
-    const lstat = await fs.lstat(src).catch(() => null)
-    if (!lstat || lstat.isSymbolicLink() || lstat.isDirectory()) {
-      continue
-    }
-    const dst = path.join(opts.targetDir, rel)
-    const existing = await fs.readFile(dst).catch(() => null)
-    if (existing !== null) {
-      const incoming = await fs.readFile(src)
-      if (Buffer.compare(existing, incoming) === 0) {
-        skippedFiles.push(rel)
-      } else {
-        conflicts.push(`${rel} (already exists in ${opts.targetDir} with different content)`)
-      }
-    } else {
-      plannedCopies.push({ rel, src, dst })
-    }
+  const isNodeModulesPath = (rel: string): boolean => {
+    const norm = rel.replace(/\\/g, '/')
+    return (
+      norm === 'node_modules' ||
+      norm.startsWith('node_modules/') ||
+      norm.includes('/node_modules/') ||
+      norm.endsWith('/node_modules')
+    )
   }
 
-  // 2. Snapshot source tracked state into a temporary tree in the shared git object store
-  //    so both base and target blobs are readable via `git show` for scratch-space 3-way merges.
+  // 1. Snapshot the full source working tree (tracked, staged new files, renames, AND
+  //    untracked non-ignored files) using the exact same exclusions as `createBaselineSnapshot`.
+  //    If we only used `git add -u` here, pre-existing untracked files present in `baseSha`
+  //    would look deleted and `/apply` would delete them from the user's repository.
   const diffBase = opts.baseSha || (await runTargetGit(['rev-parse', 'HEAD'])).stdout.trim()
   const tmpIndex = path.join(opts.scratchDir, `apply-idx-${crypto.randomUUID().slice(0, 8)}`)
   let diffTreeRef = 'HEAD'
   try {
     const idxEnv = { GIT_INDEX_FILE: tmpIndex }
     await runSrcGit(['read-tree', 'HEAD'], idxEnv)
-    await runSrcGit(['add', '-u', '--', '.', ':!node_modules', ...SKILL_EXCLUDE_PATHSPECS], idxEnv)
+    await runSrcGit(['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS], idxEnv)
+    await unstageNodeModulesInIndex(runSrcGit, idxEnv)
     const { stdout: treeShaRaw } = await runSrcGit(['write-tree'], idxEnv)
     if (treeShaRaw.trim()) {
       diffTreeRef = treeShaRaw.trim()
@@ -582,10 +556,13 @@ export async function applyWorktreeChanges(opts: {
     await fs.rm(tmpIndex, { force: true }).catch(() => {})
   }
 
+  // 2. Compute NUL-delimited (`-z`) diff so filenames with spaces, accents, or newlines
+  //    are never quoted or mangled by line splitting.
   const { stdout: statusOut } = await runSrcGit([
     'diff',
     '--name-status',
     '--no-renames',
+    '-z',
     diffBase,
     diffTreeRef,
     '--',
@@ -594,20 +571,19 @@ export async function applyWorktreeChanges(opts: {
     ...SKILL_EXCLUDE_PATHSPECS,
   ])
 
-  const plannedWrites: Array<{ rel: string; dst: string; content: Buffer }> = []
+  const plannedWrites: Array<{ rel: string; dst: string; content: Buffer; existed: boolean }> = []
   const plannedDeletes: Array<{ rel: string; dst: string }> = []
 
-  for (const rawLine of statusOut.split('\n')) {
-    const line = rawLine.trim()
-    if (!line) continue
-    const tabIdx = line.indexOf('\t')
-    if (tabIdx === -1) continue
-    const status = line.slice(0, tabIdx).trim()
-    const rel = line.slice(tabIdx + 1).trim()
-    if (!rel || rel === 'node_modules' || rel.startsWith('node_modules/')) continue
+  const tokens = statusOut.split('\0')
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    const status = tokens[i]
+    const rel = tokens[i + 1]
+    if (!status || !rel) continue
+    if (isNodeModulesPath(rel) || isSkillDirPath(rel)) continue
     if (isBlockedControlFile(rel)) {
       if (opts.skipBlockedControlFiles) {
         skippedFiles.push(rel)
+        warnings.push(`Skipped ${rel} (git control file cannot be copied into session worktree)`)
       } else {
         conflicts.push(`${rel} (git control file blocked)`)
       }
@@ -625,7 +601,7 @@ export async function applyWorktreeChanges(opts: {
     if (status === 'A') {
       const { stdout: theirsBuf } = await runSrcGitBuf(['show', `${diffTreeRef}:${rel}`])
       if (oursBuf === null) {
-        plannedWrites.push({ rel, dst, content: theirsBuf })
+        plannedWrites.push({ rel, dst, content: theirsBuf, existed: false })
       } else if (Buffer.compare(oursBuf, theirsBuf) === 0) {
         skippedFiles.push(rel)
       } else {
@@ -662,8 +638,18 @@ export async function applyWorktreeChanges(opts: {
       skippedFiles.push(rel)
       continue
     }
+    // Never silently overwrite an untracked file in targetDir whose content differs.
+    const trackedInTarget = await runTargetGit(['cat-file', '-e', `HEAD:${rel}`])
+      .then(() => true)
+      .catch(() => false)
+    if (!trackedInTarget) {
+      conflicts.push(
+        `${rel} (already exists as an untracked file in ${opts.targetDir} with different content)`,
+      )
+      continue
+    }
     if (Buffer.compare(oursBuf, baseBuf) === 0) {
-      plannedWrites.push({ rel, dst, content: theirsBuf })
+      plannedWrites.push({ rel, dst, content: theirsBuf, existed: true })
       continue
     }
 
@@ -685,7 +671,7 @@ export async function applyWorktreeChanges(opts: {
         baseTmp,
         theirsTmp,
       ])
-      plannedWrites.push({ rel, dst, content: mergedBuf })
+      plannedWrites.push({ rel, dst, content: mergedBuf, existed: true })
     } catch {
       conflicts.push(`${rel} (overlapping 3-way merge conflict)`)
     } finally {
@@ -699,10 +685,32 @@ export async function applyWorktreeChanges(opts: {
 
   // 3. Atomic gate: if ANY conflict occurred, abort without touching targetDir or its git index
   if (conflicts.length > 0) {
-    return { appliedFiles: [], skippedFiles: [], conflicts }
+    return {
+      appliedFiles: [],
+      deletedFiles: [],
+      skippedFiles: [],
+      conflicts,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    }
   }
 
-  // 4. Commit all planned writes, deletes, and untracked copies cleanly
+  // 4. Before overwriting or deleting any existing file in targetDir, save a backup copy under ~/.kreeya.
+  let backupDir: string | undefined
+  const filesToBackup = [
+    ...plannedWrites.filter((w) => w.existed).map((w) => ({ rel: w.rel, dst: w.dst })),
+    ...plannedDeletes.map((d) => ({ rel: d.rel, dst: d.dst })),
+  ]
+  if (opts.backupRootDir && filesToBackup.length > 0) {
+    await fs.mkdir(opts.backupRootDir, { recursive: true, mode: 0o700 })
+    for (const item of filesToBackup) {
+      const bakPath = path.join(opts.backupRootDir, item.rel)
+      await fs.mkdir(path.dirname(bakPath), { recursive: true, mode: 0o700 })
+      await fs.copyFile(item.dst, bakPath)
+    }
+    backupDir = opts.backupRootDir
+  }
+
+  // 5. Commit all planned writes and deletes cleanly (deletions reported separately, never under appliedFiles).
   for (const w of plannedWrites) {
     await fs.mkdir(path.dirname(w.dst), { recursive: true })
     await fs.writeFile(w.dst, w.content)
@@ -710,18 +718,16 @@ export async function applyWorktreeChanges(opts: {
   }
   for (const d of plannedDeletes) {
     await fs.rm(d.dst, { force: true })
-    appliedFiles.push(d.rel)
-  }
-  for (const item of plannedCopies) {
-    await fs.mkdir(path.dirname(item.dst), { recursive: true })
-    await fs.copyFile(item.src, item.dst)
-    appliedFiles.push(item.rel)
+    deletedFiles.push(d.rel)
   }
 
   return {
     appliedFiles: [...new Set(appliedFiles)],
+    deletedFiles: [...new Set(deletedFiles)],
     skippedFiles: [...new Set(skippedFiles)],
     conflicts: [],
+    ...(warnings.length > 0 ? { warnings } : {}),
+    ...(backupDir ? { backupDir } : {}),
   }
 }
 
@@ -743,6 +749,8 @@ export interface SessionWorkspacePaths {
   baseSha: string
   /** Files that differed from HEAD in the user's checkout when the session started. */
   userDirtyFiles: string[]
+  /** Files in the user's checkout that could not be copied into the session worktree (e.g. blocked control files). */
+  uncommittedCopyWarnings?: string[]
   sessionBranch?: string
   baseBranch?: string
   isForeignBranch: boolean
@@ -1096,13 +1104,14 @@ async function unstageNodeModulesInIndex(
 ): Promise<void> {
   await git(['reset', '-q', '--', 'node_modules'], env).catch(() => {})
   try {
-    const { stdout } = await git(['diff', '--cached', '--name-only'], env)
+    const { stdout } = await git(['diff', '--cached', '--name-only', '-z'], env)
     const nmPaths = stdout
-      .split('\n')
-      .map((line) => line.trim())
+      .split('\0')
       .filter((p) => p === 'node_modules' || p.endsWith('/node_modules'))
     if (nmPaths.length > 0) {
-      await git(['reset', '-q', '--', ...nmPaths], env).catch(() => {})
+      await git(['reset', '-q', '--', ...nmPaths], { ...env, GIT_LITERAL_PATHSPECS: '1' }).catch(
+        () => {},
+      )
     }
   } catch {
     // Best effort: node_modules is never part of a baseline snapshot.
@@ -1150,7 +1159,7 @@ async function copyUncommittedChanges(opts: {
   targetWorktreeGitDir: string
   baseSha: string
   scratchDir: string
-}): Promise<void> {
+}): Promise<string[]> {
   const res = await applyWorktreeChanges({
     sourceWorktreePath: opts.sourceWorktreePath,
     sourceWorktreeGitDir: opts.sourceWorktreeGitDir,
@@ -1168,6 +1177,7 @@ async function copyUncommittedChanges(opts: {
       `Could not copy uncommitted changes into session worktree: ${res.conflicts.join('; ')}`,
     )
   }
+  return res.warnings ?? []
 }
 
 export class WorkspaceService extends Service {
@@ -1300,6 +1310,7 @@ export class WorkspaceService extends Service {
     await buildReadOnlyGitView(parentGitDir, gitViewDir)
     let baseSha: string
     let userDirtyFiles: string[] = []
+    let uncommittedCopyWarnings: string[] = []
     if (readOnly) {
       const { stdout: baseShaRaw } = await runHardenedWorktreeGit(worktreeGitDir, worktreePath, [
         'rev-parse',
@@ -1319,7 +1330,7 @@ export class WorkspaceService extends Service {
           .then((r) => r.stdout.trim())
           .catch(() => '')
         if (sourceHead === realHead) {
-          await copyUncommittedChanges({
+          uncommittedCopyWarnings = await copyUncommittedChanges({
             sourceWorktreePath: source.worktreePath,
             sourceWorktreeGitDir: source.worktreeGitDir,
             targetWorktreePath: worktreePath,
@@ -1392,6 +1403,7 @@ export class WorkspaceService extends Service {
       skillDirBackups,
       baseSha,
       userDirtyFiles,
+      ...(uncommittedCopyWarnings.length > 0 ? { uncommittedCopyWarnings } : {}),
       sessionBranch,
       baseBranch,
       isForeignBranch,

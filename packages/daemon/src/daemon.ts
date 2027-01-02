@@ -1294,33 +1294,55 @@ export class KreeyaDaemon {
 
     reg('apply', async (_args, session) => {
       const repoRoot = session.workspace.paths.repoRoot
-      const { appliedFiles, skippedFiles, conflicts } = await applyWorktreeChanges({
-        sourceWorktreePath: session.workspace.paths.worktreePath,
-        sourceWorktreeGitDir: session.workspace.paths.worktreeGitDir,
-        baseSha: session.workspace.paths.baseSha,
-        targetDir: repoRoot,
-        scratchDir: session.workspace.paths.scratchRoot,
-        patchPrefix: 'apply',
-      })
+      const backupRootDir = path.join(
+        this.kreeyaHome,
+        'apply-backups',
+        session.sessionId,
+        String(Date.now()),
+      )
+      const { appliedFiles, deletedFiles, skippedFiles, conflicts, backupDir } =
+        await applyWorktreeChanges({
+          sourceWorktreePath: session.workspace.paths.worktreePath,
+          sourceWorktreeGitDir: session.workspace.paths.worktreeGitDir,
+          baseSha: session.workspace.paths.baseSha,
+          targetDir: repoRoot,
+          scratchDir: session.workspace.paths.scratchRoot,
+          patchPrefix: 'apply',
+          backupRootDir,
+        })
 
       if (conflicts.length > 0) {
         return {
           kind: 'control',
-          output: `Refused to apply: conflicting untracked files would be overwritten:\n${conflicts.map((c) => `  - ${c}`).join('\n')}`,
+          output: `Refused to apply: conflicting files would be overwritten:\n${conflicts.map((c) => `  - ${c}`).join('\n')}`,
         }
       }
-      if (appliedFiles.length === 0 && skippedFiles.length > 0) {
+      if (appliedFiles.length === 0 && deletedFiles.length === 0 && skippedFiles.length > 0) {
         return {
           kind: 'control',
           output: `Already applied (${skippedFiles.length} file${skippedFiles.length === 1 ? '' : 's'} up to date in ${repoRoot}).`,
         }
       }
-      if (appliedFiles.length === 0) {
+      if (appliedFiles.length === 0 && deletedFiles.length === 0) {
         return { kind: 'control', output: 'No worktree changes to apply to main repository.' }
+      }
+      const sections: string[] = []
+      if (appliedFiles.length > 0) {
+        sections.push(
+          `Applied ${appliedFiles.length} file${appliedFiles.length === 1 ? '' : 's'} from worktree to ${repoRoot}:\n${appliedFiles.map((f) => `  - ${f}`).join('\n')}`,
+        )
+      }
+      if (deletedFiles.length > 0) {
+        sections.push(
+          `Deleted ${deletedFiles.length} file${deletedFiles.length === 1 ? '' : 's'} from ${repoRoot}:\n${deletedFiles.map((f) => `  - ${f}`).join('\n')}`,
+        )
+      }
+      if (backupDir) {
+        sections.push(`Backup saved to: ${backupDir}`)
       }
       return {
         kind: 'control',
-        output: `Applied ${appliedFiles.length} file${appliedFiles.length === 1 ? '' : 's'} from worktree to ${repoRoot}:\n${appliedFiles.map((f) => `  - ${f}`).join('\n')}`,
+        output: sections.join('\n\n'),
       }
     })
 

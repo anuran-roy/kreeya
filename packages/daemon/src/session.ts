@@ -4159,9 +4159,11 @@ export class ManagedSession {
     opts?: { cleanupAfterApply?: boolean },
   ): Promise<{
     appliedFiles: string[]
+    deletedFiles: string[]
     skippedFiles: string[]
     conflicts: string[]
     cleanedUp: boolean
+    backupDir?: string
   }> {
     // Serialize merges against the shared session worktree so concurrent calls cannot race.
     const run = this.mergeChain.then(() => this.applySubagentChangesSerialized(subagentId, opts))
@@ -4174,9 +4176,11 @@ export class ManagedSession {
     opts?: { cleanupAfterApply?: boolean },
   ): Promise<{
     appliedFiles: string[]
+    deletedFiles: string[]
     skippedFiles: string[]
     conflicts: string[]
     cleanedUp: boolean
+    backupDir?: string
   }> {
     const rec = this.subagents.get(subagentId)
     if (!rec) {
@@ -4188,18 +4192,19 @@ export class ManagedSession {
       )
     }
     if (rec.summary.mode !== 'isolated-write' || !rec.worktreeGitDir || !rec.baseSha) {
-      return { appliedFiles: [], skippedFiles: [], conflicts: [], cleanedUp: false }
+      return { appliedFiles: [], deletedFiles: [], skippedFiles: [], conflicts: [], cleanedUp: false }
     }
 
-    const { appliedFiles, skippedFiles, conflicts } = await applyWorktreeChanges({
-      sourceWorktreePath: rec.worktreePath,
-      sourceWorktreeGitDir: rec.worktreeGitDir,
-      baseSha: rec.baseSha,
-      targetDir: this.workspace.paths.worktreePath,
-      targetGitDir: this.workspace.paths.worktreeGitDir,
-      scratchDir: this.workspace.paths.scratchRoot,
-      patchPrefix: `subagent-apply-${subagentId}`,
-    })
+    const { appliedFiles, deletedFiles, skippedFiles, conflicts, backupDir } =
+      await applyWorktreeChanges({
+        sourceWorktreePath: rec.worktreePath,
+        sourceWorktreeGitDir: rec.worktreeGitDir,
+        baseSha: rec.baseSha,
+        targetDir: this.workspace.paths.worktreePath,
+        targetGitDir: this.workspace.paths.worktreeGitDir,
+        scratchDir: this.workspace.paths.scratchRoot,
+        patchPrefix: `subagent-apply-${subagentId}`,
+      })
 
     if (conflicts.length === 0) {
       rec.changesApplied = true
@@ -4221,9 +4226,11 @@ export class ManagedSession {
 
     return {
       appliedFiles,
+      deletedFiles,
       skippedFiles,
       conflicts,
       cleanedUp,
+      ...(backupDir ? { backupDir } : {}),
     }
   }
 
