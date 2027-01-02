@@ -1300,14 +1300,17 @@ export class KreeyaDaemon {
         session.sessionId,
         String(Date.now()),
       )
-      const applyStatePath = path.join(session.workspace.paths.scratchRoot, 'last-apply.json')
+      // Keep outside scratchRoot: sandboxed commands can write there.
+      const applyHostDir = path.join(this.kreeyaHome, 'sessions', session.sessionId, 'apply')
+      await fs.mkdir(applyHostDir, { recursive: true, mode: 0o700 })
+      const applyStatePath = path.join(applyHostDir, 'last-apply.json')
       const { appliedFiles, deletedFiles, skippedFiles, conflicts, warnings, backupDir } =
         await applyWorktreeChanges({
           sourceWorktreePath: session.workspace.paths.worktreePath,
           sourceWorktreeGitDir: session.workspace.paths.worktreeGitDir,
           baseSha: session.workspace.paths.baseSha,
           targetDir: repoRoot,
-          scratchDir: session.workspace.paths.scratchRoot,
+          scratchDir: applyHostDir,
           patchPrefix: 'apply',
           backupRootDir,
           applyStatePath,

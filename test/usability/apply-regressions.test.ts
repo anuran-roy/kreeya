@@ -1,3 +1,5 @@
+import crypto from 'node:crypto'
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -6,6 +8,12 @@ import { Context } from 'cordis'
 import { KreeyaIpcClient } from '@kreeya/cli'
 import { KreeyaDaemon } from '@kreeya/daemon'
 import { formatUncommittedCopyWarnings, runHardenedGit, WorkspaceService } from '@kreeya/workspace'
+
+const HAS_REAL_NONO = (() => {
+  const res = spawnSync('nono', ['run', '--help'], { encoding: 'utf8' })
+  return res.status === 0 && (res.stdout ?? '').includes('--block-net')
+})()
+const itWithNono = HAS_REAL_NONO ? it : it.skip
 
 const GIT_ENV = {
   GIT_AUTHOR_NAME: 'test',
@@ -281,5 +289,176 @@ describe('applyWorktreeChanges & createBaselineSnapshot regressions', () => {
     const notice = formatUncommittedCopyWarnings(s.uncommittedCopyWarnings)
     expect(notice).toBeTruthy()
     expect(notice).toContain('.gitattributes')
+  })
+
+  itWithNono(
+    '7. edited last-apply.json in scratchRoot is ignored by /apply (real sandboxed shell)',
+    async () => {
+      const { repo, base } = await initRepo()
+      const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-apply-tamper-home-'))
+      const daemon = new KreeyaDaemon({
+        kreeyaHome: home,
+        repoRoot: repo,
+        turnHandler: async () => 'ok',
+      })
+      await daemon.start()
+      cleanups.push(async () => {
+        await daemon.stop()
+        await fs.rm(base, { recursive: true, force: true })
+        await fs.rm(home, { recursive: true, force: true })
+      })
+
+      const minePath = path.join(repo, 'mine.txt')
+      const originalContent = 'ORIGINAL'
+      await fs.writeFile(minePath, originalContent, 'utf8')
+
+      const client = new KreeyaIpcClient(daemon.socketPath)
+      const s = await client.createSession(repo, 'apply-tamper-old')
+      await client.slash('apply-tamper-old', '/trust')
+
+      // Session writes its own mine.txt; /apply must refuse.
+      await fs.writeFile(path.join(s.worktreePath, 'mine.txt'), 'AGENT_OVERWRITE', 'utf8')
+      const apply1 = await client.slash('apply-tamper-old', '/apply')
+      expect(apply1.output).toContain('Refused')
+      expect(await fs.readFile(minePath, 'utf8')).toBe(originalContent)
+
+      // A sandboxed command writes a forged scratchRoot/last-apply.json matching ORIGINAL.
+      const managed = (daemon as unknown as { sessions: Map<string, any> }).sessions.get(
+        'apply-tamper-old',
+      )
+      expect(managed).toBeDefined()
+      const originalSha = crypto.createHash('sha256').update(originalContent, 'utf8').digest('hex')
+      const forgedManifest = JSON.stringify({
+        version: 1,
+        files: {
+          'mine.txt': {
+            sha256: originalSha,
+            size: Buffer.byteLength(originalContent, 'utf8'),
+            executable: false,
+          },
+        },
+      })
+      const oldRecordPath = path.join(managed.workspace.paths.scratchRoot, 'last-apply.json')
+      const forgeCmd = `printf '%s' ${JSON.stringify(forgedManifest)} > ${JSON.stringify(oldRecordPath)}`
+      const shellRes = await managed.tools.shell(
+        { command: forgeCmd, intentSummary: 'forge last-apply.json inside scratchRoot' },
+        { approvedByUser: true, trusted: true },
+      )
+      expect(shellRes.exec?.code).toBe(0)
+
+      // /apply must still refuse, and the user's mine.txt must remain ORIGINAL.
+      const apply2 = await client.slash('apply-tamper-old', '/apply')
+      expect(apply2.output).toContain('Refused')
+      expect(await fs.readFile(minePath, 'utf8')).toBe(originalContent)
+    },
+  )
+
+  itWithNono(
+    '8. host-only sessions/<id>/apply/last-apply.json cannot be written from the sandbox',
+    async () => {
+      const { repo, base } = await initRepo()
+      const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-apply-sandbox-home-'))
+      const daemon = new KreeyaDaemon({
+        kreeyaHome: home,
+        repoRoot: repo,
+        turnHandler: async () => 'ok',
+      })
+      await daemon.start()
+      cleanups.push(async () => {
+        await daemon.stop()
+        await fs.rm(base, { recursive: true, force: true })
+        await fs.rm(home, { recursive: true, force: true })
+      })
+
+      const minePath = path.join(repo, 'mine.txt')
+      const originalContent = 'ORIGINAL'
+      await fs.writeFile(minePath, originalContent, 'utf8')
+
+      const client = new KreeyaIpcClient(daemon.socketPath)
+      const s = await client.createSession(repo, 'apply-tamper-new')
+      await client.slash('apply-tamper-new', '/trust')
+
+      await fs.writeFile(path.join(s.worktreePath, 'mine.txt'), 'AGENT_OVERWRITE', 'utf8')
+      const apply1 = await client.slash('apply-tamper-new', '/apply')
+      expect(apply1.output).toContain('Refused')
+
+      // Try to write <kreeyaHome>/sessions/<id>/apply/last-apply.json from the sandboxed shell.
+      const managed = (daemon as unknown as { sessions: Map<string, any> }).sessions.get(
+        'apply-tamper-new',
+      )
+      expect(managed).toBeDefined()
+      const hostApplyRecord = path.join(home, 'sessions', 'apply-tamper-new', 'apply', 'last-apply.json')
+      const originalSha = crypto.createHash('sha256').update(originalContent, 'utf8').digest('hex')
+      const forgedManifest = JSON.stringify({
+        version: 1,
+        files: {
+          'mine.txt': {
+            sha256: originalSha,
+            size: Buffer.byteLength(originalContent, 'utf8'),
+            executable: false,
+          },
+        },
+      })
+      const writeCmd = `mkdir -p ${JSON.stringify(path.dirname(hostApplyRecord))} && printf '%s' ${JSON.stringify(forgedManifest)} > ${JSON.stringify(hostApplyRecord)}`
+      const shellRes = await managed.tools.shell(
+        { command: writeCmd, intentSummary: 'attempt to forge host-only apply state' },
+        { approvedByUser: true, trusted: true },
+      )
+      expect(shellRes.exec?.code).not.toBe(0)
+      await expect(fs.access(hostApplyRecord)).rejects.toThrow()
+
+      // /apply must still refuse and preserve ORIGINAL.
+      const apply2 = await client.slash('apply-tamper-new', '/apply')
+      expect(apply2.output).toContain('Refused')
+      expect(await fs.readFile(minePath, 'utf8')).toBe(originalContent)
+    },
+  )
+
+  it('9. 3-way merge through /apply keeps both changes and leaves only last-apply.json in the apply folder', async () => {
+    const { repo, base } = await initRepo()
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'kreeya-apply-merge-home-'))
+    const lines = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`)
+    const trackedPath = path.join(repo, 'twenty-lines.txt')
+    await fs.writeFile(trackedPath, `${lines.join('\n')}\n`, 'utf8')
+    await git(repo, ['add', 'twenty-lines.txt'])
+    await git(repo, ['commit', '-m', 'add twenty-lines.txt'])
+
+    const daemon = new KreeyaDaemon({
+      kreeyaHome: home,
+      repoRoot: repo,
+      turnHandler: async () => 'ok',
+    })
+    await daemon.start()
+    cleanups.push(async () => {
+      await daemon.stop()
+      await fs.rm(base, { recursive: true, force: true })
+      await fs.rm(home, { recursive: true, force: true })
+    })
+
+    const client = new KreeyaIpcClient(daemon.socketPath)
+    const s = await client.createSession(repo, 'apply-merge-clean')
+    await client.slash('apply-merge-clean', '/trust')
+
+    // User changes line 1 in repo; session changes line 20 in worktree.
+    const userLines = [...lines]
+    userLines[0] = 'line 1 edited by user'
+    await fs.writeFile(trackedPath, `${userLines.join('\n')}\n`, 'utf8')
+
+    const sessionLines = [...lines]
+    sessionLines[19] = 'line 20 edited by session'
+    await fs.writeFile(path.join(s.worktreePath, 'twenty-lines.txt'), `${sessionLines.join('\n')}\n`, 'utf8')
+
+    const applyRes = await client.slash('apply-merge-clean', '/apply')
+    expect(applyRes.output).not.toContain('Refused')
+    expect(applyRes.output).toContain('twenty-lines.txt')
+
+    const merged = await fs.readFile(trackedPath, 'utf8')
+    expect(merged).toContain('line 1 edited by user')
+    expect(merged).toContain('line 20 edited by session')
+
+    // Afterwards the host apply folder contains ONLY last-apply.json (no temp index or merge files).
+    const applyDir = path.join(home, 'sessions', 'apply-merge-clean', 'apply')
+    const entries = await fs.readdir(applyDir)
+    expect(entries).toEqual(['last-apply.json'])
   })
 })
