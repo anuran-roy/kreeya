@@ -1,8 +1,10 @@
 import crypto from 'node:crypto'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { Context, Service } from 'cordis'
 
@@ -422,10 +424,217 @@ export async function removeSkillView(viewRoot: string): Promise<void> {
   }
 }
 
+/**
+ * Formats user-facing startup warnings for files in the host repo that could not be copied
+ * into the session worktree (nested git repos, escaping symlinks, blocked git control files).
+ */
+export function formatUncommittedCopyWarnings(warnings?: string[]): string | null {
+  if (!warnings || warnings.length === 0) return null
+  const lines = warnings.map((w) => `  - ${w}`)
+  return `[workspace] Some uncommitted files were skipped when provisioning this session:\n${lines.join('\n')}`
+}
+
+interface LastApplyEntry {
+  sha256: string
+  size: number
+  executable: boolean
+  isSymlink?: boolean
+  linkTarget?: string
+}
+
+interface LastApplyManifest {
+  version: 1
+  files: Record<string, LastApplyEntry>
+}
+
+async function readLastApplyManifest(filePath?: string): Promise<LastApplyManifest> {
+  if (!filePath) return { version: 1, files: {} }
+  const raw = await fs.readFile(filePath, 'utf8').catch(() => null)
+  if (!raw) return { version: 1, files: {} }
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      (parsed as { version?: unknown }).version === 1 &&
+      typeof (parsed as { files?: unknown }).files === 'object' &&
+      (parsed as { files?: unknown }).files !== null
+    ) {
+      return parsed as LastApplyManifest
+    }
+  } catch {
+    // Ignore malformed manifest; treat as empty.
+  }
+  return { version: 1, files: {} }
+}
+
+async function writeLastApplyManifest(filePath: string, manifest: LastApplyManifest): Promise<void> {
+  await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 })
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`
+  await fs.writeFile(tmp, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 })
+  await fs.rename(tmp, filePath)
+}
+
+/**
+ * Recursively discovers nested git repositories (any subdirectory containing a `.git` file
+ * or directory) inside `rootDir`, skipping root `.git`, `node_modules`, and skill dirs.
+ * Never follows symlinks.
+ */
+async function findNestedGitRepos(rootDir: string): Promise<string[]> {
+  const found: string[] = []
+  const walk = async (dir: string, relPrefix: string): Promise<void> => {
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => [])
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue
+      if (entry.name === '.git' || entry.name === 'node_modules') continue
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name
+      if (isSkillDirPath(rel)) continue
+      const full = path.join(dir, entry.name)
+      const hasGit = await fs
+        .lstat(path.join(full, '.git'))
+        .then(() => true)
+        .catch(() => false)
+      if (hasGit) {
+        found.push(rel)
+        continue
+      }
+      await walk(full, rel)
+    }
+  }
+  await walk(rootDir, '')
+  return found.sort()
+}
+
+function spawnHardenedGitStdout(
+  cwd: string,
+  worktreeGitDir: string | undefined,
+  args: string[],
+  env?: NodeJS.ProcessEnv,
+) {
+  const fullArgs = worktreeGitDir
+    ? [...HARDENED_GIT_FLAGS, '--git-dir', worktreeGitDir, '--work-tree', cwd, ...args]
+    : [...HARDENED_GIT_FLAGS, ...args]
+  return spawn('git', fullArgs, {
+    cwd,
+    env: {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      ...env,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+}
+
+async function hashFileSha256(filePath: string): Promise<{ sha256: string; size: number }> {
+  const hash = crypto.createHash('sha256')
+  let size = 0
+  const stream = fsSync.createReadStream(filePath)
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += buf.byteLength
+    hash.update(buf)
+  }
+  return { sha256: hash.digest('hex'), size }
+}
+
+async function hashGitObjectSha256(
+  cwd: string,
+  worktreeGitDir: string | undefined,
+  revSpec: string,
+): Promise<{ sha256: string; size: number }> {
+  const child = spawnHardenedGitStdout(cwd, worktreeGitDir, ['cat-file', 'blob', revSpec])
+  const hash = crypto.createHash('sha256')
+  let size = 0
+  let stderr = ''
+  child.stderr.on('data', (chunk: Buffer) => {
+    if (stderr.length < 4096) stderr += chunk.toString('utf8')
+  })
+  const exitPromise = new Promise<number | null>((resolve, reject) => {
+    child.on('error', reject)
+    child.on('close', resolve)
+  })
+  for await (const chunk of child.stdout) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += buf.byteLength
+    hash.update(buf)
+  }
+  const code = await exitPromise
+  if (code !== 0) {
+    throw new Error(`git cat-file blob ${revSpec} failed (exit ${String(code)}): ${stderr.trim()}`)
+  }
+  return { sha256: hash.digest('hex'), size }
+}
+
+async function streamGitObjectToFile(
+  cwd: string,
+  worktreeGitDir: string | undefined,
+  revSpec: string,
+  destPath: string,
+): Promise<void> {
+  await fs.mkdir(path.dirname(destPath), { recursive: true })
+  const child = spawnHardenedGitStdout(cwd, worktreeGitDir, ['cat-file', 'blob', revSpec])
+  let stderr = ''
+  child.stderr.on('data', (chunk: Buffer) => {
+    if (stderr.length < 4096) stderr += chunk.toString('utf8')
+  })
+  const exitPromise = new Promise<number | null>((resolve, reject) => {
+    child.on('error', reject)
+    child.on('close', resolve)
+  })
+  await pipeline(child.stdout, fsSync.createWriteStream(destPath))
+  const code = await exitPromise
+  if (code !== 0) {
+    await fs.rm(destPath, { force: true }).catch(() => {})
+    throw new Error(`git cat-file blob ${revSpec} failed (exit ${String(code)}): ${stderr.trim()}`)
+  }
+}
+
+async function readSmallGitObjectText(
+  cwd: string,
+  worktreeGitDir: string | undefined,
+  revSpec: string,
+): Promise<string> {
+  const { stdout } = worktreeGitDir
+    ? await runHardenedWorktreeGitBuffer(worktreeGitDir, cwd, ['cat-file', 'blob', revSpec])
+    : await runHardenedGitBuffer(cwd, ['cat-file', 'blob', revSpec])
+  return stdout.toString('utf8')
+}
+
+async function isSymlinkTargetInsideRoot(
+  rel: string,
+  linkTarget: string,
+  rootDir: string,
+  rootReal: string,
+): Promise<boolean> {
+  const linkDir = path.dirname(path.resolve(rootDir, rel))
+  const resolved = path.resolve(linkDir, linkTarget)
+  if (!isInsideOrEqualPath(resolved, path.resolve(rootDir)) && !isInsideOrEqualPath(resolved, rootReal)) {
+    return false
+  }
+  // If the target or its parent already exists on disk, verify realpath stays inside rootReal.
+  let probe = resolved
+  while (true) {
+    const real = await fs.realpath(probe).catch(() => null)
+    if (real) {
+      return isInsideOrEqualPath(real, rootReal)
+    }
+    const parent = path.dirname(probe)
+    if (parent === probe) break
+    probe = parent
+  }
+  return true
+}
+
 export interface ApplyWorktreeChangesResult {
   appliedFiles: string[]
+  deletedFiles: string[]
   skippedFiles: string[]
   conflicts: string[]
+  /** Non-fatal warnings naming files that could not be copied (e.g. blocked git control files, nested git repos, escaping symlinks). */
+  warnings?: string[]
+  /** Host directory under `~/.kreeya` where overwritten/deleted files were backed up before modification. */
+  backupDir?: string
 }
 
 /**
@@ -433,8 +642,8 @@ export interface ApplyWorktreeChangesResult {
  * and newly committed files) and non-conflicting untracked files from a source worktree
  * into a target git directory.
  *
- * All diffs and 3-way merges are computed in scratch space first (`git merge-file -p`);
- * if ANY file conflicts, `targetDir` and its git index remain completely untouched.
+ * Uses streaming git-object/file helpers (never buffers large files in memory), preserves
+ * executable bits and in-repo symlinks, and aborts atomically on any conflict.
  */
 export async function applyWorktreeChanges(opts: {
   sourceWorktreePath: string
@@ -446,30 +655,28 @@ export async function applyWorktreeChanges(opts: {
   patchPrefix?: string
   /** When true, skip blocked git control files (.git, .gitattributes, .gitmodules) instead of reporting conflicts. */
   skipBlockedControlFiles?: boolean
+  /** When true, skip per-file problems (escaping symlinks, unreadable files, etc.) with warnings instead of aborting. */
+  skipProblemFiles?: boolean
+  /** When set, back up any existing file in `targetDir` before overwriting or deleting it. */
+  backupRootDir?: string
+  /** Optional path to a per-session manifest recording what the last `/apply` wrote. */
+  applyStatePath?: string
 }): Promise<ApplyWorktreeChangesResult> {
   const appliedFiles: string[] = []
+  const deletedFiles: string[] = []
   const skippedFiles: string[] = []
   const conflicts: string[] = []
+  const warnings: string[] = []
 
   const runSrcGit = (args: string[], env?: NodeJS.ProcessEnv) =>
     opts.sourceWorktreeGitDir
       ? runHardenedWorktreeGit(opts.sourceWorktreeGitDir, opts.sourceWorktreePath, args, env)
       : runHardenedGit(opts.sourceWorktreePath, args, env)
 
-  const runSrcGitBuf = (args: string[], env?: NodeJS.ProcessEnv) =>
-    opts.sourceWorktreeGitDir
-      ? runHardenedWorktreeGitBuffer(opts.sourceWorktreeGitDir, opts.sourceWorktreePath, args, env)
-      : runHardenedGitBuffer(opts.sourceWorktreePath, args, env)
-
   const runTargetGit = (args: string[], env?: NodeJS.ProcessEnv) =>
     opts.targetGitDir
       ? runHardenedWorktreeGit(opts.targetGitDir, opts.targetDir, args, env)
       : runHardenedGit(opts.targetDir, args, env)
-
-  const runTargetGitBuf = (args: string[], env?: NodeJS.ProcessEnv) =>
-    opts.targetGitDir
-      ? runHardenedWorktreeGitBuffer(opts.targetGitDir, opts.targetDir, args, env)
-      : runHardenedGitBuffer(opts.targetDir, args, env)
 
   const isBlockedControlFile = (rel: string): boolean => {
     const norm = rel.replace(/\\/g, '/')
@@ -482,13 +689,19 @@ export async function applyWorktreeChanges(opts: {
   }
 
   const targetRootReal = await fs.realpath(opts.targetDir).catch(() => path.resolve(opts.targetDir))
+  const sourceRootReal = await fs
+    .realpath(opts.sourceWorktreePath)
+    .catch(() => path.resolve(opts.sourceWorktreePath))
 
   /**
    * Rejects any relative path that escapes `opts.targetDir` or traverses an existing symlinked
-   * parent (or target) component, preventing a crafted diff or untracked file from writing
-   * outside the target worktree through a symlink.
+   * parent component. When `allowLeafSymlink` is true, the leaf itself may be an existing symlink
+   * (so updating/deleting a symlink works while symlinked parent directories remain blocked).
    */
-  const checkSafeTargetPath = async (rel: string): Promise<string | null> => {
+  const checkSafeTargetPath = async (
+    rel: string,
+    allowLeafSymlink = false,
+  ): Promise<string | null> => {
     const norm = rel.replace(/\\/g, '/')
     const segments = norm.split('/').filter(Boolean)
     if (path.isAbsolute(rel) || segments.length === 0 || segments.some((s) => s === '..' || s === '.')) {
@@ -500,11 +713,14 @@ export async function applyWorktreeChanges(opts: {
       return `${rel} (path escapes ${opts.targetDir})`
     }
     let cur = path.resolve(opts.targetDir)
-    for (const seg of segments) {
+    for (let idx = 0; idx < segments.length; idx++) {
+      const seg = segments[idx]!
+      const isLeaf = idx === segments.length - 1
       cur = path.join(cur, seg)
       const lst = await fs.lstat(cur).catch(() => null)
       if (!lst) break
       if (lst.isSymbolicLink()) {
+        if (isLeaf && allowLeafSymlink) break
         return `${rel} (traverses symlink at ${path.relative(opts.targetDir, cur)})`
       }
       const real = await fs.realpath(cur).catch(() => null)
@@ -517,63 +733,38 @@ export async function applyWorktreeChanges(opts: {
     return null
   }
 
-  // 1. Plan untracked file copies in scratch space (no writes to targetDir yet)
-  const { stdout: untrackedOut } = await runSrcGit([
-    'ls-files',
-    '--others',
-    '--exclude-standard',
-  ])
-  const plannedCopies: Array<{ rel: string; src: string; dst: string }> = []
-  for (const rel of untrackedOut.split('\n').map((l) => l.trim()).filter(Boolean)) {
-    const normRel = rel.replace(/\\/g, '/')
-    if (normRel === 'node_modules' || normRel.startsWith('node_modules/')) {
-      continue
-    }
-    // Skill dirs never flow out of a sandbox-writable worktree (they are host-owned)
-    if (isSkillDirPath(normRel)) {
-      continue
-    }
-    if (isBlockedControlFile(normRel)) {
-      if (opts.skipBlockedControlFiles) {
-        skippedFiles.push(rel)
-      } else {
-        conflicts.push(`${rel} (git control file blocked)`)
-      }
-      continue
-    }
-    const unsafeUntracked = await checkSafeTargetPath(normRel)
-    if (unsafeUntracked) {
-      conflicts.push(unsafeUntracked)
-      continue
-    }
-    const src = path.join(opts.sourceWorktreePath, rel)
-    const lstat = await fs.lstat(src).catch(() => null)
-    if (!lstat || lstat.isSymbolicLink() || lstat.isDirectory()) {
-      continue
-    }
-    const dst = path.join(opts.targetDir, rel)
-    const existing = await fs.readFile(dst).catch(() => null)
-    if (existing !== null) {
-      const incoming = await fs.readFile(src)
-      if (Buffer.compare(existing, incoming) === 0) {
-        skippedFiles.push(rel)
-      } else {
-        conflicts.push(`${rel} (already exists in ${opts.targetDir} with different content)`)
-      }
-    } else {
-      plannedCopies.push({ rel, src, dst })
-    }
+  const isNodeModulesPath = (rel: string): boolean => {
+    const norm = rel.replace(/\\/g, '/')
+    return (
+      norm === 'node_modules' ||
+      norm.startsWith('node_modules/') ||
+      norm.includes('/node_modules/') ||
+      norm.endsWith('/node_modules')
+    )
   }
 
-  // 2. Snapshot source tracked state into a temporary tree in the shared git object store
-  //    so both base and target blobs are readable via `git show` for scratch-space 3-way merges.
+  // 0. Discover nested git repos so `git add -A` never aborts on an empty nested repo
+  //    or creates a 160000 gitlink that cannot be read as a blob.
+  const nestedRepos = await findNestedGitRepos(opts.sourceWorktreePath)
+  for (const nested of nestedRepos) {
+    skippedFiles.push(nested)
+    warnings.push(`Skipped nested git repository ${nested}`)
+  }
+  const nestedExcludeSpecs = nestedRepos.map((p) => `:(exclude)${p}`)
+
+  // 1. Snapshot the full source working tree (tracked, staged new files, renames, AND
+  //    untracked non-ignored files) using the exact same exclusions as `createBaselineSnapshot`.
   const diffBase = opts.baseSha || (await runTargetGit(['rev-parse', 'HEAD'])).stdout.trim()
   const tmpIndex = path.join(opts.scratchDir, `apply-idx-${crypto.randomUUID().slice(0, 8)}`)
   let diffTreeRef = 'HEAD'
   try {
     const idxEnv = { GIT_INDEX_FILE: tmpIndex }
     await runSrcGit(['read-tree', 'HEAD'], idxEnv)
-    await runSrcGit(['add', '-u', '--', '.', ':!node_modules', ...SKILL_EXCLUDE_PATHSPECS], idxEnv)
+    await runSrcGit(
+      ['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS, ...nestedExcludeSpecs],
+      idxEnv,
+    )
+    await unstageNodeModulesInIndex(runSrcGit, idxEnv)
     const { stdout: treeShaRaw } = await runSrcGit(['write-tree'], idxEnv)
     if (treeShaRaw.trim()) {
       diffTreeRef = treeShaRaw.trim()
@@ -582,146 +773,627 @@ export async function applyWorktreeChanges(opts: {
     await fs.rm(tmpIndex, { force: true }).catch(() => {})
   }
 
-  const { stdout: statusOut } = await runSrcGit([
+  // 2. Compute NUL-delimited `--raw` diff so we get old/new modes (100644, 100755, 120000, 160000),
+  //    status, and unquoted paths with spaces, accents, or newlines.
+  const { stdout: rawDiffOut } = await runSrcGit([
     'diff',
-    '--name-status',
+    '--raw',
     '--no-renames',
+    '-z',
     diffBase,
     diffTreeRef,
     '--',
     '.',
     ':!node_modules',
     ...SKILL_EXCLUDE_PATHSPECS,
+    ...nestedExcludeSpecs,
   ])
 
-  const plannedWrites: Array<{ rel: string; dst: string; content: Buffer }> = []
-  const plannedDeletes: Array<{ rel: string; dst: string }> = []
+  const lastApply = await readLastApplyManifest(opts.applyStatePath)
 
-  for (const rawLine of statusOut.split('\n')) {
-    const line = rawLine.trim()
-    if (!line) continue
-    const tabIdx = line.indexOf('\t')
-    if (tabIdx === -1) continue
-    const status = line.slice(0, tabIdx).trim()
-    const rel = line.slice(tabIdx + 1).trim()
-    if (!rel || rel === 'node_modules' || rel.startsWith('node_modules/')) continue
-    if (isBlockedControlFile(rel)) {
-      if (opts.skipBlockedControlFiles) {
-        skippedFiles.push(rel)
-      } else {
-        conflicts.push(`${rel} (git control file blocked)`)
+  type PlannedAction =
+    | {
+        kind: 'copy-src'
+        rel: string
+        src: string
+        dst: string
+        executable: boolean
+        existed: boolean
+        sha256: string
+        size: number
       }
-      continue
-    }
-    const unsafeTracked = await checkSafeTargetPath(rel)
-    if (unsafeTracked) {
-      conflicts.push(unsafeTracked)
-      continue
-    }
-
-    const dst = path.join(opts.targetDir, rel)
-    const oursBuf = await fs.readFile(dst).catch(() => null)
-
-    if (status === 'A') {
-      const { stdout: theirsBuf } = await runSrcGitBuf(['show', `${diffTreeRef}:${rel}`])
-      if (oursBuf === null) {
-        plannedWrites.push({ rel, dst, content: theirsBuf })
-      } else if (Buffer.compare(oursBuf, theirsBuf) === 0) {
-        skippedFiles.push(rel)
-      } else {
-        conflicts.push(`${rel} (newly added file already exists in ${opts.targetDir} with different content)`)
+    | {
+        kind: 'stream-obj'
+        rel: string
+        revSpec: string
+        dst: string
+        executable: boolean
+        existed: boolean
+        sha256: string
+        size: number
       }
-      continue
-    }
+    | {
+        kind: 'merged-file'
+        rel: string
+        tmpPath: string
+        dst: string
+        executable: boolean
+        existed: boolean
+        sha256: string
+        size: number
+      }
+    | {
+        kind: 'chmod'
+        rel: string
+        dst: string
+        executable: boolean
+        sha256: string
+        size: number
+      }
+    | {
+        kind: 'symlink'
+        rel: string
+        dst: string
+        linkTarget: string
+        existed: boolean
+      }
+    | {
+        kind: 'delete'
+        rel: string
+        dst: string
+        isSymlink: boolean
+      }
 
-    if (status === 'D') {
-      if (oursBuf === null) {
+  const planned: PlannedAction[] = []
+  const tempFilesToClean: string[] = []
+  const seenInDiff = new Set<string>()
+
+  const tokens = rawDiffOut.split('\0')
+  try {
+    for (let i = 0; i + 1 < tokens.length; i += 2) {
+      const meta = tokens[i]
+      const rel = tokens[i + 1]
+      if (!meta || !rel) continue
+      seenInDiff.add(rel)
+      const parts = meta.replace(/^:/, '').trim().split(/\s+/)
+      const oldMode = parts[0] ?? ''
+      const newMode = parts[1] ?? ''
+      const status = parts[4] ?? ''
+      if (!status) continue
+
+      if (isNodeModulesPath(rel) || isSkillDirPath(rel)) continue
+      if (oldMode === '160000' || newMode === '160000') {
         skippedFiles.push(rel)
-      } else {
-        const { stdout: baseBuf } = await runSrcGitBuf(['show', `${diffBase}:${rel}`])
-        if (Buffer.compare(oursBuf, baseBuf) === 0) {
-          plannedDeletes.push({ rel, dst })
+        warnings.push(`Skipped nested git repository / gitlink ${rel}`)
+        continue
+      }
+      if (isBlockedControlFile(rel)) {
+        if (opts.skipBlockedControlFiles) {
+          skippedFiles.push(rel)
+          warnings.push(`Skipped ${rel} (git control file cannot be copied into session worktree)`)
         } else {
-          conflicts.push(`${rel} (deleted in worktree but modified in ${opts.targetDir})`)
+          conflicts.push(`${rel} (git control file blocked)`)
+        }
+        continue
+      }
+
+      const isNewSymlink = newMode === '120000'
+      const isOldSymlink = oldMode === '120000'
+      const unsafePath = await checkSafeTargetPath(rel, isNewSymlink || isOldSymlink)
+      if (unsafePath) {
+        if (opts.skipProblemFiles) {
+          skippedFiles.push(rel)
+          warnings.push(`Skipped ${rel} (${unsafePath})`)
+        } else {
+          conflicts.push(unsafePath)
+        }
+        continue
+      }
+
+      const dst = path.join(opts.targetDir, rel)
+      const dstLstat = await fs.lstat(dst).catch(() => null)
+      const srcPath = path.join(opts.sourceWorktreePath, rel)
+
+      // Helper to check if an existing file in targetDir matches what the last /apply wrote.
+      const matchesLastApply = async (
+        oursHash: { sha256: string; size: number } | null,
+        oursExec: boolean,
+        oursLinkTarget: string | null,
+      ): Promise<boolean> => {
+        const prev = lastApply.files[rel]
+        if (!prev) return false
+        if (prev.isSymlink) {
+          return oursLinkTarget !== null && oursLinkTarget === prev.linkTarget
+        }
+        return (
+          oursHash !== null &&
+          oursHash.size === prev.size &&
+          oursHash.sha256 === prev.sha256 &&
+          oursExec === prev.executable
+        )
+      }
+
+      try {
+        // --- SYMLINK (add / modify / typechange to symlink) ---
+        if (status !== 'D' && isNewSymlink) {
+          const srcLstat = await fs.lstat(srcPath).catch(() => null)
+          const linkTarget =
+            srcLstat && srcLstat.isSymbolicLink()
+              ? await fs.readlink(srcPath)
+              : await readSmallGitObjectText(
+                  opts.sourceWorktreePath,
+                  opts.sourceWorktreeGitDir,
+                  `${diffTreeRef}:${rel}`,
+                )
+
+          const safeInSrc = await isSymlinkTargetInsideRoot(
+            rel,
+            linkTarget,
+            opts.sourceWorktreePath,
+            sourceRootReal,
+          )
+          const safeInDst = await isSymlinkTargetInsideRoot(
+            rel,
+            linkTarget,
+            opts.targetDir,
+            targetRootReal,
+          )
+          if (!safeInSrc || !safeInDst) {
+            skippedFiles.push(rel)
+            warnings.push(`Skipped symlink ${rel} (points outside repository: ${linkTarget})`)
+            continue
+          }
+
+          if (dstLstat?.isSymbolicLink()) {
+            const existingTarget = await fs.readlink(dst)
+            if (existingTarget === linkTarget) {
+              skippedFiles.push(rel)
+              continue
+            }
+          }
+          if (dstLstat !== null && status === 'A') {
+            const existingLink = dstLstat.isSymbolicLink() ? await fs.readlink(dst) : null
+            const existingHash =
+              !dstLstat.isSymbolicLink() && dstLstat.isFile() ? await hashFileSha256(dst) : null
+            const existingExec = !dstLstat.isSymbolicLink() && (dstLstat.mode & 0o111) !== 0
+            const okToUpdate = await matchesLastApply(existingHash, existingExec, existingLink)
+            if (!okToUpdate) {
+              conflicts.push(
+                `${rel} (newly added symlink already exists in ${opts.targetDir} with different target)`,
+              )
+              continue
+            }
+          }
+          planned.push({
+            kind: 'symlink',
+            rel,
+            dst,
+            linkTarget,
+            existed: dstLstat !== null,
+          })
+          continue
+        }
+
+        // --- DELETE ---
+        if (status === 'D') {
+          if (dstLstat === null) {
+            skippedFiles.push(rel)
+            continue
+          }
+          if (dstLstat.isSymbolicLink()) {
+            const oursLink = await fs.readlink(dst)
+            const baseLink = isOldSymlink
+              ? await readSmallGitObjectText(
+                  opts.sourceWorktreePath,
+                  opts.sourceWorktreeGitDir,
+                  `${diffBase}:${rel}`,
+                )
+              : null
+            if (baseLink !== null && oursLink === baseLink) {
+              planned.push({ kind: 'delete', rel, dst, isSymlink: true })
+            } else {
+              conflicts.push(`${rel} (deleted in worktree but modified in ${opts.targetDir})`)
+            }
+            continue
+          }
+          const oursHash = await hashFileSha256(dst)
+          const baseHash = await hashGitObjectSha256(
+            opts.sourceWorktreePath,
+            opts.sourceWorktreeGitDir,
+            `${diffBase}:${rel}`,
+          )
+          if (oursHash.size === baseHash.size && oursHash.sha256 === baseHash.sha256) {
+            planned.push({ kind: 'delete', rel, dst, isSymlink: false })
+          } else {
+            conflicts.push(`${rel} (deleted in worktree but modified in ${opts.targetDir})`)
+          }
+          continue
+        }
+
+        // --- REGULAR FILE (A / M / T) ---
+        const wantExec = newMode === '100755'
+        const srcLstat = await fs.lstat(srcPath).catch(() => null)
+        const canCopySrc = Boolean(srcLstat && srcLstat.isFile() && !srcLstat.isSymbolicLink())
+        const theirsHash = canCopySrc
+          ? await hashFileSha256(srcPath)
+          : await hashGitObjectSha256(
+              opts.sourceWorktreePath,
+              opts.sourceWorktreeGitDir,
+              `${diffTreeRef}:${rel}`,
+            )
+
+        const planWrite = (existed: boolean): PlannedAction =>
+          canCopySrc
+            ? {
+                kind: 'copy-src',
+                rel,
+                src: srcPath,
+                dst,
+                executable: wantExec,
+                existed,
+                sha256: theirsHash.sha256,
+                size: theirsHash.size,
+              }
+            : {
+                kind: 'stream-obj',
+                rel,
+                revSpec: `${diffTreeRef}:${rel}`,
+                dst,
+                executable: wantExec,
+                existed,
+                sha256: theirsHash.sha256,
+                size: theirsHash.size,
+              }
+
+        if (status === 'A') {
+          if (dstLstat === null) {
+            planned.push(planWrite(false))
+            continue
+          }
+          if (!dstLstat.isFile() || dstLstat.isSymbolicLink()) {
+            conflicts.push(
+              `${rel} (newly added file already exists in ${opts.targetDir} with different type)`,
+            )
+            continue
+          }
+          const oursHash = await hashFileSha256(dst)
+          const oursExec = (dstLstat.mode & 0o111) !== 0
+          if (oursHash.size === theirsHash.size && oursHash.sha256 === theirsHash.sha256) {
+            if (oursExec === wantExec) {
+              skippedFiles.push(rel)
+            } else {
+              planned.push({
+                kind: 'chmod',
+                rel,
+                dst,
+                executable: wantExec,
+                sha256: oursHash.sha256,
+                size: oursHash.size,
+              })
+            }
+            continue
+          }
+          // If the last /apply wrote this file and the user hasn't modified it since, allow updating it.
+          if (await matchesLastApply(oursHash, oursExec, null)) {
+            planned.push(planWrite(true))
+          } else {
+            conflicts.push(
+              `${rel} (newly added file already exists in ${opts.targetDir} with different content)`,
+            )
+          }
+          continue
+        }
+
+        // Modified (M / T)
+        if (dstLstat === null) {
+          conflicts.push(`${rel} (modified in worktree but deleted in ${opts.targetDir})`)
+          continue
+        }
+        if (dstLstat.isSymbolicLink()) {
+          // Typechange from symlink to regular file
+          if (isOldSymlink) {
+            const oursLink = await fs.readlink(dst)
+            const baseLink = await readSmallGitObjectText(
+              opts.sourceWorktreePath,
+              opts.sourceWorktreeGitDir,
+              `${diffBase}:${rel}`,
+            )
+            if (oursLink === baseLink) {
+              planned.push(planWrite(true))
+            } else {
+              conflicts.push(`${rel} (typechanged in worktree but modified in ${opts.targetDir})`)
+            }
+          } else {
+            conflicts.push(`${rel} (symlink conflict in ${opts.targetDir})`)
+          }
+          continue
+        }
+
+        const oursHash = await hashFileSha256(dst)
+        const oursExec = (dstLstat.mode & 0o111) !== 0
+        const sameContent =
+          oursHash.size === theirsHash.size && oursHash.sha256 === theirsHash.sha256
+
+        if (sameContent) {
+          if (oursExec === wantExec) {
+            skippedFiles.push(rel)
+          } else {
+            // Permission-only change (e.g. chmod +x or chmod -x)
+            planned.push({
+              kind: 'chmod',
+              rel,
+              dst,
+              executable: wantExec,
+              sha256: oursHash.sha256,
+              size: oursHash.size,
+            })
+          }
+          continue
+        }
+
+        // Never silently overwrite an untracked file in targetDir whose content differs,
+        // unless the last /apply wrote it and the user has not edited it since.
+        const trackedInTarget = await runTargetGit(['cat-file', '-e', `HEAD:${rel}`])
+          .then(() => true)
+          .catch(() => false)
+        if (!trackedInTarget && !(await matchesLastApply(oursHash, oursExec, null))) {
+          conflicts.push(
+            `${rel} (already exists as an untracked file in ${opts.targetDir} with different content)`,
+          )
+          continue
+        }
+
+        const baseHash = await hashGitObjectSha256(
+          opts.sourceWorktreePath,
+          opts.sourceWorktreeGitDir,
+          `${diffBase}:${rel}`,
+        )
+        if (oursHash.size === baseHash.size && oursHash.sha256 === baseHash.sha256) {
+          planned.push(planWrite(true))
+          continue
+        }
+
+        // Both target and source modified this file: stream to scratch files and run 3-way merge in place.
+        const mergeId = crypto.randomUUID().slice(0, 8)
+        const oursTmp = path.join(opts.scratchDir, `merge-ours-${mergeId}`)
+        const baseTmp = path.join(opts.scratchDir, `merge-base-${mergeId}`)
+        const theirsTmp = path.join(opts.scratchDir, `merge-theirs-${mergeId}`)
+        tempFilesToClean.push(oursTmp, baseTmp, theirsTmp)
+        try {
+          await fs.copyFile(dst, oursTmp)
+          await streamGitObjectToFile(
+            opts.sourceWorktreePath,
+            opts.sourceWorktreeGitDir,
+            `${diffBase}:${rel}`,
+            baseTmp,
+          )
+          if (canCopySrc) {
+            await fs.copyFile(srcPath, theirsTmp)
+          } else {
+            await streamGitObjectToFile(
+              opts.sourceWorktreePath,
+              opts.sourceWorktreeGitDir,
+              `${diffTreeRef}:${rel}`,
+              theirsTmp,
+            )
+          }
+          await runTargetGit(['merge-file', oursTmp, baseTmp, theirsTmp])
+          const mergedHash = await hashFileSha256(oursTmp)
+          planned.push({
+            kind: 'merged-file',
+            rel,
+            tmpPath: oursTmp,
+            dst,
+            executable: wantExec,
+            existed: true,
+            sha256: mergedHash.sha256,
+            size: mergedHash.size,
+          })
+        } catch {
+          conflicts.push(`${rel} (overlapping 3-way merge conflict)`)
+        }
+      } catch (err) {
+        if (opts.skipProblemFiles) {
+          const msg = err instanceof Error ? err.message : String(err)
+          skippedFiles.push(rel)
+          warnings.push(`Skipped ${rel} (${msg})`)
+        } else {
+          throw err
         }
       }
-      continue
     }
 
-    // Modified (M / T)
-    const [{ stdout: baseBuf }, { stdout: theirsBuf }] = await Promise.all([
-      runSrcGitBuf(['show', `${diffBase}:${rel}`]),
-      runSrcGitBuf(['show', `${diffTreeRef}:${rel}`]),
-    ])
-
-    if (oursBuf === null) {
-      conflicts.push(`${rel} (modified in worktree but deleted in ${opts.targetDir})`)
-      continue
+    // 2b. Reconcile files written by a previous `/apply` that the session later reverted
+    //     back to `diffBase` (so they no longer appear in `diff(diffBase, diffTreeRef)`),
+    //     such as `chmod +x` -> `/apply` -> `chmod -x` -> `/apply`.
+    for (const [rel, prev] of Object.entries(lastApply.files)) {
+      if (seenInDiff.has(rel)) continue
+      if (isNodeModulesPath(rel) || isSkillDirPath(rel) || isBlockedControlFile(rel)) continue
+      const dst = path.join(opts.targetDir, rel)
+      const dstLstat = await fs.lstat(dst).catch(() => null)
+      if (!dstLstat || dstLstat.isSymbolicLink() || !dstLstat.isFile()) continue
+      if (prev.isSymlink) continue
+      const oursHash = await hashFileSha256(dst)
+      const oursExec = (dstLstat.mode & 0o111) !== 0
+      // Only touch it if the user has NOT modified it since the last `/apply`.
+      if (
+        oursHash.size !== prev.size ||
+        oursHash.sha256 !== prev.sha256 ||
+        oursExec !== prev.executable
+      ) {
+        continue
+      }
+      const { stdout: lsOut } = await runSrcGit(['ls-tree', '-z', diffTreeRef, '--', rel], {
+        GIT_LITERAL_PATHSPECS: '1',
+      }).catch(() => ({ stdout: '' }))
+      const entry = lsOut.split('\0')[0] ?? ''
+      const modeMatch = /^(\d{6})\s+/.exec(entry)
+      if (!modeMatch) continue
+      const wantMode = modeMatch[1]!
+      if (wantMode !== '100644' && wantMode !== '100755') continue
+      const wantExec = wantMode === '100755'
+      const theirsHash = await hashGitObjectSha256(
+        opts.sourceWorktreePath,
+        opts.sourceWorktreeGitDir,
+        `${diffTreeRef}:${rel}`,
+      )
+      if (oursHash.size === theirsHash.size && oursHash.sha256 === theirsHash.sha256) {
+        if (oursExec !== wantExec) {
+          planned.push({
+            kind: 'chmod',
+            rel,
+            dst,
+            executable: wantExec,
+            sha256: oursHash.sha256,
+            size: oursHash.size,
+          })
+        }
+      } else {
+        planned.push({
+          kind: 'stream-obj',
+          rel,
+          revSpec: `${diffTreeRef}:${rel}`,
+          dst,
+          executable: wantExec,
+          existed: true,
+          sha256: theirsHash.sha256,
+          size: theirsHash.size,
+        })
+      }
     }
-    if (Buffer.compare(oursBuf, theirsBuf) === 0) {
-      skippedFiles.push(rel)
-      continue
+
+    // 3. Atomic gate: if ANY conflict occurred, abort without touching targetDir or its git index
+    if (conflicts.length > 0) {
+      return {
+        appliedFiles: [],
+        deletedFiles: [],
+        skippedFiles: [],
+        conflicts,
+        ...(warnings.length > 0 ? { warnings } : {}),
+      }
     }
-    if (Buffer.compare(oursBuf, baseBuf) === 0) {
-      plannedWrites.push({ rel, dst, content: theirsBuf })
-      continue
+
+    // 4. Before overwriting or deleting any existing file in targetDir, save a backup copy under ~/.kreeya.
+    let backupDir: string | undefined
+    const filesToBackup = planned.filter(
+      (a) =>
+        a.kind === 'delete' ||
+        ((a.kind === 'copy-src' ||
+          a.kind === 'stream-obj' ||
+          a.kind === 'merged-file' ||
+          a.kind === 'symlink') &&
+          a.existed),
+    )
+    if (opts.backupRootDir && filesToBackup.length > 0) {
+      await fs.mkdir(opts.backupRootDir, { recursive: true, mode: 0o700 })
+      for (const item of filesToBackup) {
+        const bakPath = path.join(opts.backupRootDir, item.rel)
+        await fs.mkdir(path.dirname(bakPath), { recursive: true, mode: 0o700 })
+        const lst = await fs.lstat(item.dst).catch(() => null)
+        if (!lst) continue
+        if (lst.isSymbolicLink()) {
+          const target = await fs.readlink(item.dst)
+          await fs.symlink(target, bakPath)
+        } else if (lst.isFile()) {
+          await fs.copyFile(item.dst, bakPath)
+        }
+      }
+      backupDir = opts.backupRootDir
     }
 
-    // Both target and source modified this file: run 3-way merge completely in scratch space
-    const mergeId = crypto.randomUUID().slice(0, 8)
-    const oursTmp = path.join(opts.scratchDir, `merge-ours-${mergeId}`)
-    const baseTmp = path.join(opts.scratchDir, `merge-base-${mergeId}`)
-    const theirsTmp = path.join(opts.scratchDir, `merge-theirs-${mergeId}`)
-    try {
-      await Promise.all([
-        fs.writeFile(oursTmp, oursBuf),
-        fs.writeFile(baseTmp, baseBuf),
-        fs.writeFile(theirsTmp, theirsBuf),
-      ])
-      const { stdout: mergedBuf } = await runTargetGitBuf([
-        'merge-file',
-        '-p',
-        oursTmp,
-        baseTmp,
-        theirsTmp,
-      ])
-      plannedWrites.push({ rel, dst, content: mergedBuf })
-    } catch {
-      conflicts.push(`${rel} (overlapping 3-way merge conflict)`)
-    } finally {
-      await Promise.all([
-        fs.rm(oursTmp, { force: true }).catch(() => {}),
-        fs.rm(baseTmp, { force: true }).catch(() => {}),
-        fs.rm(theirsTmp, { force: true }).catch(() => {}),
-      ])
+    // 5. Commit all planned writes, chmods, symlinks, and deletes cleanly.
+    const nextManifest: LastApplyManifest = {
+      version: 1,
+      files: { ...lastApply.files },
     }
-  }
 
-  // 3. Atomic gate: if ANY conflict occurred, abort without touching targetDir or its git index
-  if (conflicts.length > 0) {
-    return { appliedFiles: [], skippedFiles: [], conflicts }
-  }
+    const applyExecMode = async (filePath: string, executable: boolean) => {
+      const st = await fs.stat(filePath)
+      const nextMode = executable ? st.mode | 0o111 : st.mode & ~0o111
+      if (nextMode !== st.mode) {
+        await fs.chmod(filePath, nextMode)
+      }
+    }
 
-  // 4. Commit all planned writes, deletes, and untracked copies cleanly
-  for (const w of plannedWrites) {
-    await fs.mkdir(path.dirname(w.dst), { recursive: true })
-    await fs.writeFile(w.dst, w.content)
-    appliedFiles.push(w.rel)
-  }
-  for (const d of plannedDeletes) {
-    await fs.rm(d.dst, { force: true })
-    appliedFiles.push(d.rel)
-  }
-  for (const item of plannedCopies) {
-    await fs.mkdir(path.dirname(item.dst), { recursive: true })
-    await fs.copyFile(item.src, item.dst)
-    appliedFiles.push(item.rel)
-  }
+    for (const action of planned) {
+      if (action.kind === 'copy-src') {
+        await fs.mkdir(path.dirname(action.dst), { recursive: true })
+        await fs.rm(action.dst, { force: true }).catch(() => {})
+        await fs.copyFile(action.src, action.dst)
+        await applyExecMode(action.dst, action.executable)
+        appliedFiles.push(action.rel)
+        nextManifest.files[action.rel] = {
+          sha256: action.sha256,
+          size: action.size,
+          executable: action.executable,
+        }
+      } else if (action.kind === 'stream-obj') {
+        await fs.mkdir(path.dirname(action.dst), { recursive: true })
+        await fs.rm(action.dst, { force: true }).catch(() => {})
+        await streamGitObjectToFile(
+          opts.sourceWorktreePath,
+          opts.sourceWorktreeGitDir,
+          action.revSpec,
+          action.dst,
+        )
+        await applyExecMode(action.dst, action.executable)
+        appliedFiles.push(action.rel)
+        nextManifest.files[action.rel] = {
+          sha256: action.sha256,
+          size: action.size,
+          executable: action.executable,
+        }
+      } else if (action.kind === 'merged-file') {
+        await fs.mkdir(path.dirname(action.dst), { recursive: true })
+        await fs.copyFile(action.tmpPath, action.dst)
+        await applyExecMode(action.dst, action.executable)
+        appliedFiles.push(action.rel)
+        nextManifest.files[action.rel] = {
+          sha256: action.sha256,
+          size: action.size,
+          executable: action.executable,
+        }
+      } else if (action.kind === 'chmod') {
+        await applyExecMode(action.dst, action.executable)
+        appliedFiles.push(action.rel)
+        nextManifest.files[action.rel] = {
+          sha256: action.sha256,
+          size: action.size,
+          executable: action.executable,
+        }
+      } else if (action.kind === 'symlink') {
+        await fs.mkdir(path.dirname(action.dst), { recursive: true })
+        await fs.rm(action.dst, { force: true }).catch(() => {})
+        await fs.symlink(action.linkTarget, action.dst)
+        appliedFiles.push(action.rel)
+        nextManifest.files[action.rel] = {
+          sha256: '',
+          size: 0,
+          executable: false,
+          isSymlink: true,
+          linkTarget: action.linkTarget,
+        }
+      } else if (action.kind === 'delete') {
+        await fs.rm(action.dst, { force: true })
+        deletedFiles.push(action.rel)
+        delete nextManifest.files[action.rel]
+      }
+    }
 
-  return {
-    appliedFiles: [...new Set(appliedFiles)],
-    skippedFiles: [...new Set(skippedFiles)],
-    conflicts: [],
+    if (opts.applyStatePath && (appliedFiles.length > 0 || deletedFiles.length > 0)) {
+      await writeLastApplyManifest(opts.applyStatePath, nextManifest)
+    }
+
+    return {
+      appliedFiles: [...new Set(appliedFiles)],
+      deletedFiles: [...new Set(deletedFiles)],
+      skippedFiles: [...new Set(skippedFiles)],
+      conflicts: [],
+      ...(warnings.length > 0 ? { warnings } : {}),
+      ...(backupDir ? { backupDir } : {}),
+    }
+  } finally {
+    await Promise.all(tempFilesToClean.map((p) => fs.rm(p, { force: true }).catch(() => {})))
   }
 }
 
@@ -743,6 +1415,8 @@ export interface SessionWorkspacePaths {
   baseSha: string
   /** Files that differed from HEAD in the user's checkout when the session started. */
   userDirtyFiles: string[]
+  /** Files in the user's checkout that could not be copied into the session worktree (e.g. blocked control files). */
+  uncommittedCopyWarnings?: string[]
   sessionBranch?: string
   baseBranch?: string
   isForeignBranch: boolean
@@ -1096,13 +1770,14 @@ async function unstageNodeModulesInIndex(
 ): Promise<void> {
   await git(['reset', '-q', '--', 'node_modules'], env).catch(() => {})
   try {
-    const { stdout } = await git(['diff', '--cached', '--name-only'], env)
+    const { stdout } = await git(['diff', '--cached', '--name-only', '-z'], env)
     const nmPaths = stdout
-      .split('\n')
-      .map((line) => line.trim())
+      .split('\0')
       .filter((p) => p === 'node_modules' || p.endsWith('/node_modules'))
     if (nmPaths.length > 0) {
-      await git(['reset', '-q', '--', ...nmPaths], env).catch(() => {})
+      await git(['reset', '-q', '--', ...nmPaths], { ...env, GIT_LITERAL_PATHSPECS: '1' }).catch(
+        () => {},
+      )
     }
   } catch {
     // Best effort: node_modules is never part of a baseline snapshot.
@@ -1117,11 +1792,13 @@ async function createBaselineSnapshot(
 ): Promise<string> {
   const git = (args: string[], env?: NodeJS.ProcessEnv) =>
     runHardenedWorktreeGit(worktreeGitDir, worktreePath, args, env)
+  const nestedRepos = await findNestedGitRepos(worktreePath)
+  const nestedExcludes = nestedRepos.map((p) => `:(exclude)${p}`)
   const tmpIndex = path.join(os.tmpdir(), `kreeya-base-idx-${crypto.randomUUID().slice(0, 8)}`)
   const env: NodeJS.ProcessEnv = { GIT_INDEX_FILE: tmpIndex }
   try {
     await git(['read-tree', 'HEAD'], env)
-    await git(['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS], env)
+    await git(['add', '-A', '--', '.', ...SKILL_EXCLUDE_PATHSPECS, ...nestedExcludes], env)
     await unstageNodeModulesInIndex(git, env)
     const { stdout: treeShaOut } = await git(['write-tree'], env)
     const treeSha = treeShaOut.trim()
@@ -1150,23 +1827,29 @@ async function copyUncommittedChanges(opts: {
   targetWorktreeGitDir: string
   baseSha: string
   scratchDir: string
-}): Promise<void> {
-  const res = await applyWorktreeChanges({
-    sourceWorktreePath: opts.sourceWorktreePath,
-    sourceWorktreeGitDir: opts.sourceWorktreeGitDir,
-    baseSha: opts.baseSha,
-    targetDir: opts.targetWorktreePath,
-    targetGitDir: opts.targetWorktreeGitDir,
-    scratchDir: opts.scratchDir,
-    patchPrefix: 'baseline',
-    // Leave dirty .gitattributes / .gitmodules out of the writable session worktree
-    // without aborting session startup.
-    skipBlockedControlFiles: true,
-  })
-  if (res.conflicts.length > 0) {
-    throw new Error(
-      `Could not copy uncommitted changes into session worktree: ${res.conflicts.join('; ')}`,
-    )
+}): Promise<string[]> {
+  try {
+    const res = await applyWorktreeChanges({
+      sourceWorktreePath: opts.sourceWorktreePath,
+      sourceWorktreeGitDir: opts.sourceWorktreeGitDir,
+      baseSha: opts.baseSha,
+      targetDir: opts.targetWorktreePath,
+      targetGitDir: opts.targetWorktreeGitDir,
+      scratchDir: opts.scratchDir,
+      patchPrefix: 'baseline',
+      // No file problem may stop a session from starting: skip blocked control files,
+      // nested git repos, escaping symlinks, and unreadable files, naming each one.
+      skipBlockedControlFiles: true,
+      skipProblemFiles: true,
+    })
+    const warnings = [...(res.warnings ?? [])]
+    for (const c of res.conflicts) {
+      warnings.push(`Skipped ${c}`)
+    }
+    return warnings
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    return [`Could not copy some uncommitted changes into session worktree: ${msg}`]
   }
 }
 
@@ -1300,6 +1983,7 @@ export class WorkspaceService extends Service {
     await buildReadOnlyGitView(parentGitDir, gitViewDir)
     let baseSha: string
     let userDirtyFiles: string[] = []
+    let uncommittedCopyWarnings: string[] = []
     if (readOnly) {
       const { stdout: baseShaRaw } = await runHardenedWorktreeGit(worktreeGitDir, worktreePath, [
         'rev-parse',
@@ -1319,7 +2003,7 @@ export class WorkspaceService extends Service {
           .then((r) => r.stdout.trim())
           .catch(() => '')
         if (sourceHead === realHead) {
-          await copyUncommittedChanges({
+          uncommittedCopyWarnings = await copyUncommittedChanges({
             sourceWorktreePath: source.worktreePath,
             sourceWorktreeGitDir: source.worktreeGitDir,
             targetWorktreePath: worktreePath,
@@ -1392,6 +2076,7 @@ export class WorkspaceService extends Service {
       skillDirBackups,
       baseSha,
       userDirtyFiles,
+      ...(uncommittedCopyWarnings.length > 0 ? { uncommittedCopyWarnings } : {}),
       sessionBranch,
       baseBranch,
       isForeignBranch,

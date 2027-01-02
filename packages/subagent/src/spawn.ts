@@ -243,9 +243,10 @@ export async function spawnSubagent(
         const { stdout: parentDirty } = await runHardenedWorktreeGit(parentWtGitDir, parentWtPath, [
           'status',
           '--porcelain',
+          '-z',
           '--untracked-files=normal',
         ]).catch(() => ({ stdout: '' }))
-        if (parentDirty.trim()) {
+        if (parentDirty.length > 0) {
           const mirrored = await applyWorktreeChanges({
             sourceWorktreePath: parentWtPath,
             sourceWorktreeGitDir: parentWtGitDir,
@@ -254,19 +255,22 @@ export async function spawnSubagent(
             targetGitDir: provisionedWorkspace.paths.worktreeGitDir,
             scratchDir: provisionedWorkspace.paths.scratchRoot,
             patchPrefix: 'parent-baseline',
+            skipBlockedControlFiles: true,
           })
-          if (mirrored.appliedFiles.length > 0) {
+          const mirroredPaths = [...mirrored.appliedFiles, ...mirrored.deletedFiles]
+          if (mirroredPaths.length > 0) {
             await runHardenedWorktreeGit(
               provisionedWorkspace.paths.worktreeGitDir,
               provisionedWorkspace.paths.worktreePath,
-              ['add', '-A', '--', ...mirrored.appliedFiles],
+              ['add', '-A', '--', ...mirroredPaths],
+              { GIT_LITERAL_PATHSPECS: '1' },
             )
             const { stdout: stagedStatus } = await runHardenedWorktreeGit(
               provisionedWorkspace.paths.worktreeGitDir,
               provisionedWorkspace.paths.worktreePath,
-              ['diff', '--cached', '--name-only'],
+              ['diff', '--cached', '--name-only', '-z'],
             )
-            if (stagedStatus.trim()) {
+            if (stagedStatus.length > 0) {
               await runHardenedWorktreeGit(
                 provisionedWorkspace.paths.worktreeGitDir,
                 provisionedWorkspace.paths.worktreePath,

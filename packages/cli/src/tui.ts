@@ -39,7 +39,10 @@ import {
   ExternalEditorResult,
   resolveEditorCommand,
 } from './tui/external-editor'
-import { formatSkillBackupNotice } from './tui/skill-backups'
+import {
+  formatSkillBackupNotice,
+  formatUncommittedCopyWarningsNotice,
+} from './tui/skill-backups'
 import { HistoryEntry, PromptHistoryNavigator } from './tui/history-navigator'
 import {
   ApprovalModalData,
@@ -1952,6 +1955,10 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
   }
   const initialSkillBackupNotice = formatSkillBackupNotice(opts.session.skillDirBackups)
   if (initialSkillBackupNotice) appendTranscript('error', initialSkillBackupNotice)
+  const initialCopyWarningsNotice = formatUncommittedCopyWarningsNotice(
+    opts.session.uncommittedCopyWarnings,
+  )
+  if (initialCopyWarningsNotice) appendTranscript('error', initialCopyWarningsNotice)
 
   const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
   const reducedMotion = process.env.REDUCED_MOTION === '1' || process.env.NO_COLOR === '1'
@@ -2383,6 +2390,10 @@ export async function launchKreeyaTui(opts: LaunchTuiOptions): Promise<void> {
     }
     const skillBackupNotice = formatSkillBackupNotice(nextState.skillDirBackups)
     if (skillBackupNotice) appendToTab(tab, { role: 'error', text: skillBackupNotice })
+    const copyWarningsNotice = formatUncommittedCopyWarningsNotice(
+      nextState.uncommittedCopyWarnings,
+    )
+    if (copyWarningsNotice) appendToTab(tab, { role: 'error', text: copyWarningsNotice })
     if (isOnScreen) {
       syncLoaderToActiveTab()
       syncModalsToActiveTab()
